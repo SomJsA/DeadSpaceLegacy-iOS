@@ -24,14 +24,20 @@ def select_simulator_device(types, device_family):
     return (preferred or ipads)[0]
 
 
+def version_components(version):
+    components = tuple(map(int, version.split('.')))
+    return components + (0,) * (3 - len(components))
+
+
 def select_simulator_runtime(runtimes, version=None):
+    requested = version_components(version) if version is not None else None
     available = [runtime for runtime in runtimes
                  if runtime.get('isAvailable') and 'iOS' in runtime['identifier']
-                 and (version is None or runtime['version'] == version)]
+                 and (requested is None or version_components(runtime['version']) == requested)]
     if not available:
         kind = f'iOS {version}' if version is not None else 'iOS'
         raise RuntimeError(f'No installed {kind} simulator runtime; no paid/download fallback was started')
-    return max(available, key=lambda runtime: tuple(map(int, runtime['version'].split('.'))))
+    return max(available, key=lambda runtime: version_components(runtime['version']))
 
 
 def smoke(root, app, *, device_family='ipad', settings_ui_output=None, runtime_version=None):

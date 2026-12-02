@@ -42,6 +42,7 @@ class SettingsUIEvidenceTest(unittest.TestCase):
             {'identifier': 'com.apple.CoreSimulator.SimRuntime.iOS-26-2', 'version': '26.2', 'isAvailable': True},
         ]
         self.assertEqual(select_simulator_runtime(runtimes, '18.5')['version'], '18.5')
+        self.assertEqual(select_simulator_runtime(runtimes, '18.5.0')['version'], '18.5')
         self.assertEqual(select_simulator_runtime(runtimes)['version'], '26.2')
         with self.assertRaisesRegex(RuntimeError, 'iOS 26.3'):
             select_simulator_runtime(runtimes, '26.3')

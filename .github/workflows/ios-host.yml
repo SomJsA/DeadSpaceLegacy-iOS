@@ -15,7 +15,8 @@
             "integrated",
             "simulator",
             "review-image",
-            "simulator-game"
+            "simulator-game",
+            "settings-ui"
           ]
         },
         "device_family": {
@@ -105,7 +106,7 @@
           }
         }
       ],
-      "if": "${{ inputs.stage != 'simulator-game' }}"
+      "if": "${{ inputs.stage != 'simulator-game' && inputs.stage != 'settings-ui' }}"
     },
     "simulator_game": {
       "if": "${{ inputs.stage == 'simulator-game' }}",
@@ -139,6 +140,68 @@
           "with": {
             "name": "ios-original-game-diagnostics",
             "path": "apple-build-results/*.json\napple-build-results/*.jpg\napple-build-results/*.png\napple-build-results/*.txt\napple-build-results/*.ips",
+            "retention-days": 3,
+            "if-no-files-found": "warn"
+          }
+        }
+      ]
+    },
+    "settings_ui": {
+      "name": "Host Settings on iPhone SE (3rd generation)",
+      "if": "${{ inputs.stage == 'settings-ui' }}",
+      "runs-on": "macos-15",
+      "timeout-minutes": 16,
+      "env": {
+        "DEVELOPER_DIR": "/Applications/Xcode_16.4.app/Contents/Developer",
+        "SETTINGS_EVIDENCE": "apple-build-results/universal"
+      },
+      "steps": [
+        {
+          "uses": "actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09",
+          "with": {
+            "persist-credentials": false
+          }
+        },
+        {
+          "id": "provenance",
+          "name": "Verify the successful same-repository simulator build",
+          "shell": "bash",
+          "env": {
+            "GH_TOKEN": "${{ github.token }}",
+            "NATIVE_ARTIFACT_RUN": "${{ inputs.artifact_run }}",
+            "PACKAGE_TARGET": "${{ inputs.device_family }}"
+          },
+          "run": "mkdir -p \"$SETTINGS_EVIDENCE\"\npython3 tools/ios-ci/settings_ui_ci.py verify 2>&1 | tee \"$SETTINGS_EVIDENCE/settings-ui-input.log\""
+        },
+        {
+          "id": "host",
+          "name": "Download the pinned simulator evidence archive",
+          "uses": "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
+          "with": {
+            "artifact-ids": "${{ steps.provenance.outputs.artifact-id }}",
+            "path": "${{ runner.temp }}/ios-settings-host",
+            "github-token": "${{ github.token }}",
+            "repository": "${{ github.repository }}",
+            "run-id": "${{ inputs.artifact_run }}",
+            "skip-decompress": true,
+            "digest-mismatch": "error"
+          }
+        },
+        {
+          "name": "Tap Host Settings and return to the same process",
+          "shell": "bash",
+          "env": {
+            "HOST_ARCHIVE_DIRECTORY": "${{ steps.host.outputs.download-path }}"
+          },
+          "run": "python3 tools/ios-ci/settings_ui_ci.py exercise 2>&1 | tee \"$SETTINGS_EVIDENCE/settings-ui-run.log\""
+        },
+        {
+          "name": "Keep Settings evidence on success or failure",
+          "if": "always()",
+          "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+          "with": {
+            "name": "ios-settings-ui-evidence",
+            "path": "${{ env.SETTINGS_EVIDENCE }}/settings-ui-*.log\n${{ env.SETTINGS_EVIDENCE }}/settings-ui-source.json\n${{ env.SETTINGS_EVIDENCE }}/settings-ui-*/simulator-smoke.json\n${{ env.SETTINGS_EVIDENCE }}/settings-ui-*/settings-ui-host-log.txt\n${{ env.SETTINGS_EVIDENCE }}/settings-ui-*/settings-ui-xcodebuild.log\n${{ env.SETTINGS_EVIDENCE }}/settings-ui-*/settings-ui-summary.json\n${{ env.SETTINGS_EVIDENCE }}/settings-ui-*/settings-ui.xcresult/**",
             "retention-days": 3,
             "if-no-files-found": "warn"
           }
