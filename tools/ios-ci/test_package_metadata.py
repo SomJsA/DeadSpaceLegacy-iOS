@@ -1,11 +1,16 @@
 """Check device-family preparation without an Apple SDK or app package."""
 
+import json
 from pathlib import Path
 import plistlib
+import tempfile
 import unittest
+from unittest.mock import patch
 
-from package_host import VERSION, bundle_metadata, output_directory
+from package_host import SETTINGS_PLIST, VERSION, bundle_metadata, output_directory, package
 from simulator_smoke import IPHONE_SE3_SIMULATOR, select_simulator_device
+
+IOS_CI = Path(__file__).resolve().parent
 
 
 class PackageMetadataTest(unittest.TestCase):
@@ -58,6 +63,50 @@ class SimulatorSelectionTest(unittest.TestCase):
         other = {'name': 'iPhone 13', 'identifier': 'iphone13'}
         with self.assertRaisesRegex(RuntimeError, 'iPhone SE'):
             select_simulator_device([other], 'universal')
+
+
+class HostSettingsTest(unittest.TestCase):
+    def test_bundle_presents_the_supported_frame_rate_options(self):
+        specifier, = plistlib.loads((IOS_CI / SETTINGS_PLIST).read_bytes())['PreferenceSpecifiers']
+        self.assertEqual(specifier['Type'], 'PSMultiValueSpecifier')
+        self.assertEqual(specifier['Key'], 'DSHostFrameRateLimit')
+        self.assertEqual(specifier['DefaultValue'], 0)
+        self.assertEqual(specifier['Values'], [0, 30, 60, 70, -1])
+        self.assertEqual(len(specifier['Titles']), len(specifier['Values']))
+
+    def test_package_copies_settings_into_both_app_families(self):
+        for family in ('ipad', 'universal'):
+            with self.subTest(family=family), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                settings = root / 'tools/ios-ci' / SETTINGS_PLIST
+                settings.parent.mkdir(parents=True)
+                settings.write_bytes((IOS_CI / SETTINGS_PLIST).read_bytes())
+                binary = root / 'test-host'
+                binary.write_bytes(b'test fixture')
+                (root / 'touchHLE_default_options.txt').write_bytes(b'')
+                with patch('package_host.inspect_macho', return_value={'architectures': ['arm64']}):
+                    app = package(root, binary, simulator=True, device_family=family)
+                self.assertEqual((app / SETTINGS_PLIST).read_bytes(), settings.read_bytes())
+                out = output_directory(root, family)
+                manifest = json.loads((out / 'simulator-manifest.json').read_bytes())
+                self.assertEqual(manifest['host_settings'], SETTINGS_PLIST)
+                self.assertFalse(list(out.glob('*.ipa')))
+
+
+class WorkflowDispatchTest(unittest.TestCase):
+    def test_manual_apple_job_passes_the_device_family_and_keeps_its_outputs(self):
+        workflow = json.loads((IOS_CI.parents[1] / '.github/workflows/ios-host.yml').read_bytes())
+        inputs = workflow['on']['workflow_dispatch']['inputs']
+        self.assertIn('device-host', inputs['stage']['options'])
+        self.assertEqual(inputs['device_family']['default'], 'ipad')
+        self.assertIn('universal', inputs['device_family']['options'])
+        job = workflow['jobs']['apple']
+        build = next(step for step in job['steps'] if step.get('name') == 'Core tests and complete iOS build')
+        self.assertEqual(build['env']['DEVICE_FAMILY'], '${{ inputs.device_family }}')
+        self.assertIn('--device-family "$DEVICE_FAMILY"', build['run'])
+        self.assertIn('apple-build-results/universal', job['env']['IOS_EVIDENCE_DIRECTORY'])
+        artifacts = next(step['with'] for step in job['steps'] if step.get('name') == 'Keep build evidence')
+        self.assertIn('${{ env.IOS_EVIDENCE_DIRECTORY }}/*.ipa', artifacts['path'].splitlines())
 
 
 if __name__ == '__main__':

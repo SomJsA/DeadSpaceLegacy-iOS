@@ -3,7 +3,22 @@
 #include "SDL.h"
 #include "SDL_syswm.h"
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
+
+int32_t touchhle_ios_fps_limit_preference(void) {
+    @autoreleasepool {
+        id preference = [[NSUserDefaults standardUserDefaults] objectForKey:@"DSHostFrameRateLimit"];
+        if (![preference isKindOfClass:[NSNumber class]])
+            return 0;
+        // Keep unexpected values from being truncated into a valid setting.
+        double value = [preference doubleValue];
+        if (!(value >= INT32_MIN && value <= INT32_MAX))
+            return 0;
+        int32_t integer = (int32_t)value;
+        return value == integer ? integer : 0;
+    }
+}
 
 bool touchhle_ios_landing_label(void *raw, const char *text) {
     SDL_SysWMinfo info;

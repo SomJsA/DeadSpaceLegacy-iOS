@@ -11,10 +11,21 @@
           "options": [
             "check",
             "device-library",
+            "device-host",
             "integrated",
             "simulator",
             "review-image",
             "simulator-game"
+          ]
+        },
+        "device_family": {
+          "description": "Package target for Apple builds",
+          "type": "choice",
+          "required": true,
+          "default": "ipad",
+          "options": [
+            "ipad",
+            "universal"
           ]
         },
         "artifact_run": {
@@ -44,6 +55,9 @@
     "apple": {
       "runs-on": "${{ inputs.stage == 'review-image' && 'ubuntu-latest' || 'macos-15' }}",
       "timeout-minutes": 20,
+      "env": {
+        "IOS_EVIDENCE_DIRECTORY": "${{ inputs.stage != 'review-image' && inputs.device_family == 'universal' && 'apple-build-results/universal' || 'apple-build-results' }}"
+      },
       "steps": [
         {
           "uses": "actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09",
@@ -64,9 +78,10 @@
         {
           "name": "Core tests and complete iOS build",
           "env": {
-            "BUILD_STAGE": "${{ inputs.stage }}"
+            "BUILD_STAGE": "${{ inputs.stage }}",
+            "DEVICE_FAMILY": "${{ inputs.device_family }}"
           },
-          "run": "python3 tools/ios-ci/build.py --stage \"$BUILD_STAGE\"",
+          "run": "python3 tools/ios-ci/build.py --stage \"$BUILD_STAGE\" --device-family \"$DEVICE_FAMILY\"",
           "if": "${{ inputs.stage != 'review-image' }}"
         },
         {
@@ -84,7 +99,7 @@
           "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
           "with": {
             "name": "apple-nojit-build-evidence",
-            "path": "apple-build-results/*.log\napple-build-results/*.json\napple-build-results/*.ipa\napple-build-results/*.png\napple-build-results/*.ips\napple-build-results/*.txt\napple-build-results/*.zip",
+            "path": "${{ env.IOS_EVIDENCE_DIRECTORY }}/*.log\n${{ env.IOS_EVIDENCE_DIRECTORY }}/*.json\n${{ env.IOS_EVIDENCE_DIRECTORY }}/*.ipa\n${{ env.IOS_EVIDENCE_DIRECTORY }}/*.png\n${{ env.IOS_EVIDENCE_DIRECTORY }}/*.ips\n${{ env.IOS_EVIDENCE_DIRECTORY }}/*.txt\n${{ env.IOS_EVIDENCE_DIRECTORY }}/*.zip",
             "retention-days": 3,
             "if-no-files-found": "warn"
           }

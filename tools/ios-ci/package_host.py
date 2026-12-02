@@ -13,6 +13,7 @@ VERSION='0.4.2'
 BUILD='1'
 BUNDLE_ID='dev.somjs.deadspacelegacy.nojithost'
 DEVICE_FAMILIES = {'ipad': (2,), 'universal': (1, 2)}
+SETTINGS_PLIST = 'Settings.bundle/Root.plist'
 
 
 def output_directory(root, device_family):
@@ -128,6 +129,9 @@ def package(root, binary, simulator=False, *, device_family='ipad'):
     executable.chmod(0o755)
     macho = inspect_macho(executable, simulator)
     (app/'Info.plist').write_bytes(plistlib.dumps(info,sort_keys=True))
+    settings = app / SETTINGS_PLIST
+    settings.parent.mkdir()
+    shutil.copyfile(root / 'tools/ios-ci' / SETTINGS_PLIST, settings)
     resources=[]
     for directory in ['touchHLE_fonts','touchHLE_dylibs','touchHLE_ds_fonts']:
         resources += [f for f in (root/directory).rglob('*') if f.is_file()]
@@ -139,13 +143,19 @@ def package(root, binary, simulator=False, *, device_family='ipad'):
     ipa=None
     if ipa_name:
         ipa = out / ipa_name
+        payload_prefix = 'Payload/DSNoJITHost.app/'
+        files = (executable.name, 'Info.plist', 'host-resources.zip', SETTINGS_PLIST)
         with zipfile.ZipFile(ipa,'x') as archive:
-            for f in sorted(app.iterdir()):add_file(archive,f,'Payload/DSNoJITHost.app/'+f.name,f.name==executable.name)
+            for name in sorted(files):
+                add_file(archive, app / name, payload_prefix + name, name == executable.name)
         with zipfile.ZipFile(ipa) as archive:
-            assert archive.testzip() is None and len(archive.namelist())==3
-            assert plistlib.loads(archive.read('Payload/DSNoJITHost.app/Info.plist'))==info
+            assert archive.testzip() is None
+            assert set(archive.namelist()) == {payload_prefix + name for name in files}
+            assert plistlib.loads(archive.read(payload_prefix+'Info.plist'))==info
+            assert archive.read(payload_prefix + SETTINGS_PLIST) == settings.read_bytes()
     manifest={'version':VERSION,'build':BUILD,'bundle_id':BUNDLE_ID,'device_family':info['UIDeviceFamily'],
               'package_target':device_family,
+              'host_settings':SETTINGS_PLIST,
               'minimum_os_version':'15.0','developer_signed':False,'requires_local_signing':not simulator,
               'provisioning_profile':False,'entitlements':{},'jit':False,'wx_segments':False,
               'embedded_native_frameworks':[],'embedded_native_dylibs':[],
