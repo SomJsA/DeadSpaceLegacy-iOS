@@ -18,8 +18,10 @@ final class HostSettingsUITests: XCTestCase {
         tap(host.buttons["host-settings-button"])
         XCTAssertTrue(settings.wait(for: .runningForeground, timeout: 15), "Settings did not open")
 
-        if settings.navigationBars["Apps"].waitForExistence(timeout: 5) {
-            tap(settings.buttons[hostBundleIdentifier])
+        let identifier = NSPredicate(format: "identifier == %@", hostBundleIdentifier)
+        let appRow = settings.buttons.matching(identifier).firstMatch
+        if appRow.waitForExistence(timeout: 12) {
+            tap(appRow)
         }
         if !settings.navigationBars["Frame Rate Limit"].exists {
             tap(settingsRow("Frame Rate Limit", in: settings))
