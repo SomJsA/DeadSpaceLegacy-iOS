@@ -2,9 +2,11 @@
 import XCTest
 
 final class HostSettingsUITests: XCTestCase {
+    private let hostBundleIdentifier = "dev.somjs.deadspacelegacy.nojithost"
+
     func testFrameRateRoundTrip() {
         continueAfterFailure = false
-        let host = XCUIApplication(bundleIdentifier: "dev.somjs.deadspacelegacy.nojithost")
+        let host = XCUIApplication(bundleIdentifier: hostBundleIdentifier)
         let settings = XCUIApplication(bundleIdentifier: "com.apple.Preferences")
 
         activateRunningHost(host)
@@ -16,6 +18,9 @@ final class HostSettingsUITests: XCTestCase {
         tap(host.buttons["host-settings-button"])
         XCTAssertTrue(settings.wait(for: .runningForeground, timeout: 15), "Settings did not open")
 
+        if settings.navigationBars["Apps"].waitForExistence(timeout: 5) {
+            tap(settings.buttons[hostBundleIdentifier])
+        }
         if !settings.navigationBars["Frame Rate Limit"].exists {
             tap(settingsRow("Frame Rate Limit", in: settings))
         }
@@ -28,13 +33,16 @@ final class HostSettingsUITests: XCTestCase {
     }
 
     private func settingsRow(_ title: String, in settings: XCUIApplication) -> XCUIElement {
+        let row = NSPredicate(format: "label == %@ OR label BEGINSWITH %@", title, title + ",")
+        let button = settings.buttons.matching(row).firstMatch
+        if button.waitForExistence(timeout: 2) {
+            return button
+        }
         let label = settings.staticTexts[title].firstMatch
         if label.waitForExistence(timeout: 2) {
             return label
         }
-        return settings.cells.matching(
-            NSPredicate(format: "label == %@ OR label BEGINSWITH %@", title, title + ",")
-        ).firstMatch
+        return settings.cells.matching(row).firstMatch
     }
 
     private func activateRunningHost(_ host: XCUIApplication) {
