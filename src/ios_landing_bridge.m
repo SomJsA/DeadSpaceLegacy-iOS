@@ -1,5 +1,7 @@
 /* This Source Code Form is subject to the Mozilla Public License, v. 2.0. */
 #import <UIKit/UIKit.h>
+#import <TargetConditionals.h>
+#import <objc/runtime.h>
 #include "SDL.h"
 #include "SDL_syswm.h"
 #include <stdbool.h>
@@ -32,36 +34,73 @@ int32_t touchhle_ios_fps_limit_preference(void) {
 }
 @end
 
-static UIView *touchhle_ios_landing_view(void *raw) {
+@interface TouchHLEHostOverlay : UIView
+@end
+
+@implementation TouchHLEHostOverlay
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *hit = [super hitTest:point withEvent:event];
+    return hit == self ? nil : hit;
+}
+@end
+
+static char hostOverlayKey;
+
+static UIWindow *touchhle_ios_window(SDL_Window *window) {
     SDL_SysWMinfo info;
     SDL_VERSION(&info.version);
-    if (!raw || !SDL_GetWindowWMInfo((SDL_Window *)raw, &info) || info.subsystem != SDL_SYSWM_UIKIT)
+    if (!window || !SDL_GetWindowWMInfo(window, &info) || info.subsystem != SDL_SYSWM_UIKIT)
         return nil;
-    UIWindow *window = info.info.uikit.window;
-    return window.rootViewController.view;
+    return info.info.uikit.window;
 }
 
-bool touchhle_ios_landing_update_settings(void *raw, const char *subtitle) {
-    @autoreleasepool {
-        for (UIView *subview in touchhle_ios_landing_view(raw).subviews) {
-            if ([subview isKindOfClass:[TouchHLESettingsButton class]]) {
-                UIButton *button = (UIButton *)subview;
-                UIButtonConfiguration *configuration = button.configuration;
-                configuration.subtitle = [NSString stringWithUTF8String:subtitle];
-                button.configuration = configuration;
-                return true;
-            }
-        }
+// SDL owns the window and replaces its controller's root view when activating
+// other drawables. Keep one overlay alive for the lifetime of the native window.
+static TouchHLEHostOverlay *host_overlay(UIWindow *window) {
+    return objc_getAssociatedObject(window, &hostOverlayKey);
+}
+
+static void attach_overlay(TouchHLEHostOverlay *overlay, UIView *drawable) {
+    if (!overlay || !drawable || overlay.superview == drawable) return;
+    [overlay removeFromSuperview];
+    [drawable addSubview:overlay];
+    UILayoutGuide *safe = drawable.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [overlay.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
+        [overlay.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
+        [overlay.topAnchor constraintEqualToAnchor:safe.topAnchor],
+        [overlay.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],
+    ]];
+}
+
+static TouchHLESettingsButton *settings_button(TouchHLEHostOverlay *overlay) {
+    for (UIView *subview in overlay.subviews) {
+        if ([subview isKindOfClass:[TouchHLESettingsButton class]])
+            return (TouchHLESettingsButton *)subview;
     }
-    return false;
+    return nil;
 }
 
-bool touchhle_ios_landing_install(void *raw, const char *text, const char *subtitle) {
-    UIView *view = touchhle_ios_landing_view(raw);
+bool touchhle_ios_landing_set(SDL_Window *sdlWindow, const char *text, const char *subtitle) {
+    UIWindow *window = touchhle_ios_window(sdlWindow);
+    UIView *view = window.rootViewController.view;
     if (!view) return false;
     @autoreleasepool {
+        TouchHLEHostOverlay *overlay = host_overlay(window);
+        if (overlay) {
+            UIButton *button = settings_button(overlay);
+            UIButtonConfiguration *configuration = button.configuration;
+            configuration.subtitle = [NSString stringWithUTF8String:subtitle];
+            button.configuration = configuration;
+            attach_overlay(overlay, view);
+            return true;
+        }
+        overlay = [[TouchHLEHostOverlay alloc] initWithFrame:CGRectZero];
+        overlay.translatesAutoresizingMaskIntoConstraints = NO;
+
         UILabel *label = [[UILabel alloc] init];
         label.translatesAutoresizingMaskIntoConstraints = NO;
+        label.userInteractionEnabled = NO;
         label.numberOfLines = 0;
         label.textAlignment = NSTextAlignmentCenter;
         label.textColor = [UIColor whiteColor];
@@ -81,25 +120,27 @@ bool touchhle_ios_landing_install(void *raw, const char *text, const char *subti
         [button addTarget:button action:@selector(openHostSettings)
             forControlEvents:UIControlEventPrimaryActionTriggered];
 
-        [view addSubview:label];
-        [view addSubview:button];
-        UILayoutGuide *safe = view.safeAreaLayoutGuide;
+        [overlay addSubview:label];
+        [overlay addSubview:button];
         // Keep the instructions centered when there is space. Move them up
         // when the footer needs room, including in landscape.
-        NSLayoutConstraint *centerMessage = [label.centerYAnchor constraintEqualToAnchor:view.centerYAnchor];
+        NSLayoutConstraint *centerMessage = [label.centerYAnchor constraintEqualToAnchor:overlay.centerYAnchor];
         centerMessage.priority = UILayoutPriorityDefaultLow;
         [NSLayoutConstraint activateConstraints:@[
-            [label.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:32],
-            [label.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-32],
-            [label.topAnchor constraintGreaterThanOrEqualToAnchor:safe.topAnchor constant:12],
+            [label.leadingAnchor constraintEqualToAnchor:overlay.leadingAnchor constant:32],
+            [label.trailingAnchor constraintEqualToAnchor:overlay.trailingAnchor constant:-32],
+            [label.topAnchor constraintGreaterThanOrEqualToAnchor:overlay.topAnchor constant:12],
             [label.bottomAnchor constraintLessThanOrEqualToAnchor:button.topAnchor constant:-8],
             centerMessage,
-            [button.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
-            [button.leadingAnchor constraintGreaterThanOrEqualToAnchor:safe.leadingAnchor constant:16],
-            [button.trailingAnchor constraintLessThanOrEqualToAnchor:safe.trailingAnchor constant:-16],
-            [button.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-12],
+            [button.centerXAnchor constraintEqualToAnchor:overlay.centerXAnchor],
+            [button.leadingAnchor constraintGreaterThanOrEqualToAnchor:overlay.leadingAnchor constant:16],
+            [button.trailingAnchor constraintLessThanOrEqualToAnchor:overlay.trailingAnchor constant:-16],
+            [button.bottomAnchor constraintEqualToAnchor:overlay.bottomAnchor constant:-12],
             [button.heightAnchor constraintGreaterThanOrEqualToConstant:44],
         ]];
+        objc_setAssociatedObject(window, &hostOverlayKey, overlay, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        attach_overlay(overlay, view);
+        [overlay release];
         [button release];
         [label release];
     }
@@ -123,22 +164,89 @@ int touchhle_ios_activate_current_view(SDL_Window *window) {
         if (!context || ![context respondsToSelector:@selector(sdlView)])
             return SDL_SetError("Current UIKit GL context has no SDL view");
         UIView *view = [(id<TouchHLESDLContextView>)context sdlView];
-        SDL_SysWMinfo info;
-        SDL_VERSION(&info.version);
-        if (!window || !SDL_GetWindowWMInfo(window, &info) || info.subsystem != SDL_SYSWM_UIKIT)
+        UIWindow *nativeWindow = touchhle_ios_window(window);
+        if (!nativeWindow)
             return SDL_SetError("Current GL view requires its UIKit SDL window");
         if (!view || ![view respondsToSelector:@selector(setSDLWindow:)])
             return SDL_SetError("Current UIKit drawable is not an SDL window view");
-        if (info.info.uikit.window.rootViewController.view == view)
+        if (nativeWindow.rootViewController.view == view)
             return 0;
         // Keep the offscreen view alive while SDL removes/reinserts its owner.
         [view retain];
         [(id<TouchHLESDLWindowView>)view setSDLWindow:NULL];
         [(id<TouchHLESDLWindowView>)view setSDLWindow:window];
         [view release];
-        if (info.info.uikit.window.rootViewController.view != view)
+        if (nativeWindow.rootViewController.view != view)
             return SDL_SetError("SDL failed to restore the current GL drawable view");
+        attach_overlay(host_overlay(nativeWindow), view);
         fprintf(stderr, "[IOSHost] restored active SDL GL view before window presentation\n");
         return 0;
     }
 }
+
+#if TARGET_OS_SIMULATOR
+static bool overlay_matches_drawable(UIWindow *window, UIView *drawable,
+                                     TouchHLEHostOverlay *overlay, UIButton *button) {
+    if (window.rootViewController.view != drawable
+        || host_overlay(window) != overlay || overlay.superview != drawable
+        || settings_button(overlay) != button || overlay.subviews.count != 2) {
+        fprintf(stderr, "[IOSHost] simulator overlay attachment or identity mismatch\n");
+        return false;
+    }
+    [window layoutIfNeeded];
+    CGRect safe = drawable.safeAreaLayoutGuide.layoutFrame;
+    if (CGRectIsEmpty(safe) || CGRectIsEmpty(overlay.frame)
+        || !CGRectContainsRect(CGRectInset(safe, -0.5, -0.5), overlay.frame)
+        || !CGRectContainsRect(CGRectInset(overlay.frame, -0.5, -0.5), safe)
+        || CGRectGetHeight(button.frame) < 44
+        || !CGRectContainsRect(overlay.bounds, button.frame)) {
+        fprintf(stderr, "[IOSHost] simulator overlay safe area or button geometry mismatch\n");
+        return false;
+    }
+
+    CGPoint center = [overlay convertPoint:button.center toView:drawable];
+    CGPoint empty = [overlay convertPoint:CGPointMake(1, 1) toView:drawable];
+    UIView *hit = [drawable hitTest:center withEvent:nil];
+    if ((hit == button || [hit isDescendantOfView:button])
+        && [drawable hitTest:empty withEvent:nil] == drawable) return true;
+    fprintf(stderr, "[IOSHost] simulator overlay button or pass-through hit mismatch\n");
+    return false;
+}
+
+// Simulator smoke test. Use two actual SDL contexts, with the same overlay
+// and button surviving both ways on the existing app window.
+bool touchhle_ios_validate_landing_overlay(SDL_Window *window, const char *text,
+                                           const char *subtitle) {
+    @autoreleasepool {
+        UIWindow *nativeWindow = touchhle_ios_window(window);
+        if (!nativeWindow) return false;
+        TouchHLEHostOverlay *overlay = host_overlay(nativeWindow);
+        UIButton *button = settings_button(overlay);
+        SDL_GLContext original = SDL_GL_GetCurrentContext();
+        UIView *originalView = nativeWindow.rootViewController.view;
+        if (!original || !originalView || !overlay || !button
+            || !touchhle_ios_landing_set(window, text, subtitle)
+            || !overlay_matches_drawable(nativeWindow, originalView, overlay, button)) return false;
+
+        SDL_GLContext alternate = SDL_GL_CreateContext(window);
+        if (!alternate) {
+            fprintf(stderr, "[IOSHost] simulator overlay could not create second SDL context: %s\n",
+                    SDL_GetError());
+            return false;
+        }
+        UIView *alternateView = nativeWindow.rootViewController.view;
+        bool switched = alternateView && alternateView != originalView
+            && SDL_GL_MakeCurrent(window, original) == 0
+            && touchhle_ios_activate_current_view(window) == 0
+            && overlay_matches_drawable(nativeWindow, originalView, overlay, button)
+            && SDL_GL_MakeCurrent(window, alternate) == 0
+            && touchhle_ios_activate_current_view(window) == 0
+            && overlay_matches_drawable(nativeWindow, alternateView, overlay, button);
+        bool restored = SDL_GL_MakeCurrent(window, original) == 0
+            && touchhle_ios_activate_current_view(window) == 0;
+        SDL_GL_DeleteContext(alternate);
+        return switched && restored
+            && overlay_matches_drawable(nativeWindow, originalView, overlay, button);
+    }
+}
+#endif

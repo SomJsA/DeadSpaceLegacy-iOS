@@ -1,5 +1,6 @@
 """Launch the complete HLE host in an isolated, ephemeral iOS simulator."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import time
@@ -27,8 +28,8 @@ def select_simulator_device(types, device_family):
 def smoke(root, app, *, device_family='ipad'):
     root = Path(root)
     out = output_directory(root, device_family)
-    def cmd(args):
-        result=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+    def cmd(args, *, env=None):
+        result=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,env=env)
         if result.returncode:raise RuntimeError(' '.join(args)+'\n'+result.stdout[-3000:])
         return result.stdout.strip()
     runtimes=json.loads(cmd(['xcrun','simctl','list','runtimes','-j']))['runtimes']
@@ -44,7 +45,9 @@ def smoke(root, app, *, device_family='ipad'):
         cmd(['xcrun','simctl','boot',udid]);cmd(['xcrun','simctl','bootstatus',udid,'-b'])
         cmd(['codesign','--force','--sign','-','--timestamp=none',str(app)])
         cmd(['xcrun','simctl','install',udid,str(app)])
-        result['launch']=cmd(['xcrun','simctl','launch',udid,'dev.somjs.deadspacelegacy.nojithost'])
+        launch_env = dict(os.environ, SIMCTL_CHILD_TOUCHHLE_IOS_VALIDATE_LANDING_OVERLAY='1')
+        result['launch']=cmd(['xcrun','simctl','launch',udid,'dev.somjs.deadspacelegacy.nojithost'],
+                             env=launch_env)
         time.sleep(12)
         processes=cmd(['xcrun','simctl','spawn',udid,'launchctl','list'])
         result['process_alive']=any('dev.somjs.deadspacelegacy.nojithost' in line and line.split()[0].isdigit() for line in processes.splitlines() if line.split())
@@ -75,10 +78,13 @@ def smoke(root, app, *, device_family='ipad'):
             result['image_contract']=assess(out/'simulator-mobile-setup.png')
             result['visible_ui']=result['image_contract']['accepted']
         result['mobile_setup_ready']='mobile-landing-ready; Android baseline; desktop mappings disabled' in text
+        result['host_overlay_validated']=(
+            'setup overlay passed safe area, hit testing and SDL drawable restoration' in text
+        )
         result['host_log_written']=bool(text)
         result['interpreter_selected']='CPU backend: interpreter' in text
         result['error_in_log']=any(word in text for word in ['[IOSHost] core failed:','[IOSHost] panic caught','[IOSHost] setup failed:','panicked at'])
-        if not result['mobile_setup_ready'] or not result['host_log_written'] or result['error_in_log'] or not result['process_alive'] or not result['visible_ui']:
+        if not result['mobile_setup_ready'] or not result['host_overlay_validated'] or not result['host_log_written'] or result['error_in_log'] or not result['process_alive'] or not result['visible_ui']:
             raise RuntimeError('Simulator host reported a startup failure; see simulator-host-log.txt')
     finally:
         crash_dir=Path.home()/'Library/Logs/DiagnosticReports'
