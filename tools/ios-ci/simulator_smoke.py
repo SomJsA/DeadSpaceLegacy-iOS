@@ -24,17 +24,25 @@ def select_simulator_device(types, device_family):
     return (preferred or ipads)[0]
 
 
-def smoke(root, app, *, device_family='ipad'):
+def select_simulator_runtime(runtimes, version=None):
+    available = [runtime for runtime in runtimes
+                 if runtime.get('isAvailable') and 'iOS' in runtime['identifier']
+                 and (version is None or runtime['version'] == version)]
+    if not available:
+        kind = f'iOS {version}' if version is not None else 'iOS'
+        raise RuntimeError(f'No installed {kind} simulator runtime; no paid/download fallback was started')
+    return max(available, key=lambda runtime: tuple(map(int, runtime['version'].split('.'))))
+
+
+def smoke(root, app, *, device_family='ipad', settings_ui_output=None, runtime_version=None):
     root = Path(root)
-    out = output_directory(root, device_family)
+    out = settings_ui_output if settings_ui_output is not None else output_directory(root, device_family)
     def cmd(args):
         result=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
         if result.returncode:raise RuntimeError(' '.join(args)+'\n'+result.stdout[-3000:])
         return result.stdout.strip()
     runtimes=json.loads(cmd(['xcrun','simctl','list','runtimes','-j']))['runtimes']
-    available=[r for r in runtimes if r.get('isAvailable') and 'iOS' in r['identifier']]
-    if not available:raise RuntimeError('No installed iOS simulator runtime; no paid/download fallback was started')
-    runtime=max(available,key=lambda r:tuple(int(n) for n in r['version'].split('.')))
+    runtime = select_simulator_runtime(runtimes, runtime_version)
     types=json.loads(cmd(['xcrun','simctl','list','devicetypes','-j']))['devicetypes']
     device = select_simulator_device(types, device_family)
     udid=cmd(['xcrun','simctl','create','DS-NoJIT-CI',device['identifier'],runtime['identifier']])
@@ -80,6 +88,10 @@ def smoke(root, app, *, device_family='ipad'):
         result['error_in_log']=any(word in text for word in ['[IOSHost] core failed:','[IOSHost] panic caught','[IOSHost] setup failed:','panicked at'])
         if not result['mobile_setup_ready'] or not result['host_log_written'] or result['error_in_log'] or not result['process_alive'] or not result['visible_ui']:
             raise RuntimeError('Simulator host reported a startup failure; see simulator-host-log.txt')
+        if settings_ui_output is not None:
+            from settings_ui import run_settings_ui
+            result['xcode_version'] = cmd(['xcodebuild', '-version'])
+            result['settings_ui'] = run_settings_ui(udid, log, out)
     finally:
         crash_dir=Path.home()/'Library/Logs/DiagnosticReports'
         for crash in crash_dir.glob('DSNoJITHost*.ips'):

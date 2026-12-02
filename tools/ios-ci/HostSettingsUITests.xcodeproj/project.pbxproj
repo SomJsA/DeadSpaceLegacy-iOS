@@ -1,0 +1,104 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 56;
+	objects = {
+		D5C9310E0000000000000001 = {
+			isa = PBXProject;
+			buildConfigurationList = D5C9310E000000000000000C;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			knownRegions = (en, Base);
+			mainGroup = D5C9310E0000000000000002;
+			productRefGroup = D5C9310E0000000000000004;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (D5C9310E0000000000000009);
+		};
+		D5C9310E0000000000000002 = {
+			isa = PBXGroup;
+			children = (D5C9310E0000000000000003, D5C9310E0000000000000004);
+			sourceTree = "<group>";
+		};
+		D5C9310E0000000000000003 = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = HostSettingsUITests.swift;
+			sourceTree = "<group>";
+		};
+		D5C9310E0000000000000004 = {
+			isa = PBXGroup;
+			children = (D5C9310E0000000000000005);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		D5C9310E0000000000000005 = {
+			isa = PBXFileReference;
+			explicitFileType = wrapper.cfbundle;
+			path = HostSettingsUITests.xctest;
+			sourceTree = BUILT_PRODUCTS_DIR;
+		};
+		D5C9310E0000000000000006 = {
+			isa = PBXBuildFile;
+			fileRef = D5C9310E0000000000000003;
+		};
+		D5C9310E0000000000000007 = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (D5C9310E0000000000000006);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D5C9310E0000000000000008 = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D5C9310E0000000000000009 = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = D5C9310E000000000000000A;
+			buildPhases = (D5C9310E0000000000000007, D5C9310E0000000000000008);
+			buildRules = ();
+			dependencies = ();
+			name = HostSettingsUITests;
+			productName = HostSettingsUITests;
+			productReference = D5C9310E0000000000000005;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+		D5C9310E000000000000000A = {
+			isa = XCConfigurationList;
+			buildConfigurations = (D5C9310E000000000000000B);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		D5C9310E000000000000000B = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = dev.somjs.deadspacelegacy.hostsettingsuitests;
+				PRODUCT_NAME = HostSettingsUITests;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				USES_XCTRUNNER = YES;
+			};
+			name = Debug;
+		};
+		D5C9310E000000000000000C = {
+			isa = XCConfigurationList;
+			buildConfigurations = (D5C9310E000000000000000D);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		D5C9310E000000000000000D = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				SDKROOT = iphonesimulator;
+				SUPPORTED_PLATFORMS = iphonesimulator;
+			};
+			name = Debug;
+		};
+	};
+	rootObject = D5C9310E0000000000000001;
+}

@@ -34,6 +34,16 @@ The universal target still needs an Apple-toolchain build, local signing and ins
 
 Open **Host Settings** on the setup screen to reach **DS NoJIT Host** in the iOS Settings app. **Frame Rate Limit** offers 30, 60 and 70 frames per second, plus **No Software Limit**. On return, the setup screen reads the current preference and updates the value shown for the next launch. Frame pacing uses the selected value on a full relaunch. **Use Game Options** follows the normal default and Documents options. [Apple settings interface documentation](https://developer.apple.com/documentation/foundation/adding-a-settings-interface-to-your-app)
 
+### Simulator Settings round trip
+
+Run the native UI test on a Mac with Xcode and a compatible installed iOS Simulator runtime. The default follows the active simulator SDK, such as iOS 18.5 with Xcode 16.4. Use `--runtime` to select another compatible installed version. Pass the simulator `DSNoJITHost.app` from the existing simulator artifact. The test creates a disposable iPhone SE (3rd generation) simulator by default. Add `--device-family ipad` for the iPad setup check. [Xcode SDK and runtime support](https://developer.apple.com/xcode/system-requirements/)
+
+```sh
+python3 tools/ios-ci/settings_ui.py /path/to/DSNoJITHost.app
+```
+
+XCUITest taps **Host Settings**, chooses **30 FPS**, and foregrounds the installed host. It repeats the round trip to restore **Use Game Options**. The check requires XCUITest success, the same host PID throughout, and fresh log entries showing both values in order. Review the `settings-ui.xcresult` screenshots, `settings-ui-host-log.txt`, and `simulator-smoke.json` in the printed evidence directory. The test requires only the simulator app and uses local ad-hoc signing for its disposable copy.
+
 On iPhone and iPad, start on the setup screen and use the button to select 30 FPS in Settings. Return to the same app process and verify the button subtitle, the `[IOSHost] setup frame-rate preference: 30 FPS on next launch` log line, and visible instructions in portrait and landscape. Repeat with **Use Game Options** and check that the subtitle restores the default selection.
 
 During gameplay acceptance, select 30 FPS, relaunch with the original game present and look for `[IOSHost] applying system settings preference --fps-limit=30` in `host-log.txt`. Measure the resulting frame rate. Repeat with **Use Game Options** and verify that the game's existing preferences take effect.
