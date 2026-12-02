@@ -1,12 +1,32 @@
-"""Launch the complete HLE host in an isolated ephemeral iPad simulator."""
+"""Launch the complete HLE host in an isolated, ephemeral iOS simulator."""
 import json
 from pathlib import Path
 import subprocess
 import time
 import shutil
 
-def smoke(root,app):
-    root=Path(root);out=root/'apple-build-results'
+from package_host import output_directory
+
+IPHONE_SE3_SIMULATOR = 'com.apple.CoreSimulator.SimDeviceType.iPhone-SE-3rd-generation'
+
+
+def select_simulator_device(types, device_family):
+    if device_family == 'universal':
+        for device in types:
+            if device['identifier'] == IPHONE_SE3_SIMULATOR:
+                return device
+        raise RuntimeError('The installed Xcode does not list the iPhone SE (3rd generation) simulator type')
+
+    ipads = [device for device in types if 'iPad' in device['name']]
+    if not ipads:
+        raise RuntimeError('The installed Xcode does not list an iPad simulator type')
+    preferred = [device for device in ipads if '10th generation' in device['name']]
+    return (preferred or ipads)[0]
+
+
+def smoke(root, app, *, device_family='ipad'):
+    root = Path(root)
+    out = output_directory(root, device_family)
     def cmd(args):
         result=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
         if result.returncode:raise RuntimeError(' '.join(args)+'\n'+result.stdout[-3000:])
@@ -16,9 +36,7 @@ def smoke(root,app):
     if not available:raise RuntimeError('No installed iOS simulator runtime; no paid/download fallback was started')
     runtime=max(available,key=lambda r:tuple(int(n) for n in r['version'].split('.')))
     types=json.loads(cmd(['xcrun','simctl','list','devicetypes','-j']))['devicetypes']
-    devices=[d for d in types if 'iPad' in d['name']]
-    preferred=[d for d in devices if '10th generation' in d['name']]
-    device=(preferred or devices)[0]
+    device = select_simulator_device(types, device_family)
     udid=cmd(['xcrun','simctl','create','DS-NoJIT-CI',device['identifier'],runtime['identifier']])
     result={'simulator_runtime':runtime['name'],'simulator_type':device['name'],'game_present':False,'full_game_test':False}
     started=time.time()

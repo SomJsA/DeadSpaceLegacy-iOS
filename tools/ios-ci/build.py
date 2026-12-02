@@ -8,9 +8,16 @@ import subprocess
 import sys
 import time
 
+from package_host import DEVICE_FAMILIES, audit_resources, output_directory, package
+
 ROOT = Path(__file__).resolve().parents[2]
-OUT = ROOT / 'apple-build-results'
-OUT.mkdir(exist_ok=True)
+DEVICE_TARGET = ('aarch64-apple-ios', 'iphoneos')
+SIMULATOR_TARGET = ('aarch64-apple-ios-sim', 'iphonesimulator')
+HOST_TARGETS = {
+    'device-host': (DEVICE_TARGET,),
+    'integrated': (DEVICE_TARGET, SIMULATOR_TARGET),
+    'simulator': (SIMULATOR_TARGET,),
+}
 
 def run(args, label, env=None, cwd=ROOT):
     started = time.time()
@@ -27,10 +34,18 @@ def run(args, label, env=None, cwd=ROOT):
     return result
 
 parser = argparse.ArgumentParser()
-parser.add_argument('--stage', choices=['check', 'device-library', 'integrated', 'simulator'], default='check')
+parser.add_argument('--stage', choices=['check', 'device-library', *HOST_TARGETS], default='check')
+parser.add_argument(
+    '--device-family',
+    choices=DEVICE_FAMILIES,
+    default='ipad',
+    help='host package target (default: ipad; universal adds iPhone and uses an SE 3 setup smoke test when building a simulator host)',
+)
 args = parser.parse_args()
 if sys.platform != 'darwin':
     raise SystemExit('This stage requires real macOS with Xcode and the Apple iOS SDK.')
+OUT = output_directory(ROOT, args.device_family)
+OUT.mkdir(parents=True, exist_ok=True)
 sdk = subprocess.check_output(['xcrun','--sdk','iphoneos','--show-sdk-path'], text=True).strip()
 clang = subprocess.check_output(['xcrun','--sdk','iphoneos','--find','clang'], text=True).strip()
 clangxx = subprocess.check_output(['xcrun','--sdk','iphoneos','--find','clang++'], text=True).strip()
@@ -51,22 +66,19 @@ env.pop('RUSTFLAGS', None)
 env['CARGO_ENCODED_RUSTFLAGS'] = '\x1f'.join(flags)
 metadata = {'host':platform.platform(),'sdk':sdk,'deployment_target':'15.0',
             'cpu_backend':'interpreter','jit':False,'game_data_uploaded':False,
-            'stage':args.stage,'device_runtime':'not tested'}
+            'stage':args.stage,'package_target':args.device_family,'device_runtime':'not tested'}
 (OUT/'environment.json').write_text(json.dumps(metadata, indent=2)+'\n', encoding='utf-8')
 run(['rustc','-vV'], 'rust-version')
 run(['xcodebuild','-version'], 'xcode-version')
 if args.stage != 'simulator':
     run(['cargo','test','--release','--manifest-path','src/cpu/arm_interpreter/Cargo.toml'], 'portable-core-tests')
-if args.stage in ('integrated','simulator'):
-    from package_host import package, audit_resources
+if args.stage in HOST_TARGETS:
     from simulator_smoke import smoke
-    audit_resources(ROOT)
-    if args.stage == 'integrated':
+    audit_resources(ROOT, device_family=args.device_family)
+    if args.stage != 'simulator':
         run(['cargo','test','--locked','--manifest-path','tools/ios-ci/resource-cache-tests/Cargo.toml'], 'resource-cache-tests')
     env['CARGO_BUILD_JOBS']='2'
-    for target, sdk_name in [('aarch64-apple-ios','iphoneos'),('aarch64-apple-ios-sim','iphonesimulator')]:
-        if args.stage=='simulator' and sdk_name=='iphoneos':
-            continue
+    for target, sdk_name in HOST_TARGETS[args.stage]:
         active=env.copy()
         active['SDKROOT']=subprocess.check_output(['xcrun','--sdk',sdk_name,'--show-sdk-path'],text=True).strip()
         compiler=subprocess.check_output(['xcrun','--sdk',sdk_name,'--find','clang'],text=True).strip()
@@ -75,14 +87,19 @@ if args.stage in ('integrated','simulator'):
         active['CC_'+key]=compiler;active['CXX_'+key]=compilerxx
         run(['cargo','build','--locked','--bin','touchHLE','--profile','ios-integration','--target',target,
              '--no-default-features','--features','static,cpu-interpreter'],target+'-full-host',active)
-        app=package(ROOT,ROOT/'apple-target'/target/'ios-integration/touchHLE',target.endswith('-sim'))
+        app = package(
+            ROOT,
+            ROOT / 'apple-target' / target / 'ios-integration/touchHLE',
+            target.endswith('-sim'),
+            device_family=args.device_family,
+        )
         if target.endswith('-sim'):
             try:
-                smoke(ROOT,app)
+                smoke(ROOT, app, device_family=args.device_family)
             finally:
                 import shutil
                 shutil.make_archive(str(OUT/'simulator-app'),'zip',root_dir=app.parent,base_dir=app.name)
-    print('Integrated device package and simulator launch checks complete; real iPad game execution is still pending.')
+    print('Requested host stage complete. Physical-device game execution remains pending.')
     raise SystemExit(0)
 cmd = ['cargo', 'check' if args.stage=='check' else 'build', '--locked', '--lib',
        '--target','aarch64-apple-ios','--no-default-features','--features','static,cpu-interpreter']

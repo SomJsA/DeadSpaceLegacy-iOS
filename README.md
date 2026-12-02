@@ -4,6 +4,7 @@
 
 - [iOS 0.4.2 错误百出的实验预发布](https://github.com/SomJsA/DeadSpaceLegacy-iOS-NoJIT/releases/tag/ios-v0.4.2-experimental) 提供未签名的宿主 IPA、校验值和已知问题。
 - 模拟器实测到第一章移动教程及触控视角响应。完整流程、可听音频、性能和 iOS／iPadOS 真机游玩仍待验证。
+- [iPhone SE（第 3 代）构建准备 / Build preparation](dev-docs/IOS-IPHONE-SE3-PREP.md) 记录通用宿主的构建入口和真机验收范围。
 - 此分支保留 Android 基线的后续诊断源码。与附件对应的构建输入见 [0.4.2 源码 tag](https://github.com/SomJsA/DeadSpaceLegacy-iOS-NoJIT/tree/ios-v0.4.2-experimental)。
 - [Dead Space Mobile Community](https://github.com/SomJsA/DeadSpaceMobile-Community) 汇总各平台源码与发布入口。
 

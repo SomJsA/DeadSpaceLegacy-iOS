@@ -12,8 +12,15 @@ import zipfile
 VERSION='0.4.2'
 BUILD='1'
 BUNDLE_ID='dev.somjs.deadspacelegacy.nojithost'
+DEVICE_FAMILIES = {'ipad': (2,), 'universal': (1, 2)}
 
-def audit_resources(root):
+
+def output_directory(root, device_family):
+    out = Path(root) / 'apple-build-results'
+    return out if device_family == 'ipad' else out / device_family
+
+
+def audit_resources(root, *, device_family='ipad'):
     root=Path(root)
     font_names=sorted(set(re.findall(r'Self::from_resource_file\("([^"\n]+)"\)',(root/'src/font.rs').read_text(encoding='utf-8'))))
     for name in font_names:
@@ -30,7 +37,8 @@ def audit_resources(root):
         with file.open('rb') as stream:magic=stream.read(4)
         assert magic in (b'\xce\xfa\xed\xfe',b'\xca\xfe\xba\xbe',b'\xbe\xba\xfe\xca'), 'Invalid guest support library: '+file.name
     result={'required_fonts':font_names,'fonts_checked':len(font_names),'support_libraries_checked':len(dylibs),'status':'passed'}
-    out=root/'apple-build-results';out.mkdir(exist_ok=True)
+    out = output_directory(root, device_family)
+    out.mkdir(parents=True, exist_ok=True)
     (out/'resource-audit.json').write_text(json.dumps(result,indent=2)+'\n',encoding='utf-8')
     return result
 
@@ -70,23 +78,55 @@ def add_file(archive,source,name,executable=False):
     item.compress_type=zipfile.ZIP_DEFLATED
     archive.writestr(item,Path(source).read_bytes())
 
-def package(root,binary,simulator=False):
-    root=Path(root);out=root/'apple-build-results'
-    kind='simulator' if simulator else 'device'
-    app=out/kind/'Payload/DSNoJITHost.app';app.mkdir(parents=True)
-    executable=app/'DSNoJITHost';shutil.copy2(binary,executable);executable.chmod(0o755)
-    macho=inspect_macho(executable,simulator)
-    info={'CFBundleDevelopmentRegion':'en','CFBundleExecutable':executable.name,
-          'CFBundleIdentifier':BUNDLE_ID,'CFBundleInfoDictionaryVersion':'6.0',
-          'CFBundleName':'DSNoJITHost','CFBundleDisplayName':'DS NoJIT Host',
-          'CFBundlePackageType':'APPL','CFBundleShortVersionString':VERSION,'CFBundleVersion':BUILD,
-          'CFBundleSupportedPlatforms':['iPhoneSimulator' if simulator else 'iPhoneOS'],
-          'LSRequiresIPhoneOS':True,'MinimumOSVersion':'15.0','UIDeviceFamily':[2],
-          'UIFileSharingEnabled':True,'LSSupportsOpeningDocumentsInPlace':True,
-          'NSMotionUsageDescription':'Use device tilt as accelerometer input for the legacy game.',
-          'UIApplicationSupportsIndirectInputEvents':True,
-          'UILaunchScreen':{},'UIRequiresFullScreen':True,
-          'UISupportedInterfaceOrientations~ipad':['UIInterfaceOrientationPortrait','UIInterfaceOrientationPortraitUpsideDown','UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight']}
+def bundle_metadata(simulator=False, device_family='ipad'):
+    device_ids = list(DEVICE_FAMILIES[device_family])
+    portrait = 'UIInterfaceOrientationPortrait'
+    landscapes = [
+        'UIInterfaceOrientationLandscapeLeft',
+        'UIInterfaceOrientationLandscapeRight',
+    ]
+    info = {
+        'CFBundleDevelopmentRegion': 'en',
+        'CFBundleExecutable': 'DSNoJITHost',
+        'CFBundleIdentifier': BUNDLE_ID,
+        'CFBundleInfoDictionaryVersion': '6.0',
+        'CFBundleName': 'DSNoJITHost',
+        'CFBundleDisplayName': 'DS NoJIT Host',
+        'CFBundlePackageType': 'APPL',
+        'CFBundleShortVersionString': VERSION,
+        'CFBundleVersion': BUILD,
+        'CFBundleSupportedPlatforms': ['iPhoneSimulator' if simulator else 'iPhoneOS'],
+        'LSRequiresIPhoneOS': True,
+        'MinimumOSVersion': '15.0',
+        'UIDeviceFamily': device_ids,
+        'UIFileSharingEnabled': True,
+        'LSSupportsOpeningDocumentsInPlace': True,
+        'NSMotionUsageDescription': 'Use device tilt as accelerometer input for the legacy game.',
+        'UIApplicationSupportsIndirectInputEvents': True,
+        'UILaunchScreen': {},
+        'UIRequiresFullScreen': True,
+        'UISupportedInterfaceOrientations~ipad': [
+            portrait, 'UIInterfaceOrientationPortraitUpsideDown', *landscapes,
+        ],
+    }
+    if 1 in device_ids:
+        info['UISupportedInterfaceOrientations'] = [portrait, *landscapes]
+    model = 'Universal' if 1 in device_ids else 'iPad'
+    ipa_name = None if simulator else f'DS-NoJIT-{model}-Host-{VERSION}-unsigned.ipa'
+    return info, ipa_name
+
+
+def package(root, binary, simulator=False, *, device_family='ipad'):
+    info, ipa_name = bundle_metadata(simulator, device_family)
+    root = Path(root)
+    out = output_directory(root, device_family)
+    kind = 'simulator' if simulator else 'device'
+    app = out / kind / 'Payload/DSNoJITHost.app'
+    app.mkdir(parents=True)
+    executable = app / info['CFBundleExecutable']
+    shutil.copy2(binary, executable)
+    executable.chmod(0o755)
+    macho = inspect_macho(executable, simulator)
     (app/'Info.plist').write_bytes(plistlib.dumps(info,sort_keys=True))
     resources=[]
     for directory in ['touchHLE_fonts','touchHLE_dylibs','touchHLE_ds_fonts']:
@@ -97,24 +137,25 @@ def package(root,binary,simulator=False):
         for f in sorted(resources):add_file(archive,f,f.relative_to(root).as_posix())
     with zipfile.ZipFile(app/'host-resources.zip') as archive:assert archive.testzip() is None
     ipa=None
-    if not simulator:
-        ipa=out/f'DS-NoJIT-iPad-Host-{VERSION}-unsigned.ipa'
+    if ipa_name:
+        ipa = out / ipa_name
         with zipfile.ZipFile(ipa,'x') as archive:
             for f in sorted(app.iterdir()):add_file(archive,f,'Payload/DSNoJITHost.app/'+f.name,f.name==executable.name)
         with zipfile.ZipFile(ipa) as archive:
             assert archive.testzip() is None and len(archive.namelist())==3
             assert plistlib.loads(archive.read('Payload/DSNoJITHost.app/Info.plist'))==info
-    manifest={'version':VERSION,'build':BUILD,'bundle_id':BUNDLE_ID,'device_family':[2],
+    manifest={'version':VERSION,'build':BUILD,'bundle_id':BUNDLE_ID,'device_family':info['UIDeviceFamily'],
+              'package_target':device_family,
               'minimum_os_version':'15.0','developer_signed':False,'requires_local_signing':not simulator,
               'provisioning_profile':False,'entitlements':{},'jit':False,'wx_segments':False,
               'embedded_native_frameworks':[],'embedded_native_dylibs':[],
               'hle_support_libraries':'ARM32 guest support data in host-resources.zip, never native executable code',
               'cpu_features':['cpu-interpreter'],'game_ipa_bundled':False,
               'macho':macho,'runtime_validation':'pending','known_limitations':[
-              'First complete iOS host attempt; actual iPad game execution unverified',
+              'Physical-device game execution remains pending',
               'Simulator mobile setup smoke is not full-game or real-device acceptance',
               'No claims for game graphics, audio, touch, lifecycle, saves or performance'],
-              'acceptance_steps':['Sign this host IPA once on remote Windows','Copy unchanged DeadSpace.ipa into host Documents without replacing existing files','Open DS NoJIT Host; inspect first game screen and sound/touch','Collect host-log.txt and any crash log; keep original IPA and saves']}
+              'acceptance_steps':['Sign this host IPA locally for the intended device','Copy unchanged DeadSpace.ipa into host Documents without replacing existing files','Open DS NoJIT Host and inspect the first game screen, sound and touch','Collect host-log.txt and any crash log. Keep the original IPA and saves.']}
     manifest.update(architectures=macho['architectures'], mach_o_slices=[{'architecture':'arm64','bits':64,'platform':'iPhoneSimulator' if simulator else 'iPhoneOS'}], signed=False, provisioning_profile_included=False, embedded_frameworks=[], embedded_dynamic_libraries=[], additional_resource_packages=[], baseline_platform='android', android_baseline_commit='9cb5f50775a590c639aabf47907845f06b300e88', expected_first_screen='Mobile setup screen if Documents/DeadSpace.ipa is absent; otherwise attempts the original guest game', source_origin=json.loads((root/'SOURCE-ORIGIN.json').read_text(encoding='utf-8')) if (root/'SOURCE-ORIGIN.json').exists() else None)
     if ipa:manifest.update(file_name=ipa.name,file_bytes=ipa.stat().st_size,sha256=hashlib.sha256(ipa.read_bytes()).hexdigest())
     (out/(kind+'-manifest.json')).write_text(json.dumps(manifest,indent=2)+'\n',encoding='utf-8')
