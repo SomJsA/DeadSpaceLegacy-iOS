@@ -20,24 +20,87 @@ int32_t touchhle_ios_fps_limit_preference(void) {
     }
 }
 
-bool touchhle_ios_landing_label(void *raw, const char *text) {
+@interface TouchHLESettingsButton : UIButton
+- (void)openHostSettings;
+@end
+
+@implementation TouchHLESettingsButton
+- (void)openHostSettings {
+    NSURL *url = [NSURL URLWithString:UIApplicationOpenSettingsURLString];
+    if (url)
+        [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
+}
+@end
+
+static UIView *touchhle_ios_landing_view(void *raw) {
     SDL_SysWMinfo info;
     SDL_VERSION(&info.version);
-    if (!SDL_GetWindowWMInfo((SDL_Window *)raw, &info) || info.subsystem != SDL_SYSWM_UIKIT)
-        return false;
+    if (!raw || !SDL_GetWindowWMInfo((SDL_Window *)raw, &info) || info.subsystem != SDL_SYSWM_UIKIT)
+        return nil;
     UIWindow *window = info.info.uikit.window;
-    UIView *view = window.rootViewController.view;
+    return window.rootViewController.view;
+}
+
+bool touchhle_ios_landing_update_settings(void *raw, const char *subtitle) {
+    @autoreleasepool {
+        for (UIView *subview in touchhle_ios_landing_view(raw).subviews) {
+            if ([subview isKindOfClass:[TouchHLESettingsButton class]]) {
+                UIButton *button = (UIButton *)subview;
+                UIButtonConfiguration *configuration = button.configuration;
+                configuration.subtitle = [NSString stringWithUTF8String:subtitle];
+                button.configuration = configuration;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool touchhle_ios_landing_install(void *raw, const char *text, const char *subtitle) {
+    UIView *view = touchhle_ios_landing_view(raw);
     if (!view) return false;
     @autoreleasepool {
-        UILabel *label = [[UILabel alloc] initWithFrame:CGRectInset(view.bounds, 32, 32)];
-        label.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        UILabel *label = [[UILabel alloc] init];
+        label.translatesAutoresizingMaskIntoConstraints = NO;
         label.numberOfLines = 0;
         label.textAlignment = NSTextAlignmentCenter;
         label.textColor = [UIColor whiteColor];
         label.backgroundColor = [UIColor clearColor];
         label.font = [UIFont systemFontOfSize:25 weight:UIFontWeightMedium];
         label.text = [NSString stringWithUTF8String:text];
+
+        TouchHLESettingsButton *button = [[TouchHLESettingsButton alloc] initWithFrame:CGRectZero];
+        button.translatesAutoresizingMaskIntoConstraints = NO;
+        UIButtonConfiguration *configuration = [UIButtonConfiguration plainButtonConfiguration];
+        configuration.title = @"Host Settings";
+        configuration.subtitle = [NSString stringWithUTF8String:subtitle];
+        configuration.baseForegroundColor = [UIColor systemCyanColor];
+        button.configuration = configuration;
+        button.accessibilityIdentifier = @"host-settings-button";
+        button.accessibilityHint = @"Opens this app's page in iOS Settings";
+        [button addTarget:button action:@selector(openHostSettings)
+            forControlEvents:UIControlEventPrimaryActionTriggered];
+
         [view addSubview:label];
+        [view addSubview:button];
+        UILayoutGuide *safe = view.safeAreaLayoutGuide;
+        // Keep the instructions centered when there is space. Move them up
+        // when the footer needs room, including in landscape.
+        NSLayoutConstraint *centerMessage = [label.centerYAnchor constraintEqualToAnchor:view.centerYAnchor];
+        centerMessage.priority = UILayoutPriorityDefaultLow;
+        [NSLayoutConstraint activateConstraints:@[
+            [label.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:32],
+            [label.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-32],
+            [label.topAnchor constraintGreaterThanOrEqualToAnchor:safe.topAnchor constant:12],
+            [label.bottomAnchor constraintLessThanOrEqualToAnchor:button.topAnchor constant:-8],
+            centerMessage,
+            [button.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
+            [button.leadingAnchor constraintGreaterThanOrEqualToAnchor:safe.leadingAnchor constant:16],
+            [button.trailingAnchor constraintLessThanOrEqualToAnchor:safe.trailingAnchor constant:-16],
+            [button.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-12],
+            [button.heightAnchor constraintGreaterThanOrEqualToConstant:44],
+        ]];
+        [button release];
         [label release];
     }
     return true;

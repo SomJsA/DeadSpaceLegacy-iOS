@@ -1,10 +1,30 @@
 /* This Source Code Form is subject to the Mozilla Public License, v. 2.0. */
 //! Mobile setup screen: SDL owns the sole UIKit loop; no desktop app picker.
 use crate::gles::gles11_raw as gl;
-use std::ffi::{c_char, c_void, CString};
+use crate::ios_settings::current_fps_limit_setting;
+use std::ffi::{c_char, c_void, CStr, CString};
 
 extern "C" {
-    fn touchhle_ios_landing_label(window: *mut c_void, text: *const c_char) -> bool;
+    fn touchhle_ios_landing_install(
+        window: *mut c_void,
+        text: *const c_char,
+        subtitle: *const c_char,
+    ) -> bool;
+    fn touchhle_ios_landing_update_settings(window: *mut c_void, subtitle: *const c_char) -> bool;
+}
+
+fn refresh_landing(window: &sdl2::video::Window, message: &CStr) -> Result<(), String> {
+    let setting = current_fps_limit_setting();
+    let subtitle = CString::new(setting.subtitle).map_err(|e| e.to_string())?;
+    let window = window.raw().cast();
+    if !unsafe {
+        touchhle_ios_landing_update_settings(window, subtitle.as_ptr())
+            || touchhle_ios_landing_install(window, message.as_ptr(), subtitle.as_ptr())
+    } {
+        return Err("Could not attach the mobile setup view".into());
+    }
+    eprintln!("[IOSHost] setup frame-rate preference: {}", setting.subtitle);
+    Ok(())
 }
 
 pub fn show(message: &str) -> Result<(), String> {
@@ -20,9 +40,7 @@ pub fn show(message: &str) -> Result<(), String> {
     window.gl_make_current(&context)?;
     gl::load_with(|name| video.gl_get_proc_address(name).cast());
     let message = CString::new(message).map_err(|e| e.to_string())?;
-    if !unsafe { touchhle_ios_landing_label(window.raw().cast(), message.as_ptr()) } {
-        return Err("Could not attach the mobile setup view".into());
-    }
+    refresh_landing(&window, &message)?;
     eprintln!("[IOSHost] mobile-landing-ready; Android baseline; desktop mappings disabled");
     let mut events = sdl.event_pump()?;
     let mut dirty = true;
@@ -30,8 +48,11 @@ pub fn show(message: &str) -> Result<(), String> {
         for event in events.poll_iter() {
             match event {
                 sdl2::event::Event::Quit { .. } => return Ok(()),
-                sdl2::event::Event::Window { .. }
-                | sdl2::event::Event::AppDidEnterForeground { .. } => dirty = true,
+                sdl2::event::Event::Window { .. } => dirty = true,
+                sdl2::event::Event::AppDidEnterForeground { .. } => {
+                    refresh_landing(&window, &message)?;
+                    dirty = true;
+                }
                 _ => (),
             }
         }

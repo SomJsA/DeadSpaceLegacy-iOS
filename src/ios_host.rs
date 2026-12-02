@@ -5,9 +5,6 @@ use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 
-#[path = "ios_settings.rs"]
-mod settings;
-
 #[link(name = "Foundation", kind = "framework")]
 extern "C" {
     fn NSHomeDirectory() -> *mut c_void;
@@ -18,7 +15,6 @@ extern "C" {
     fn objc_msgSend();
 }
 extern "C" {
-    fn touchhle_ios_fps_limit_preference() -> i32;
     fn SDL_UIKitRunApp(
         argc: i32,
         argv: *mut *mut c_char,
@@ -105,9 +101,7 @@ unsafe extern "C" fn run_core(_: i32, _: *mut *mut c_char) -> i32 {
             return touchHLE::show_ios_landing("Dead Space No-JIT Host 0.4.2\n\nAndroid mobile baseline\n\nCopy the unchanged DeadSpace.ipa to this app\'s Documents folder, then reopen.\n\nTouch controls only. No game is bundled.");
         }
         args.push("--gles1=gles1_native".to_owned());
-        if let Some(argument) =
-            settings::fps_limit_argument(unsafe { touchhle_ios_fps_limit_preference() })
-        {
+        if let Some(argument) = touchHLE::current_ios_fps_limit_argument() {
             eprintln!("[IOSHost] applying system settings preference {argument}");
             args.push(argument.to_owned());
         }

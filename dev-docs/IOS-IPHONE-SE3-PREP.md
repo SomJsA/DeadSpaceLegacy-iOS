@@ -32,6 +32,8 @@ The universal target still needs an Apple-toolchain build, local signing and ins
 
 ## Frame rate setting
 
-After installing a build with the settings bundle, open **DS NoJIT Host** in the iOS Settings app. **Frame Rate Limit** offers 30, 60 and 70 frames per second, plus **No Software Limit**. Terminate and reopen the host after changing the selection. **Use Game Options** retains the normal default and Documents options. [Apple Settings bundle documentation](https://developer.apple.com/documentation/foundation/building-a-settings-bundle-for-your-app)
+Open **Host Settings** on the setup screen to reach **DS NoJIT Host** in the iOS Settings app. **Frame Rate Limit** offers 30, 60 and 70 frames per second, plus **No Software Limit**. On return, the setup screen reads the current preference and updates the value shown for the next launch. Frame pacing uses the selected value on a full relaunch. **Use Game Options** follows the normal default and Documents options. [Apple settings interface documentation](https://developer.apple.com/documentation/foundation/adding-a-settings-interface-to-your-app)
 
-During signed-device acceptance, verify that the setting appears on both iPhone and iPad. Select 30 FPS, relaunch with the original game present and look for `[IOSHost] applying system settings preference --fps-limit=30` in `host-log.txt`. Measure the resulting frame rate, then repeat with **Use Game Options** to check that the host stops adding a frame-rate override.
+On iPhone and iPad, start on the setup screen and use the button to select 30 FPS in Settings. Return to the same app process and verify the button subtitle, the `[IOSHost] setup frame-rate preference: 30 FPS on next launch` log line, and visible instructions in portrait and landscape. Repeat with **Use Game Options** and check that the subtitle restores the default selection.
+
+During gameplay acceptance, select 30 FPS, relaunch with the original game present and look for `[IOSHost] applying system settings preference --fps-limit=30` in `host-log.txt`. Measure the resulting frame rate. Repeat with **Use Game Options** and verify that the game's existing preferences take effect.

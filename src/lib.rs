@@ -74,7 +74,11 @@ mod ios_sdl;
 #[cfg(target_os = "ios")]
 mod ios_landing;
 #[cfg(target_os = "ios")]
+mod ios_settings;
+#[cfg(target_os = "ios")]
 pub use ios_landing::show as show_ios_landing;
+#[cfg(target_os = "ios")]
+pub use ios_settings::current_ios_fps_limit_argument;
 
 /// JNI bridge used by the Android real-present FPS overlay.
 #[cfg(target_os = "android")]
