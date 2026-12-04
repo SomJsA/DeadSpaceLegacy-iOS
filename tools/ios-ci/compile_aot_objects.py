@@ -5,6 +5,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -42,11 +43,26 @@ def check_object(path):
         raise ValueError(f"Expected iPhoneOS 15.0 device object: {path.name}")
 
 
-def compile_objects(clang, code, output, abi, helpers, jobs):
+def compile_objects(clang, code, output, abi, helpers, jobs, reuse=None):
     if output.exists():
         raise ValueError("AOT object output already exists")
     if jobs < 1:
         raise ValueError("AOT compile jobs must be positive")
+    fingerprint = {
+        "schema": 1,
+        "target": TARGET,
+        "compiler": subprocess.check_output([str(clang), "--version"], text=True).splitlines()[0],
+        "compiler_sha256": digest(clang),
+        "flags": list(FLAGS),
+        "abi_sha256": digest(abi / "aot_abi.h"),
+        "helper_sha256": digest(helpers / "native.h"),
+    }
+    previous = {}
+    if reuse is not None:
+        cached = json.loads((reuse / "aot-objects.json").read_text(encoding="utf-8"))
+        if all(cached.get(key) == value for key, value in fingerprint.items()):
+            previous = {item["source"]: item for item in cached["objects"]}
+
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="aot-compiled-", dir=output.parent) as folder:
         stage = Path(folder) / "result"
@@ -57,11 +73,20 @@ def compile_objects(clang, code, output, abi, helpers, jobs):
         def compile_one(item):
             to_compile = Path(item["path"])
             obj = stage / (to_compile.stem + ".o")
-            subprocess.run([str(clang), *FLAGS, "-I", str(abi), "-I", str(helpers),
-                            "-c", str(to_compile), "-o", str(obj)], check=True)
+            old = previous.get(to_compile.name)
+            reused = False
+            if old is not None and old["name"] == obj.name and old["source_sha256"] == item["sha256"]:
+                candidate = reuse / obj.name
+                if (candidate.is_file() and not candidate.is_symlink()
+                        and old["size"] == candidate.stat().st_size and old["sha256"] == digest(candidate)):
+                    shutil.copyfile(candidate, obj)
+                    reused = digest(obj) == old["sha256"]
+            if not reused:
+                subprocess.run([str(clang), *FLAGS, "-I", str(abi), "-I", str(helpers),
+                                "-c", str(to_compile), "-o", str(obj)], check=True)
             check_object(obj)
             return {"name": obj.name, "size": obj.stat().st_size, "sha256": digest(obj),
-                    "source": to_compile.name, "source_sha256": item["sha256"]}
+                    "source": to_compile.name, "source_sha256": item["sha256"], "reused": reused}
 
         with ThreadPoolExecutor(max_workers=jobs) as pool:
             objects = []
@@ -70,15 +95,10 @@ def compile_objects(clang, code, output, abi, helpers, jobs):
                 if len(objects) % 16 == 0 or len(objects) == len(inputs):
                     print(f"ARM64 AOT objects {len(objects)}/{len(inputs)}", flush=True)
         assert_link_inputs(receipt)
-        compiler = subprocess.check_output([str(clang), "--version"], text=True).splitlines()[0]
         manifest = {
-            "schema": 1,
-            "target": TARGET,
-            "compiler": compiler,
-            "flags": list(FLAGS),
-            "abi_sha256": digest(abi / "aot_abi.h"),
-            "helper_sha256": digest(helpers / "native.h"),
+            **fingerprint,
             "coverage_sha256": receipt["coverage_sha256"],
+            "reused_objects": sum(item["reused"] for item in objects),
             "objects": objects,
         }
         (stage / "aot-objects.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
@@ -91,10 +111,11 @@ def main():
     parser.add_argument("--aot-code", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument("--reuse", type=Path, help="a previous verified object directory")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[2]
     compile_objects(args.clang, args.aot_code, args.output, root / "src/cpu",
-                    root / "tools/ios-ci/guest_aot", args.jobs)
+                    root / "tools/ios-ci/guest_aot", args.jobs, args.reuse)
 
 
 if __name__ == "__main__":
