@@ -281,6 +281,8 @@ pub fn get_pixels_vec_for_presenting(env: &mut Environment, layer: id) -> Vec<u8
 /// Stores the new rendered frame in the layer and marks the GLES texture as
 /// stale. Data must be in RGBA8 format.
 pub fn present_pixels(env: &mut Environment, layer: id, pixels: Vec<u8>, width: u32, height: u32) {
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    clear_async_surface(env, layer);
     let host_obj = env.objc.borrow_mut::<CALayerHostObject>(layer);
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     {
@@ -314,6 +316,63 @@ pub(crate) fn present_surface(
     host.presented_gpu_size = Some(frame.dimensions);
     host.surface_frame = Some(frame);
     host.gles_texture_is_up_to_date = true;
+}
+
+#[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+pub(crate) fn clear_async_surface(env: &mut Environment, layer: id) {
+    let queue = &mut env.framework_state.core_animation.async_surfaces;
+    if queue.key().is_some_and(|key| key.drawable == layer) {
+        queue.clear();
+    }
+}
+
+/// Poll from either the producer entry or the normal CA traversal. Only a
+/// live matching layer is ever accessed. A timeout leaves its front in place.
+#[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+pub(crate) fn poll_async_surface(env: &mut Environment, layer: id, composing: bool) {
+    if !env
+        .framework_state
+        .core_animation
+        .async_surfaces
+        .key()
+        .is_some_and(|key| key.drawable == layer)
+        || !crate::ios_surface_present::async_foreground()
+    {
+        return;
+    }
+    let Ok(Some(mut front)) = surface_for_present(env, layer) else {
+        clear_async_surface(env, layer);
+        return;
+    };
+    if composing {
+        drop(env.window.as_mut().unwrap().make_internal_gl_ctx_current());
+        if !front.surface.consumer_is_current() {
+            env.framework_state.core_animation.async_surfaces.disable();
+            if let Some(texture) = front.surface.rebind_consumer() {
+                front.texture = texture;
+                present_surface(env, layer, front);
+            } else {
+                let layer = env.objc.borrow_mut::<CALayerHostObject>(layer);
+                layer.surface_frame = None;
+                layer.presented_gpu_size = None;
+            }
+            log!("[IOSPerf] IOSurface async fallback: consumer context changed");
+            return;
+        }
+    }
+    let queue = &mut env.framework_state.core_animation.async_surfaces;
+    match queue.poll(crate::ios_surface_present::ProducerFence::poll) {
+        Ok(Some(frame)) => {
+            queue.retire(front);
+            present_surface(env, layer, frame);
+            log_once!("[IOSPerf] IOSurface async frame promoted");
+        }
+        Ok(None) => {}
+        Err(()) => {
+            queue.disable();
+            log!("[IOSPerf] IOSurface async fallback: producer fence wait failed");
+        }
+    }
 }
 
 /// Reuse the compositor's texture when a native iOS guest context shares it.
@@ -377,6 +436,7 @@ pub(crate) fn gpu_texture_for_present(
 
 #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
 pub(crate) fn present_gpu_texture(env: &mut Environment, layer: id, dimensions: (u32, u32)) {
+    clear_async_surface(env, layer);
     let host = env.objc.borrow_mut::<CALayerHostObject>(layer);
     host.presented_pixels = None;
     host.surface_frame = None;

@@ -6,12 +6,16 @@
 //! Diagnostic GPU transfer from a native EAGL drawable to the UIKit compositor.
 
 use super::{get_renderbuffer_size, EAGLContextHostObject, EAGLRenderingAPI};
-use crate::frameworks::core_animation::ca_eagl_layer::{present_surface, surface_for_present};
+use crate::frameworks::core_animation::ca_eagl_layer::{
+    clear_async_surface, poll_async_surface, present_surface, surface_for_present,
+};
 use crate::frameworks::core_animation::{gpu_texture_for_present, present_gpu_texture};
 use crate::gles::gles11_raw as gl;
 use crate::gles::gles11_raw::types::GLuint;
 use crate::gles::{GLESContext, GLESImplementation};
-use crate::ios_surface_present::{FenceProbe, Frame, Surface};
+use crate::ios_surface_present::{
+    async_producer_enabled, DrawableGeneration, FenceProbe, Frame, ProducerFence, Surface,
+};
 use crate::objc::id;
 use crate::Environment;
 use std::cell::RefCell;
@@ -246,6 +250,7 @@ pub(super) fn copy_es2_surface_to_layer(
     }
     let mut fbo = host.readback_fbo.unwrap_or(0);
     let Ok(previous) = surface_for_present(env, drawable) else {
+        clear_async_surface(env, drawable);
         return false;
     };
     let _timing = crate::ds_execution_profile::exact_host_scope("<EAGL-IOSurface-copy>");
@@ -264,12 +269,44 @@ pub(super) fn copy_es2_surface_to_layer(
         }
         (width as u32, height as u32)
     };
-    let previous = previous.filter(|frame| frame.dimensions == dimensions);
-    let reused = previous.is_some();
+    let mut async_copy = false;
+    let mut retired = None;
+    let async_enabled = async_producer_enabled();
+    if async_enabled {
+        if let Some(generation) = DrawableGeneration::current(drawable, context, dimensions) {
+            if env
+                .framework_state
+                .core_animation
+                .async_surfaces
+                .prepare(generation)
+            {
+                poll_async_surface(env, drawable, false);
+                let queue = &mut env.framework_state.core_animation.async_surfaces;
+                if queue.is_pending() {
+                    log_once!("[IOSPerf] IOSurface async backpressure: retaining front frame");
+                    return true;
+                }
+                async_copy = queue.key() == Some(generation);
+                if async_copy {
+                    retired = queue.take_spare();
+                }
+            }
+        } else {
+            clear_async_surface(env, drawable);
+        }
+    }
+    let recyclable = if async_copy {
+        // The front may still be drawn by a timer, even when the producer
+        // gets ahead. Only the slot retired by promotion can be overwritten.
+        retired
+    } else {
+        previous.filter(|frame| frame.dimensions == dimensions)
+    };
+    let reused = recyclable.is_some();
     let profile = crate::ds_execution_profile::enabled();
     let mut timing = SurfaceCopyTiming::default();
     let result = (|| {
-        let surface = match &previous {
+        let surface = match &recyclable {
             Some(frame) => frame.surface.clone(),
             None => Surface::new(dimensions).ok_or("pixel buffer allocation".to_owned())?,
         };
@@ -279,6 +316,9 @@ pub(super) fn copy_es2_surface_to_layer(
                 crate::ios_surface_present::log_sync_support_once(false);
             }
             if reused {
+                if async_enabled && !surface.consumer_is_current() {
+                    return Err("consumer context changed before recycling".to_owned());
+                }
                 // The last composite may still be sampling the surface.
                 timing.consumer_sync =
                     time_surface_finish(profile, false, || unsafe { compositor.Finish() });
@@ -307,6 +347,7 @@ pub(super) fn copy_es2_surface_to_layer(
         if fbo == 0 {
             return Err("source framebuffer allocation".to_owned());
         }
+        let mut fence = None;
         unsafe {
             let (mut previous_fbo, mut previous_binding) = (0, 0);
             gles.GetIntegerv(gl::FRAMEBUFFER_BINDING_OES, &mut previous_fbo);
@@ -340,27 +381,52 @@ pub(super) fn copy_es2_surface_to_layer(
             gles.BindTexture(gl::TEXTURE_2D, previous_binding as _);
             let error = gles.GetError();
             if status != gl::FRAMEBUFFER_COMPLETE_OES || error != gl::NO_ERROR {
+                if async_copy && status == gl::FRAMEBUFFER_COMPLETE_OES {
+                    // A failed copy can still have queued work. Retire this
+                    // slot only after the GLES2 commands are complete.
+                    gles.Finish();
+                }
                 return Err(format!(
                     "source FBO 0x{status:x}, GPU copy error 0x{error:x}"
                 ));
             }
-            // Distinct EAGL sharegroups have no common GL fence. Complete the
-            // write before exposing storage to the compositor.
-            timing.producer_sync = time_surface_finish(profile, true, || gles.Finish());
+            if async_copy {
+                fence = ProducerFence::create(&surface);
+            }
+            // Distinct EAGL sharegroups never wait on each other's fences.
+            // Without a producer fence, complete the write before publishing.
+            if fence.is_none() {
+                timing.producer_sync = time_surface_finish(profile, true, || gles.Finish());
+            }
         }
-        Ok(Frame {
-            surface,
-            dimensions,
-            texture,
-        })
+        Ok((
+            Frame {
+                surface,
+                dimensions,
+                texture,
+            },
+            fence,
+        ))
     })();
     let host = env.objc.borrow_mut::<EAGLContextHostObject>(context);
     if fbo != 0 {
         host.readback_fbo = Some(fbo);
     }
     match result {
-        Ok(frame) => {
-            present_surface(env, drawable, frame);
+        Ok((frame, fence)) => {
+            if let Some(fence) = fence {
+                env.framework_state
+                    .core_animation
+                    .async_surfaces
+                    .submit(fence, frame);
+                log_once!("[IOSPerf] IOSurface async producer active (two slots, synchronous consumer reuse)");
+            } else {
+                if async_copy {
+                    env.framework_state.core_animation.async_surfaces.disable();
+                    log!("[IOSPerf] IOSurface async fallback: unavailable producer fence");
+                }
+                present_surface(env, drawable, frame);
+            }
             if profile {
                 let frame = crate::window::DS_FRAME_COUNTER.load(Ordering::Relaxed);
                 SURFACE_COPY_WINDOW.with(|window| {
@@ -373,7 +439,11 @@ pub(super) fn copy_es2_surface_to_layer(
             true
         }
         Err(error) => {
-            host.surface_present_failed = true;
+            if async_copy {
+                env.framework_state.core_animation.async_surfaces.disable();
+            } else {
+                host.surface_present_failed = true;
+            }
             log!("[IOSPerf] IOSurface compositor fallback: {error}");
             false
         }

@@ -49,6 +49,8 @@ mod ds_signal_filter;
 mod ds_pcm16_convert;
 #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
 mod ios_surface_present;
+#[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+mod ios_surface_queue;
 #[cfg(any(target_os = "android", all(target_os = "ios", feature = "ios-perf-3x")))]
 mod ds_native_call;
 #[cfg(target_os = "android")]

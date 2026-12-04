@@ -1017,6 +1017,8 @@ pub fn handle_events(env: &mut Environment) -> Option<Instant> {
             }
             Event::AppWillResignActive => {
                 log!("Handling app-will-resign-active event in-process.");
+                #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+                env.framework_state.core_animation.async_surfaces.clear();
                 ui_application::will_resign_active(env);
                 // SDL's non-blocking pause path does not always deliver the
                 // follow-up didEnterBackground before touchHLE suspends. Send
@@ -1026,6 +1028,8 @@ pub fn handle_events(env: &mut Environment) -> Option<Instant> {
             }
             Event::AppDidEnterBackground => {
                 log!("Handling app-did-enter-background event in-process.");
+                #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+                env.framework_state.core_animation.async_surfaces.clear();
                 ui_application::did_enter_background(env);
             }
             Event::AppWillEnterForeground => {

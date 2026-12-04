@@ -470,6 +470,9 @@ unsafe fn composite_layer_recursive(
     cumulative_transform: Matrix<4>,
     opacity: CGFloat,
 ) {
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    super::ca_eagl_layer::poll_async_surface(env, layer, true);
+
     // TODO: this can't handle zPosition among other things, but it is not
     //       supported yet :)
     // TODO: back-to-front drawing is not efficient, could we use front-to-back?

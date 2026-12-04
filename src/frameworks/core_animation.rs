@@ -67,6 +67,8 @@ pub struct State {
     ca_media_timing_function: ca_media_timing_function::State,
     ca_transaction: ca_transaction::State,
     composition: composition::State,
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    pub(crate) async_surfaces: crate::ios_surface_present::AsyncSurfaces,
 }
 
 // This function should call mach_absolute_time() and convert the result into

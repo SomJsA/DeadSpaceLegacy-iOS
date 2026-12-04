@@ -6,6 +6,9 @@ use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::{Once, OnceLock};
 
+use crate::ios_surface_queue::SurfaceQueue;
+use crate::objc::id;
+
 extern "C" {
     fn touchhle_ios_surface_create(width: u32, height: u32) -> *mut c_void;
     fn touchhle_ios_surface_release(surface: *mut c_void);
@@ -28,6 +31,13 @@ extern "C" {
         fence: *mut c_void,
         wait: *mut u32,
     ) -> bool;
+    fn touchhle_ios_surface_producer_fence_create(surface: *mut c_void) -> *mut c_void;
+    fn touchhle_ios_surface_producer_fence_poll(fence: *mut c_void) -> u32;
+    fn touchhle_ios_surface_producer_fence_release(fence: *mut c_void);
+    fn touchhle_ios_surface_consumer_is_current(surface: *mut c_void) -> bool;
+    fn touchhle_ios_surface_finish_previous_consumer(surface: *mut c_void) -> bool;
+    fn touchhle_ios_surface_current_context() -> usize;
+    fn touchhle_ios_surface_async_foreground() -> bool;
 }
 
 /// Reports native capability once per role, with the expected context current.
@@ -143,6 +153,18 @@ impl Surface {
         let name = unsafe { touchhle_ios_surface_texture(self.0.as_ptr(), producer, &mut status) };
         NonZeroU32::new(name).ok_or(status)
     }
+
+    pub(crate) fn consumer_is_current(&self) -> bool {
+        unsafe { touchhle_ios_surface_consumer_is_current(self.0.as_ptr()) }
+    }
+
+    pub(crate) fn rebind_consumer(&self) -> Option<NonZeroU32> {
+        let finished = unsafe { touchhle_ios_surface_finish_previous_consumer(self.0.as_ptr()) };
+        if !finished {
+            return None;
+        }
+        self.texture(false).ok()
+    }
 }
 
 impl Drop for Surface {
@@ -156,4 +178,61 @@ pub(crate) struct Frame {
     pub(crate) surface: Rc<Surface>,
     pub(crate) dimensions: (u32, u32),
     pub(crate) texture: NonZeroU32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DrawableGeneration {
+    pub(crate) drawable: id,
+    pub(crate) context: id,
+    pub(crate) native_context: usize,
+    pub(crate) dimensions: (u32, u32),
+}
+
+impl DrawableGeneration {
+    pub(crate) fn current(drawable: id, context: id, dimensions: (u32, u32)) -> Option<Self> {
+        let native_context = unsafe { touchhle_ios_surface_current_context() };
+        (native_context != 0).then_some(Self {
+            drawable,
+            context,
+            native_context,
+            dimensions,
+        })
+    }
+}
+
+pub(crate) type AsyncSurfaces = SurfaceQueue<DrawableGeneration, ProducerFence, Frame>;
+
+pub(crate) fn async_producer_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("TOUCHHLE_IOS_SURFACE_ASYNC_PRODUCER").as_deref() == Ok("1")
+            && std::env::var("TOUCHHLE_IOS_PRESENT_DRIVEN_COMPOSITE").as_deref() != Ok("1")
+    })
+}
+
+pub(crate) fn async_foreground() -> bool {
+    unsafe { touchhle_ios_surface_async_foreground() }
+}
+
+pub(crate) struct ProducerFence(NonNull<c_void>);
+
+impl ProducerFence {
+    pub(crate) fn create(surface: &Surface) -> Option<Self> {
+        NonNull::new(unsafe { touchhle_ios_surface_producer_fence_create(surface.0.as_ptr()) })
+            .map(Self)
+    }
+
+    pub(crate) fn poll(&mut self) -> Result<bool, ()> {
+        match unsafe { touchhle_ios_surface_producer_fence_poll(self.0.as_ptr()) } {
+            0x911a | 0x911c => Ok(true),
+            0x911b => Ok(false),
+            _ => Err(()),
+        }
+    }
+}
+
+impl Drop for ProducerFence {
+    fn drop(&mut self) {
+        unsafe { touchhle_ios_surface_producer_fence_release(self.0.as_ptr()) };
+    }
 }
