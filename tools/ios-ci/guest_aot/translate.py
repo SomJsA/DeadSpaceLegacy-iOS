@@ -245,7 +245,7 @@ def render_pages(instructions, output, digest, base):
         pages = numbers[first:first + PAGES_PER_SOURCE]
         lines = ['#include "native.h"', ""]
         if float_ops is not None:
-            lines += [float_ops.C_HELPERS, ""]
+            lines += [float_ops.C_HELPERS.replace("static inline ", "static inline __attribute__((unused)) "), ""]
         for number in pages:
             lines += [f"uint32_t ds_aot_page_{number}(DSAotFrame *s, uint32_t address) {{",
                       "    DSAotFrame *b = s;", "    (void)b;", "    switch (address) {"]
