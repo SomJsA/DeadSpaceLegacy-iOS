@@ -181,6 +181,13 @@ def verify_host(host, metadata, archive):
         raise ValueError("Host platform or Files support does not match the device manifest")
     if not re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,3}", plist.get("CFBundleShortVersionString") or ""):
         raise ValueError("Invalid host release version")
+    aot = metadata.get("aot")
+    if ("cpu-aot-strict" in metadata.get("cpu_features", [])) != (aot is not None):
+        raise ValueError("Strict AOT metadata and CPU feature disagree")
+    if aot is not None:
+        if (plist.get("DSLStrictAOT") is not True
+                or aot.get("runtime_interpreter_fallback") is not False):
+            raise ValueError("Strict AOT host must disable runtime interpreter fallback")
     return plist, expected
 
 
@@ -249,7 +256,8 @@ def package(host, device_manifest, prepared_dir, destination):
             plist, expected = verify_host(host, metadata, original)
             receipts = {}
             for edition in ("DATA", "HD"):
-                filename = f"DeadSpaceMobile-iOS-{edition}-{plist['CFBundleShortVersionString']}-unsigned.ipa"
+                variant = f"AOT-{edition}" if metadata.get("aot") is not None else edition
+                filename = f"DeadSpaceMobile-iOS-{variant}-{plist['CFBundleShortVersionString']}-unsigned.ipa"
                 path = stage / filename
                 game = prepared_dir / "DeadSpace.ipa"
                 if not regular(game):
@@ -277,6 +285,8 @@ def package(host, device_manifest, prepared_dir, destination):
             "HD_tier": HD_TIER,
             "artifacts": receipts,
         }
+        if metadata.get("aot") is not None:
+            receipt["aot"] = metadata["aot"]
         write_json(stage / "IOS-DATA-HD-VERIFIED.json", receipt)
         (stage / "SHA256SUMS.txt").write_text(
             "".join(f"{entry['sha256']}  {entry['name']}\n" for entry in receipts.values()),

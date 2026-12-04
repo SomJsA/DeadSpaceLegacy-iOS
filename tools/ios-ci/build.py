@@ -17,6 +17,7 @@ HOST_TARGETS = {
     'device-host': (DEVICE_TARGET,),
     'device-perf': (DEVICE_TARGET,),
     'device-perf-3x': (DEVICE_TARGET,),
+    'device-aot': (DEVICE_TARGET,),
     'integrated': (DEVICE_TARGET, SIMULATOR_TARGET),
     'simulator': (SIMULATOR_TARGET,),
 }
@@ -43,10 +44,16 @@ parser.add_argument(
     default='ipad',
     help='host package target (default: ipad; universal adds iPhone and uses an SE 3 setup smoke test when building a simulator host)',
 )
+parser.add_argument('--aot-code', type=Path, help='local output directory from the fixed guest AOT translator')
 args = parser.parse_args()
+strict_aot = args.stage == 'device-aot'
+if strict_aot != (args.aot_code is not None):
+    parser.error('--aot-code is required for device-aot and must be omitted for other stages')
 if sys.platform != 'darwin':
     raise SystemExit('This stage requires real macOS with Xcode and the Apple iOS SDK.')
 OUT = output_directory(ROOT, args.device_family)
+if strict_aot:
+    OUT = OUT / 'strict-aot'
 OUT.mkdir(parents=True, exist_ok=True)
 sdk = subprocess.check_output(['xcrun','--sdk','iphoneos','--show-sdk-path'], text=True).strip()
 clang = subprocess.check_output(['xcrun','--sdk','iphoneos','--find','clang'], text=True).strip()
@@ -66,8 +73,15 @@ for framework in frameworks:
     flags += ['-C','link-arg=-framework','-C','link-arg='+framework]
 env.pop('RUSTFLAGS', None)
 env['CARGO_ENCODED_RUSTFLAGS'] = '\x1f'.join(flags)
+aot_receipt = None
+if strict_aot:
+    from aot_build import assert_link_inputs, assert_native_dispatch, write_link_inputs
+    source_list, aot_receipt = write_link_inputs(args.aot_code, OUT)
+    env['TOUCHHLE_AOT_LINK_INPUTS'] = str(source_list.resolve())
+
 metadata = {'host':platform.platform(),'sdk':sdk,'deployment_target':'15.0',
-            'cpu_backend':'interpreter','jit':False,'game_data_uploaded':False,
+            'cpu_backend':'static-aot' if strict_aot else 'interpreter',
+            'jit':False,'game_data_uploaded':False,
             'stage':args.stage,'package_target':args.device_family,'device_runtime':'not tested'}
 (OUT/'environment.json').write_text(json.dumps(metadata, indent=2)+'\n', encoding='utf-8')
 run(['rustc','-vV'], 'rust-version')
@@ -87,10 +101,10 @@ if args.stage in HOST_TARGETS:
         compilerxx=subprocess.check_output(['xcrun','--sdk',sdk_name,'--find','clang++'],text=True).strip()
         key=target.replace('-','_')
         active['CC_'+key]=compiler;active['CXX_'+key]=compilerxx
-        performance = args.stage in ('device-perf', 'device-perf-3x')
-        performance_scale = 3 if args.stage == 'device-perf-3x' else 1
+        performance = args.stage in ('device-perf', 'device-perf-3x', 'device-aot')
+        performance_scale = 3 if args.stage in ('device-perf-3x', 'device-aot') else 1
         profile = 'ios-performance' if performance else 'ios-integration'
-        features = 'static,cpu-interpreter'
+        features = 'static,cpu-aot-strict' if strict_aot else 'static,cpu-interpreter'
         if performance:
             features += ',ios-perf-3x' if performance_scale == 3 else ',ios-perf-capture'
         run(['cargo','build','--locked','--bin','touchHLE','--profile',profile,'--target',target,
@@ -105,6 +119,14 @@ if args.stage in HOST_TARGETS:
             run(['xcrun', 'strip', '-S', '-o', str(stripped), str(binary)], 'performance-strip')
             run(['xcrun', 'dwarfdump', '--uuid', str(stripped), str(dsym)], 'performance-uuid')
             binary = stripped
+        if strict_aot:
+            assert_link_inputs(aot_receipt)
+            run(['xcrun', 'nm', '-U', str(binary)], 'strict-aot-native-symbols')
+            symbols = (OUT/'strict-aot-native-symbols.log').read_text(encoding='utf-8')
+            assert_native_dispatch(symbols)
+            (OUT/'AOT-LINKAGE-VERIFIED.json').write_text(
+                json.dumps(aot_receipt, indent=2) + '\n', encoding='utf-8',
+            )
         app = package(
             ROOT,
             binary,
@@ -112,6 +134,7 @@ if args.stage in HOST_TARGETS:
             device_family=args.device_family,
             performance=performance,
             performance_scale=performance_scale,
+            strict_aot=aot_receipt,
         )
         if target.endswith('-sim'):
             try:

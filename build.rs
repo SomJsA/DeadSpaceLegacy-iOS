@@ -11,10 +11,55 @@ fn rerun_if_changed(path: &Path) {
     println!("cargo:rerun-if-changed={}", path.to_str().unwrap());
 }
 
+fn link_ios_aot(package_root: &Path) {
+    const LIST: &str = "TOUCHHLE_AOT_LINK_INPUTS";
+    println!("cargo:rerun-if-env-changed={LIST}");
+    let list_path = PathBuf::from(std::env::var_os(LIST).expect("build the local device-aot stage"));
+    rerun_if_changed(&list_path);
+
+    let include = package_root.join("tools/ios-ci/guest_aot");
+    let abi = package_root.join("src/cpu");
+    rerun_if_changed(&include.join("native.h"));
+    rerun_if_changed(&abi.join("aot_abi.h"));
+    let mut compile = cc::Build::new();
+    compile
+        .include(include)
+        .include(abi)
+        .opt_level(2)
+        .flag("-ffreestanding")
+        .flag("-ffp-contract=off")
+        .flag("-fno-fast-math");
+    for name in std::fs::read_to_string(&list_path)
+        .expect("cannot read AOT source list")
+        .lines()
+    {
+        let source = Path::new(name);
+        assert!(source.is_absolute() && source.extension().is_some_and(|ext| ext == "c"));
+        rerun_if_changed(source);
+        compile.file(source);
+    }
+    compile.compile("touchhle_ds_static_aot");
+}
+
 pub fn main() {
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let package_root = Path::new(env!("CARGO_MANIFEST_DIR"));
     rerun_if_changed(&package_root.join("src/gles/ds_ahb_bridge.c"));
+
+    if std::env::var_os("CARGO_FEATURE_CPU_AOT_STRICT").is_some() {
+        assert_eq!(
+            std::env::var("TARGET").as_deref(),
+            Ok("aarch64-apple-ios"),
+            "strict iOS AOT requires the arm64 device target"
+        );
+        assert!(
+            std::env::var_os("CARGO_FEATURE_CPU_INTERPRETER").is_none()
+                && std::env::var_os("CARGO_FEATURE_CPU_DYNARMIC").is_none(),
+            "strict iOS AOT cannot link a fallback CPU backend"
+        );
+        link_ios_aot(package_root);
+    }
+
 
     // Generate a list of dependencies with license and author information.
     // This is used in license.rs

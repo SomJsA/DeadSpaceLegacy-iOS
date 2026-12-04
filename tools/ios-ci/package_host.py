@@ -118,7 +118,8 @@ def bundle_metadata(simulator=False, device_family='ipad'):
     return info, ipa_name
 
 
-def package(root, binary, simulator=False, *, device_family='ipad', performance=False, performance_scale=1):
+def package(root, binary, simulator=False, *, device_family='ipad', performance=False,
+            performance_scale=1, strict_aot=None):
     info, ipa_name = bundle_metadata(simulator, device_family)
     if performance:
         info['CFBundleDisplayName'] = 'DSL Perf Lighting 3×' if performance_scale == 3 else 'DSL Perf Lighting'
@@ -127,6 +128,13 @@ def package(root, binary, simulator=False, *, device_family='ipad', performance=
         info['DSLInternalScale'] = performance_scale
     root = Path(root)
     out = output_directory(root, device_family)
+    if strict_aot is not None:
+        if simulator or not performance or performance_scale != 3:
+            raise ValueError('Strict AOT packaging requires the 3× device host')
+        info['CFBundleDisplayName'] = 'DSL Strict AOT 3×'
+        info['DSLStrictAOT'] = True
+        out = out / 'strict-aot'
+        ipa_name = ipa_name.replace('DS-NoJIT-', 'DS-AOT-', 1)
     kind = 'simulator' if simulator else 'device'
     app = out / kind / 'Payload/DSNoJITHost.app'
     app.mkdir(parents=True)
@@ -167,7 +175,8 @@ def package(root, binary, simulator=False, *, device_family='ipad', performance=
               'provisioning_profile':False,'entitlements':{},'jit':False,'wx_segments':False,
               'embedded_native_frameworks':[],'embedded_native_dylibs':[],
               'hle_support_libraries':'ARM32 guest support data in host-resources.zip, never native executable code',
-              'cpu_features':['cpu-interpreter'],'game_ipa_bundled':False,'bundled_game_schema':1,
+              'cpu_features':['cpu-interpreter'] if strict_aot is None else ['cpu-aot-strict'],
+              'game_ipa_bundled':False,'bundled_game_schema':1,
               'macho':macho,'runtime_validation':'pending','known_limitations':[
               'Physical-device game execution remains pending',
               'Simulator mobile setup smoke is not full-game or real-device acceptance',
@@ -179,6 +188,9 @@ def package(root, binary, simulator=False, *, device_family='ipad', performance=
               'Export the game folder from Saves into an external Files provider',
               'Verify a fresh signed test identity can restore that folder and reopen its progress']}
     manifest.update(architectures=macho['architectures'], mach_o_slices=[{'architecture':'arm64','bits':64,'platform':'iPhoneSimulator' if simulator else 'iPhoneOS'}], signed=False, provisioning_profile_included=False, embedded_frameworks=[], embedded_dynamic_libraries=[], additional_resource_packages=[], baseline_platform='android', android_baseline_commit='9cb5f50775a590c639aabf47907845f06b300e88', expected_first_screen='Native resource launcher with Play, Import, Options and Saves', source_origin=json.loads((root/'SOURCE-ORIGIN.json').read_text(encoding='utf-8')) if (root/'SOURCE-ORIGIN.json').exists() else None)
+    if strict_aot is not None:
+        manifest['aot'] = {key: value for key, value in strict_aot.items() if key != 'compiled_inputs'}
+        manifest['aot']['runtime_interpreter_fallback'] = False
     if ipa:manifest.update(file_name=ipa.name,file_bytes=ipa.stat().st_size,sha256=hashlib.sha256(ipa.read_bytes()).hexdigest())
     (out/(kind+'-manifest.json')).write_text(json.dumps(manifest,indent=2)+'\n',encoding='utf-8')
     return app
