@@ -1,14 +1,15 @@
 /* This Source Code Form is subject to the Mozilla Public License, v. 2.0. */
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::num::NonZeroU32;
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Once, OnceLock};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use crate::ios_surface_metrics::{Aggregate, DropReason, Event};
 use crate::ios_surface_queue::SurfaceQueue;
 use crate::objc::id;
 
@@ -205,31 +206,54 @@ pub(crate) struct FrameTrace {
     submitted: Instant,
     promoted: Cell<Option<Instant>>,
     consumed: Cell<bool>,
+    queued: bool,
+    dropped: Cell<bool>,
 }
 
 impl FrameTrace {
     pub(crate) fn begin(guest_present: u64, submitted: Instant, queued: bool) -> Option<Rc<Self>> {
-        if !async_trace_enabled() {
+        let trace_enabled = async_trace_enabled();
+        if !trace_enabled && !async_aggregate_enabled() {
             return None;
         }
         static NEXT_FRAME: AtomicU64 = AtomicU64::new(1);
         let id = NEXT_FRAME.fetch_add(1, Ordering::Relaxed);
-        let state = if queued { "queued" } else { "synchronous" };
-        log!("[IOSPerf] IOSurface async frame={id} event={state} guest_present={guest_present}");
+        if trace_enabled {
+            let state = if queued { "queued" } else { "synchronous" };
+            log!(
+                "[IOSPerf] IOSurface async frame={id} event={state} guest_present={guest_present}"
+            );
+        }
+        record_aggregate(
+            submitted,
+            if queued {
+                Event::Queued
+            } else {
+                Event::Synchronous
+            },
+        );
         Some(Rc::new(Self {
             id,
             submitted,
             promoted: Cell::new(None),
             consumed: Cell::new(false),
+            queued,
+            dropped: Cell::new(false),
         }))
     }
 
     pub(crate) fn promoted(&self, now: Instant) {
-        if self.promoted.replace(Some(now)).is_none() {
+        if self.promoted.get().is_some() {
+            return;
+        }
+        self.promoted.set(Some(now));
+        let age = now.saturating_duration_since(self.submitted);
+        record_aggregate(now, Event::Promoted(age));
+        if async_trace_enabled() {
             log!(
                 "[IOSPerf] IOSurface async frame={} event=promoted submit_to_promote_us={}",
                 self.id,
-                now.saturating_duration_since(self.submitted).as_micros()
+                age.as_micros()
             );
         }
     }
@@ -238,23 +262,61 @@ impl FrameTrace {
         let Some(promoted) = self.promoted.get() else {
             return;
         };
-        if !self.consumed.replace(true) {
+        if self.consumed.replace(true) {
+            return;
+        }
+        let age = now.saturating_duration_since(self.submitted);
+        record_aggregate(now, Event::FirstDraw { id: self.id, age });
+        if async_trace_enabled() {
             log!(
                 "[IOSPerf] IOSurface async frame={} event=first_compositor_draw \
                  submit_to_draw_us={} promote_to_draw_us={}",
                 self.id,
-                now.saturating_duration_since(self.submitted).as_micros(),
+                age.as_micros(),
                 now.saturating_duration_since(promoted).as_micros(),
             );
         }
     }
 
     pub(crate) fn dropped(&self, now: Instant, reason: &str) {
-        log!(
-            "[IOSPerf] IOSurface async frame={} event=drop reason={reason} pending_us={}",
-            self.id,
-            now.saturating_duration_since(self.submitted).as_micros(),
-        );
+        if self.dropped.replace(true) {
+            return;
+        }
+        let age = now.saturating_duration_since(self.submitted);
+        let kind = match reason {
+            "producer-timeout" => DropReason::Timeout,
+            "context-restored-through-sdl" => DropReason::Rebound,
+            _ => DropReason::Other,
+        };
+        record_aggregate(now, Event::Dropped { reason: kind, age });
+        if async_trace_enabled() {
+            log!(
+                "[IOSPerf] IOSurface async frame={} event=drop reason={reason} pending_us={}",
+                self.id,
+                age.as_micros(),
+            );
+        }
+    }
+}
+
+impl Drop for FrameTrace {
+    fn drop(&mut self) {
+        // A resize or lifecycle reset can discard a pending copy without an
+        // explicit poll error. Its final Rc still accounts for it once.
+        if self.queued
+            && self.promoted.get().is_none()
+            && !self.dropped.get()
+            && async_aggregate_enabled()
+        {
+            let now = Instant::now();
+            record_aggregate(
+                now,
+                Event::Dropped {
+                    reason: DropReason::Other,
+                    age: now.saturating_duration_since(self.submitted),
+                },
+            );
+        }
     }
 }
 
@@ -269,6 +331,74 @@ pub(crate) fn async_trace_enabled() -> bool {
     async_producer_enabled()
         && *ENABLED
             .get_or_init(|| std::env::var("TOUCHHLE_IOS_SURFACE_ASYNC_TRACE").as_deref() == Ok("1"))
+}
+
+pub(crate) fn record_async_busy() {
+    if async_aggregate_enabled() {
+        record_aggregate(Instant::now(), Event::Busy);
+    }
+}
+
+fn async_aggregate_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    async_producer_enabled()
+        && *ENABLED.get_or_init(|| {
+            std::env::var("TOUCHHLE_IOS_SURFACE_ASYNC_AGGREGATE").as_deref() == Ok("1")
+        })
+}
+
+fn record_aggregate(now: Instant, event: Event) {
+    if !async_aggregate_enabled() {
+        return;
+    }
+    thread_local! {
+        static AGGREGATE: RefCell<Aggregate> = RefCell::new(Aggregate::default());
+    }
+    let Ok(Some(report)) =
+        AGGREGATE.try_with(|aggregate| aggregate.borrow_mut().record(now, event))
+    else {
+        return;
+    };
+    let unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_millis());
+    let window = report.window;
+    let counts = window.counts;
+    let totals = report.totals;
+    log!(
+        "[IOSPerf] IOSurface async aggregate unix_ms={unix_ms} window_ms={:.3} \
+         queued={} synchronous={} promoted={} first_draws={} first_draw_id={} last_draw_id={} \
+         busy_attempts={} dropped_frames={} timeouts={} rebounds={} \
+         promote_mean_us={} promote_max_us={} draw_mean_us={} draw_max_us={} \
+         drop_mean_us={} drop_max_us={} total_queued={} total_synchronous={} \
+         total_promoted={} total_first_draws={} total_busy_attempts={} \
+         total_dropped_frames={} total_timeouts={} total_rebounds={}",
+        report.elapsed.as_secs_f64() * 1000.0,
+        counts.queued,
+        counts.synchronous,
+        counts.promoted,
+        counts.first_draws,
+        window.first_draw_id.unwrap_or(0),
+        window.last_draw_id.unwrap_or(0),
+        counts.busy,
+        counts.dropped,
+        counts.timeouts,
+        counts.rebounds,
+        window.promote_age.mean_micros(),
+        window.promote_age.max_micros,
+        window.draw_age.mean_micros(),
+        window.draw_age.max_micros,
+        window.drop_age.mean_micros(),
+        window.drop_age.max_micros,
+        totals.queued,
+        totals.synchronous,
+        totals.promoted,
+        totals.first_draws,
+        totals.busy,
+        totals.dropped,
+        totals.timeouts,
+        totals.rebounds,
+    );
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
