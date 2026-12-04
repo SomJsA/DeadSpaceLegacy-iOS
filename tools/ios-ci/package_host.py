@@ -2,6 +2,7 @@
 from pathlib import Path
 import hashlib
 import json
+import os
 import plistlib
 import re
 import shutil
@@ -165,8 +166,13 @@ def package(root, binary, simulator=False, *, device_family='ipad'):
               'Physical-device game execution remains pending',
               'Simulator mobile setup smoke is not full-game or real-device acceptance',
               'No claims for game graphics, audio, touch, lifecycle, saves or performance'],
-              'acceptance_steps':['Sign this host IPA locally for the intended device','Copy unchanged DeadSpace.ipa into host Documents without replacing existing files','Open DS NoJIT Host and inspect the first game screen, sound and touch','Collect host-log.txt and any crash log. Keep the original IPA and saves.']}
-    manifest.update(architectures=macho['architectures'], mach_o_slices=[{'architecture':'arm64','bits':64,'platform':'iPhoneSimulator' if simulator else 'iPhoneOS'}], signed=False, provisioning_profile_included=False, embedded_frameworks=[], embedded_dynamic_libraries=[], additional_resource_packages=[], baseline_platform='android', android_baseline_commit='9cb5f50775a590c639aabf47907845f06b300e88', expected_first_screen='Mobile setup screen if Documents/DeadSpace.ipa is absent; otherwise attempts the original guest game', source_origin=json.loads((root/'SOURCE-ORIGIN.json').read_text(encoding='utf-8')) if (root/'SOURCE-ORIGIN.json').exists() else None)
+              'implementation_commit':os.environ.get('GITHUB_SHA'),
+              'acceptance_steps':['Sign this host IPA locally for the intended device',
+              'In the launcher import an original 1.3.34 IPA or matching marker, then tap Play',
+              'Check native game output, input, HD text and story-save editor',
+              'Export the game folder from Saves into an external Files provider',
+              'Verify a fresh signed test identity can restore that folder and reopen its progress']}
+    manifest.update(architectures=macho['architectures'], mach_o_slices=[{'architecture':'arm64','bits':64,'platform':'iPhoneSimulator' if simulator else 'iPhoneOS'}], signed=False, provisioning_profile_included=False, embedded_frameworks=[], embedded_dynamic_libraries=[], additional_resource_packages=[], baseline_platform='android', android_baseline_commit='9cb5f50775a590c639aabf47907845f06b300e88', expected_first_screen='Native resource launcher with Play, Import, Options and Saves', source_origin=json.loads((root/'SOURCE-ORIGIN.json').read_text(encoding='utf-8')) if (root/'SOURCE-ORIGIN.json').exists() else None)
     if ipa:manifest.update(file_name=ipa.name,file_bytes=ipa.stat().st_size,sha256=hashlib.sha256(ipa.read_bytes()).hexdigest())
     (out/(kind+'-manifest.json')).write_text(json.dumps(manifest,indent=2)+'\n',encoding='utf-8')
     return app
