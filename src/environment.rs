@@ -1531,6 +1531,8 @@ impl Environment {
         crate::ds_shader_projection::prime(&mut self);
         #[cfg(any(target_os = "android", all(target_os = "ios", feature = "ios-perf-3x")))]
         crate::ds_skin_math::prime(&mut self);
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        crate::ds_signal_filter::prime(&mut self);
         #[cfg(target_os = "android")]
         crate::ds_native_math_profile::prime(&mut self);
         let mut curr_host_context = self.threads[0].host_context.take().unwrap();
@@ -1807,7 +1809,8 @@ impl Environment {
 
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
         if matches!(error, cpu::CpuError::Breakpoint)
-            && crate::ds_skin_math::handle_breakpoint(self)
+            && (crate::ds_skin_math::handle_breakpoint(self)
+                || crate::ds_signal_filter::handle_breakpoint(self))
         {
             return;
         }

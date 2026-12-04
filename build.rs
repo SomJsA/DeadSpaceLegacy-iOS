@@ -90,6 +90,7 @@ pub fn main() {
         rerun_if_changed(&package_root.join("src/ios_text_bridge.m"));
         if std::env::var_os("CARGO_FEATURE_IOS_PERF_3X").is_some() {
             let skin_kernel = "src/cpu/dynarmic_wrapper/skin_math.cpp";
+            let filter_kernel = "src/ios_aot_filter.cpp";
             cc::Build::new()
                 .cpp(true)
                 .cpp_link_stdlib(None)
@@ -97,8 +98,10 @@ pub fn main() {
                 .flag("-ffp-contract=off")
                 .flag("-fno-fast-math")
                 .file(skin_kernel)
-                .compile("touchhle_ios_skin_kernel");
+                .file(filter_kernel)
+                .compile("touchhle_ios_native_kernels");
             rerun_if_changed(&package_root.join(skin_kernel));
+            rerun_if_changed(&package_root.join(filter_kernel));
         }
     }
 

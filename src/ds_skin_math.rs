@@ -9,10 +9,10 @@ use crate::{
 use std::time::{Duration, Instant};
 
 #[path = "ds_skin_math_bounds.rs"]
-mod bounds;
+pub(crate) mod bounds;
 use bounds::{overlap, span};
 #[path = "ds_skin_math_policy.rs"]
-mod policy;
+pub(crate) mod policy;
 use policy::{Action, Mode};
 
 const ENTRIES: [u32; 2] = [0x0037_f814, 0x0037_fac8];

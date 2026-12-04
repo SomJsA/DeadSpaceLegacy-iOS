@@ -33,6 +33,8 @@ pub struct State {
     pub(crate) ds_shader_projection: crate::ds_shader_projection::State,
     #[cfg(any(target_os = "android", all(target_os = "ios", feature = "ios-perf-3x")))]
     pub(crate) ds_skin_math: crate::ds_skin_math::State,
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    pub(crate) ds_signal_filter: crate::ds_signal_filter::State,
     #[cfg(target_os = "android")]
     pub(crate) ds_native_math_profile: crate::ds_native_math_profile::State,
     #[cfg(any(target_os = "android", target_os = "ios"))]

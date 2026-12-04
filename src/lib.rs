@@ -43,6 +43,8 @@ mod ds_game_clock;
 mod ds_shader_projection;
 #[cfg(any(target_os = "android", all(target_os = "ios", feature = "ios-perf-3x")))]
 mod ds_skin_math;
+#[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+mod ds_signal_filter;
 #[cfg(any(target_os = "android", all(target_os = "ios", feature = "ios-perf-3x")))]
 mod ds_native_call;
 #[cfg(target_os = "android")]
@@ -669,6 +671,7 @@ pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
         "TOUCHHLE_IOS_GPU_LAYER_PRESENT",
         "TOUCHHLE_IOS_TEST_FAST_PRESENT",
         "TOUCHHLE_DS_SKIN_MATH",
+        "TOUCHHLE_DS_SIGNAL_FILTER",
         "TOUCHHLE_DS_PRESENT_SCALE",
         "TOUCHHLE_DS_FPS_CAP",
     ] {
