@@ -106,7 +106,7 @@ struct Filter {
 
 const OBJECT_SIZE: usize = 0x34;
 
-fn checked_bytes(mem: &Mem, address: u32, size: usize) -> Option<&[u8]> {
+pub(crate) fn checked_bytes(mem: &Mem, address: u32, size: usize) -> Option<&[u8]> {
     span(address, 0, size).ok()?;
     if address & 3 != 0 {
         return None;
