@@ -308,19 +308,27 @@ impl Cpu {
 }
 
 #[cfg(feature = "cpu-interpreter")]
+#[cold]
+fn log_interpreter_memory_error(address: u32, count: u32, write: bool) {
+    log!("[INTERP-MEM] address={address:#010x} count={count} write={write}");
+}
+
+#[cfg(feature = "cpu-interpreter")]
 impl interpreter::GuestMem for Mem {
     fn null_segment_size(&self) -> u32 {
         Mem::null_segment_size(self)
     }
+    #[inline]
     fn get_bytes_fallible(&self, pointer: interpreter::ConstVoidPtr, count: u32) -> Option<&[u8]> {
         let address = pointer.to_bits();
         let result = Mem::get_bytes_fallible(self, crate::mem::Ptr::from_bits(address), count)
             .filter(|bytes| bytes.len() == count as usize);
         if result.is_none() {
-            log!("[INTERP-MEM] address={address:#010x} count={count} write=false");
+            log_interpreter_memory_error(address, count, false);
         }
         result
     }
+    #[inline]
     fn get_bytes_fallible_mut(
         &mut self,
         pointer: interpreter::ConstVoidPtr,
@@ -344,7 +352,7 @@ impl interpreter::GuestMem for Mem {
         let result = Mem::get_bytes_fallible_mut(self, crate::mem::Ptr::from_bits(address), count)
             .filter(|bytes| bytes.len() == count as usize);
         if result.is_none() {
-            log!("[INTERP-MEM] address={address:#010x} count={count} write=true");
+            log_interpreter_memory_error(address, count, true);
         }
         result
     }

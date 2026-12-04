@@ -41,9 +41,9 @@ mod ds_chapter_overlay;
 mod ds_game_clock;
 #[cfg(any(target_os = "ios", test))]
 mod ds_shader_projection;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", all(target_os = "ios", feature = "ios-perf-3x")))]
 mod ds_skin_math;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", all(target_os = "ios", feature = "ios-perf-3x")))]
 mod ds_native_call;
 #[cfg(target_os = "android")]
 mod ds_native_math_profile;
@@ -623,6 +623,13 @@ pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
         assert!(parse_result == Ok(true));
     }
 
+    #[cfg(target_os = "ios")]
+    ds_startup_report::iphone_render_options(
+        options.scale_hack.get(),
+        options.fps_limit,
+        options.force_composition,
+    );
+
     #[cfg(all(target_os = "ios", feature = "ios-perf-capture"))]
     log!(
         "[IOSPerf] effective_fps_limit={:?} internal_scale={} force_composition={} fast_present={} texture_override={} screen_scale={:?} msaa_requested={:?}",
@@ -651,6 +658,7 @@ pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
         "TOUCHHLE_DS_ALPHA_AS_WHITE",
         "TOUCHHLE_DS_GPU_PRESENT_COPY",
         "TOUCHHLE_IOS_GPU_LAYER_PRESENT",
+        "TOUCHHLE_DS_SKIN_MATH",
         "TOUCHHLE_DS_PRESENT_SCALE",
         "TOUCHHLE_DS_FPS_CAP",
     ] {

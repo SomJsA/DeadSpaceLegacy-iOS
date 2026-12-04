@@ -53,6 +53,33 @@ pub fn text_patch(mounted: bool) { update(|r| r["text_patch"]=json!(mounted)); }
 pub fn renderer(description: &str, width: u32, height: u32) {
     update(|r| {r["renderer"]=json!(description);r["width"]=json!(width);r["height"]=json!(height);});
 }
+#[cfg(target_os = "ios")]
+pub fn iphone_lighting(requested: bool, device: &str, selects_4s: bool) {
+    update(|report| {
+        report["advanced_lighting"] = json!({
+            "requested": requested,
+            "guest_device": device,
+            "preferred_4s_profile_selected": selects_4s,
+            "first_present_eagl_api": null,
+        });
+    });
+}
+#[cfg(target_os = "ios")]
+pub fn iphone_first_present(api: u32) {
+    update(|report| {
+        if let Some(lighting) = report.get_mut("advanced_lighting") {
+            lighting["first_present_eagl_api"] = json!(api);
+        }
+    });
+}
+#[cfg(target_os = "ios")]
+pub fn iphone_render_options(internal_scale: u32, fps_limit: Option<f64>, force_composition: bool) {
+    update(|report| {
+        report["internal_scale"] = json!(internal_scale);
+        report["host_fps_limit"] = json!(fps_limit);
+        report["force_composition"] = json!(force_composition);
+    });
+}
 pub fn anisotropy(requested: f32, actual: f32, verified: bool) {
     update(|r| {r["af_requested"]=json!(requested);r["af_actual"]=json!(actual);r["af_verified"]=json!(verified);});
 }

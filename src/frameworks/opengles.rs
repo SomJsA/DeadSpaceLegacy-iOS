@@ -31,7 +31,7 @@ pub struct State {
     pub(crate) ds_game_clock: crate::ds_game_clock::State,
     #[cfg(target_os = "ios")]
     pub(crate) ds_shader_projection: crate::ds_shader_projection::State,
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", all(target_os = "ios", feature = "ios-perf-3x")))]
     pub(crate) ds_skin_math: crate::ds_skin_math::State,
     #[cfg(target_os = "android")]
     pub(crate) ds_native_math_profile: crate::ds_native_math_profile::State,

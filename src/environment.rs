@@ -433,6 +433,12 @@ impl Environment {
         };
         log!("{:?} device family is chosen.", device_family);
         if ios_dead_space {
+            #[cfg(target_os = "ios")]
+            crate::ds_startup_report::iphone_lighting(
+                native_effects,
+                device_family.machine_name(),
+                matches!(device_family, DeviceFamily::iPhone4s),
+            );
             log!(
                 "[DSvisual] advanced_lighting_requested={} game_device={} advanced_phone_profile={}",
                 native_effects,
@@ -1523,7 +1529,7 @@ impl Environment {
         crate::ds_game_clock::prime(&mut self);
         #[cfg(target_os = "ios")]
         crate::ds_shader_projection::prime(&mut self);
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", all(target_os = "ios", feature = "ios-perf-3x")))]
         crate::ds_skin_math::prime(&mut self);
         #[cfg(target_os = "android")]
         crate::ds_native_math_profile::prime(&mut self);
@@ -1798,6 +1804,13 @@ impl Environment {
                 || crate::ds_shader_projection::handle_breakpoint(self)
                 || crate::ds_chapter_overlay::handle_breakpoint(self)
                 || crate::ds_objective_overlay::handle_breakpoint(self)) { return; }
+
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        if matches!(error, cpu::CpuError::Breakpoint)
+            && crate::ds_skin_math::handle_breakpoint(self)
+        {
+            return;
+        }
 
         if self.gdb_server.is_none() {
             // Bypass crashes without implementing stubs for every framework.

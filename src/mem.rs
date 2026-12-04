@@ -532,7 +532,7 @@ impl Mem {
 
     /// Special version of [Self::bytes_at] that returns [None] rather than
     /// panicking on failure.
-    /// Only for use by [crate::gdb::GdbServer].
+    #[inline]
     pub fn get_bytes_fallible(&self, addr: ConstVoidPtr, count: GuestUSize) -> Option<&[u8]> {
         if addr.to_bits() < self.null_segment_size {
             // Для GDB возвращаем stub-страницу
@@ -546,13 +546,12 @@ impl Mem {
             };
             return Some(&stub_slice[..count_usize.min(stub_slice.len())]);
         }
-        self.bytes()
-            .get(addr.to_bits() as usize..)?
-            .get(..count as usize)
+        let start = addr.to_bits() as usize;
+        self.bytes().get(start..start.checked_add(count as usize)?)
     }
     /// Special version of [Self::bytes_at_mut] that returns [None] rather than
     /// panicking on failure.
-    /// Only for use by [crate::gdb::GdbServer].
+    #[inline]
     pub fn get_bytes_fallible_mut(
         &mut self,
         addr: ConstVoidPtr,
@@ -562,9 +561,8 @@ impl Mem {
             return None;
             // GDB не должен писать в null-page
         }
-        self.bytes_mut()
-            .get_mut(addr.to_bits() as usize..)?
-            .get_mut(..count as usize)
+        let start = addr.to_bits() as usize;
+        self.bytes_mut().get_mut(start..start.checked_add(count as usize)?)
     }
 
     /// Get a slice for reading `count` bytes.

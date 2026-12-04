@@ -21,6 +21,22 @@ const PUSH: u32 = 0xe92d_40f0;
 const FP_FLAGS: u32 = 0x9f;
 const MAX_VERTICES: u32 = 32_768;
 
+#[cfg(target_os = "android")]
+use touchHLE_dynarmic_wrapper::touchHLE_skin_math;
+
+#[cfg(target_os = "ios")]
+extern "C" {
+    fn touchHLE_skin_math(
+        output: *mut f32,
+        positions: *const f32,
+        weights: *const f32,
+        indices: *const i8,
+        matrices: *const f32,
+        count: u32,
+        normal: u32,
+    ) -> u32;
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     armed: bool,
@@ -237,7 +253,7 @@ fn calculate(snapshot: &Snapshot, kind: usize) -> (Vec<u8>, u32, u128) {
     let mut output = vec![0.0f32; snapshot.count as usize * 3];
     let start = Instant::now();
     let flags = unsafe {
-        touchHLE_dynarmic_wrapper::touchHLE_skin_math(
+        touchHLE_skin_math(
             output.as_mut_ptr(),
             snapshot.positions.as_ptr(),
             snapshot.weights.as_ptr(),

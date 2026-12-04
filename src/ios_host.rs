@@ -124,6 +124,10 @@ unsafe extern "C" fn run_core(_: i32, _: *mut *mut c_char) -> i32 {
             eprintln!("[IOSHost] applying system settings preference {argument}");
             args.push(argument.to_owned());
         }
+        #[cfg(not(feature = "ios-perf-capture"))]
+        if std::env::var_os("TOUCHHLE_DS_STARTUP_REPORT").is_none() {
+            std::env::set_var("TOUCHHLE_DS_STARTUP_REPORT", docs.join("Startup.json"));
+        }
         #[cfg(feature = "ios-perf-capture")]
         let _capture = crate::ios_perf_capture::start(&docs)
             .map_err(|error| format!("Could not start performance capture: {error}"))?;

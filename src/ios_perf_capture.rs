@@ -97,6 +97,9 @@ pub fn start(documents: &Path) -> io::Result<Capture> {
     cpu.flush()?;
 
     std::env::set_var("TOUCHHLE_DS_FRAME_TIMES", folder.join("frames.csv"));
+    if std::env::var_os("TOUCHHLE_DS_STARTUP_REPORT").is_none() {
+        std::env::set_var("TOUCHHLE_DS_STARTUP_REPORT", folder.join("startup.json"));
+    }
     std::env::set_var("TOUCHHLE_DS_EXECUTION_PROFILE", "1");
     std::env::set_var("TOUCHHLE_DS_EXECUTION_PROFILE_SAMPLE_SHIFT", "6");
     std::env::set_var("TOUCHHLE_DS_TEXTURE_CAPS", "1");

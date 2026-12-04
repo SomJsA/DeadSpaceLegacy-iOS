@@ -842,6 +842,11 @@ pub const CLASSES: ClassExports = objc_classes! {
         use std::sync::atomic::Ordering;
         let n = crate::window::DS_FRAME_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
         crate::ds_startup_report::present(n);
+        #[cfg(target_os = "ios")]
+        if n == 1 {
+            let api = env.objc.borrow::<EAGLContextHostObject>(this).api;
+            crate::ds_startup_report::iphone_first_present(api);
+        }
         crate::window::ds_record_present_frame();
         crate::ds_execution_profile::present(n);
         #[cfg(all(feature = "ios-perf-capture", feature = "cpu-interpreter"))]
