@@ -226,12 +226,14 @@ def transfer(insn, suffix, thumb):
         return [f"{raw(dst[0])} = s->regs[{gprs[1]}];"]
     if len(src) == 1 and gprs[0] is not None and gprs[0] < 15:
         return [f"s->regs[{gprs[0]}] = {raw(src[0])};"]
-    if ops[1].type == arm.ARM_OP_FP and len(dst) in (1, 2) and suffix in ("f32", "f64"):
-        width = len(dst)
-        assert math.isfinite(ops[1].fp)
-        fmt = {1: "<f", 2: "<d"}[width]
+    if ops[1].type == arm.ARM_OP_FP and dst and suffix in ("f32", "f64"):
+        width = 2 if suffix == "f64" else 1
+        if (width == 2 and len(dst) != 2) or not math.isfinite(ops[1].fp):
+            return None
+        fmt = "<d" if width == 2 else "<f"
         val = int.from_bytes(struct.pack(fmt, ops[1].fp), "little")
-        return output_words(dst, [f"UINT{32 * width}_C(0x{val:x})"], width)
+        word = f"UINT{32 * width}_C(0x{val:x})"
+        return output_words(dst, [word] * (len(dst) // width), width)
     return None
 
 
