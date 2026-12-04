@@ -4,9 +4,11 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use touchHLE::ios_frame_stages::{self, FrameStageSample};
 
 extern "C" {
     fn touchhle_ios_perf_memory(resident: *mut u64, footprint: *mut u64) -> bool;
@@ -73,6 +75,33 @@ fn write_sample(out: &mut BufWriter<File>, start: Instant) -> io::Result<()> {
     out.flush()
 }
 
+fn start_frame_stages(
+    folder: &Path,
+) -> io::Result<Option<(BufWriter<File>, Receiver<FrameStageSample>)>> {
+    if std::env::var("TOUCHHLE_IOS_FRAME_STAGE_TRACE").as_deref() != Ok("1") {
+        return Ok(None);
+    }
+    let mut out = BufWriter::new(
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(folder.join("frame-stages.csv"))?,
+    );
+    writeln!(out, "{}", FrameStageSample::HEADER)?;
+    out.flush()?;
+    Ok(ios_frame_stages::start().map(|receiver| (out, receiver)))
+}
+
+fn write_frame_stages(
+    out: &mut BufWriter<File>,
+    receiver: &Receiver<FrameStageSample>,
+) -> io::Result<()> {
+    for sample in receiver.try_iter().take(256) {
+        sample.write_csv(out)?;
+    }
+    out.flush()
+}
+
 pub fn start(documents: &Path) -> io::Result<Capture> {
     let started_at = unix_ms();
     let start = Instant::now();
@@ -95,6 +124,10 @@ pub fn start(documents: &Path) -> io::Result<Capture> {
     let mut cpu = BufWriter::new(cpu_file);
     writeln!(cpu, "elapsed_ms,unix_ms,guest_present_attempts,host_swap_calls,user_cpu_us,system_cpu_us,resident_bytes,physical_footprint_bytes,thermal_state")?;
     cpu.flush()?;
+    let mut frame_stages = start_frame_stages(&folder).unwrap_or_else(|error| {
+        eprintln!("[IOSPerf] frame stage capture unavailable: {error}");
+        None
+    });
 
     std::env::set_var("TOUCHHLE_DS_FRAME_TIMES", folder.join("frames.csv"));
     if std::env::var_os("TOUCHHLE_DS_STARTUP_REPORT").is_none() {
@@ -115,6 +148,12 @@ pub fn start(documents: &Path) -> io::Result<Capture> {
         .spawn(move || {
             for _ in 0..600 {
                 write_sample(&mut cpu, start)?;
+                if let Some((out, receiver)) = frame_stages.as_mut() {
+                    if let Err(error) = write_frame_stages(out, receiver) {
+                        eprintln!("[IOSPerf] frame stage capture stopped: {error}");
+                        frame_stages = None;
+                    }
+                }
                 if thread_stop.load(Ordering::Acquire) {
                     return Ok(());
                 }

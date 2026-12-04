@@ -108,6 +108,9 @@ pub use ios_settings::current_ios_fps_limit_argument;
 mod ds_guest_pc_trace;
 
 #[cfg(all(target_os = "ios", feature = "ios-perf-capture"))]
+pub mod ios_frame_stages;
+
+#[cfg(all(target_os = "ios", feature = "ios-perf-capture"))]
 pub fn ios_performance_present_counts() -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
 

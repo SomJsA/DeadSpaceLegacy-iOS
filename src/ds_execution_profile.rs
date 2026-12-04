@@ -107,12 +107,18 @@ pub fn begin_exact() -> Option<Sample> {
 pub fn end_guest(sample: Option<Sample>) {
     if let Some(sample) = sample {
         let elapsed = sample.start.elapsed();
+        #[cfg(all(target_os = "ios", feature = "ios-perf-capture"))]
+        crate::ios_frame_stages::guest(elapsed, sample.weight);
         PROFILE.with(|p| p.borrow_mut().guest.add(elapsed, sample.weight));
     }
 }
 pub fn end_host(symbol: &'static str, sample: Option<Sample>) {
     if let Some(sample) = sample {
         let elapsed = sample.start.elapsed();
+        #[cfg(all(target_os = "ios", feature = "ios-perf-capture"))]
+        if sample.weight == 1 {
+            crate::ios_frame_stages::host(symbol, elapsed);
+        }
         PROFILE.with(|p| p.borrow_mut().host_call(symbol, elapsed, sample.weight));
     }
 }
@@ -139,6 +145,8 @@ pub fn present(frame: u64) {
         return;
     }
     let now = Instant::now();
+    #[cfg(all(target_os = "ios", feature = "ios-perf-capture"))]
+    crate::ios_frame_stages::present(frame, now);
     let report = PROFILE.with(|p| {
         let mut p = p.borrow_mut();
         let Some(since) = p.since else {
