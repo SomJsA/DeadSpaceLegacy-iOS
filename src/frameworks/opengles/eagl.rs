@@ -25,6 +25,10 @@ use crate::objc::{
 };
 use crate::options::Options;
 use crate::Environment;
+
+#[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+mod ios_gpu_present;
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -132,6 +136,8 @@ pub(super) struct EAGLContextHostObject {
     /// owned by the EAGL context, so GL object lifetime and context switches
     /// cannot leave a stale name in another context.
     pub(super) readback_fbo: Option<GLuint>,
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    compositor_sharegroup: Option<usize>,
     pub mapped_buffers: HashMap<GLuint, (MutPtr<GLvoid>, *mut GLvoid)>,
 }
 impl HostObject for EAGLContextHostObject {}
@@ -232,6 +238,12 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.window.as_mut().unwrap().set_share_with_current_context(false);
 
     env.objc.borrow_mut::<EAGLContextHostObject>(this).renderbuffer_drawable_bindings = env.objc.borrow::<EAGLContextHostObject>(group).renderbuffer_drawable_bindings.clone();
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    {
+        let sharegroup = env.objc.borrow::<EAGLContextHostObject>(group).compositor_sharegroup;
+        env.objc.borrow_mut::<EAGLContextHostObject>(this).compositor_sharegroup =
+            sharegroup.filter(|_| effective_api == kEAGLRenderingAPIOpenGLES1);
+    }
     this
 }
 
@@ -249,10 +261,20 @@ pub const CLASSES: ClassExports = objc_classes! {
 
     let effective_api = effective_eagl_api(api, env.options.prefer_gles2_context);
 
-    let mut gles_ins = match effective_api {
-        kEAGLRenderingAPIOpenGLES3 => create_gles3_ctx(env),
-        kEAGLRenderingAPIOpenGLES2 => create_gles2_ctx(env),
-        _ => create_gles1_ctx(env),
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    let shared_context = ios_gpu_present::create_context(env, effective_api);
+    #[cfg(not(all(target_os = "ios", feature = "ios-perf-3x")))]
+    let shared_context: Option<(Box<dyn GLESContext>, usize)> = None;
+    let (mut gles_ins, _compositor_sharegroup) = match shared_context {
+        Some((context, group)) => (context, Some(group)),
+        None => (
+            match effective_api {
+                kEAGLRenderingAPIOpenGLES3 => create_gles3_ctx(env),
+                kEAGLRenderingAPIOpenGLES2 => create_gles2_ctx(env),
+                _ => create_gles1_ctx(env),
+            },
+            None,
+        ),
     };
 
     let window = env.window.as_mut().expect("OpenGL ES is not supported in headless mode");
@@ -263,6 +285,11 @@ pub const CLASSES: ClassExports = objc_classes! {
 
     env.objc.borrow_mut::<EAGLContextHostObject>(this).gles_ctx = Some(gles_ins);
     env.objc.borrow_mut::<EAGLContextHostObject>(this).api = effective_api;
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    {
+        env.objc.borrow_mut::<EAGLContextHostObject>(this).compositor_sharegroup =
+            _compositor_sharegroup;
+    }
 
     this
 }
@@ -1213,65 +1240,70 @@ pub const CLASSES: ClassExports = objc_classes! {
             return true;
         }
 
-        // The very slow and inefficient path: not only does glReadPixels()
-        // block the thread until rendering finishes, but the result has to be
-        // copied back to system RAM, and then will have to be copied to VRAM
-        // again during composition. find_fullscreen_eagl_layer() exists to
-        // avoid this.
-        log_dbg!(
-            "There is no fullscreen layer, presenting renderbuffer {:?} to layer {:?} by copying to RAM (slow path).",
-            renderbuffer,
-            drawable,
-        );
-        log_once!("[present] slow path (copy renderbuffer to RAM)");
-        let pixels_vec = get_pixels_vec_for_presenting(env, drawable);
-        let cached_readback_fbo = env
-            .objc
-            .borrow::<EAGLContextHostObject>(this)
-            .readback_fbo;
-        // re-borrow
-        let read_result = {
-            #[cfg(feature = "ios-perf-capture")]
-            let _timing = crate::ds_execution_profile::exact_host_scope("<EAGL-readback>");
-            let maybe_gles = super::sync_context(
-                &mut env.framework_state.opengles,
-                &mut env.objc,
-                env.window.as_mut().unwrap(),
-                env.current_thread,
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        let copied_to_layer = ios_gpu_present::copy_to_layer(env, this, drawable, renderbuffer);
+        #[cfg(not(all(target_os = "ios", feature = "ios-perf-3x")))]
+        let copied_to_layer = false;
+        if !copied_to_layer {
+            // The very slow and inefficient path: not only does glReadPixels()
+            // block the thread until rendering finishes, but the result has to be
+            // copied back to system RAM, and then will have to be copied to VRAM
+            // again during composition. find_fullscreen_eagl_layer() exists to
+            // avoid this.
+            log_dbg!(
+                "There is no fullscreen layer, presenting renderbuffer {:?} to layer {:?} by copying to RAM (slow path).",
+                renderbuffer,
+                drawable,
             );
-            match maybe_gles {
-                Some(mut gles) => Some(unsafe {
-                    read_renderbuffer(
-                        gles.as_mut(),
-                        renderbuffer,
-                        pixels_vec,
-                        cached_readback_fbo,
-                    )
-                }),
-                None => {
-                    log!(
-                        "[EAGLContext presentRenderbuffer:{:#x}] lost GL \
-                         context for thread {} between fast-path and \
-                         slow-path; skipping copy-back.",
-                        target,
-                        env.current_thread
-                    );
-                    None
+            log_once!("[present] slow path (copy renderbuffer to RAM)");
+            let pixels_vec = get_pixels_vec_for_presenting(env, drawable);
+            let cached_readback_fbo = env
+                .objc
+                .borrow::<EAGLContextHostObject>(this)
+                .readback_fbo;
+            // re-borrow
+            let read_result = {
+                #[cfg(feature = "ios-perf-capture")]
+                let _timing = crate::ds_execution_profile::exact_host_scope("<EAGL-readback>");
+                let maybe_gles = super::sync_context(
+                    &mut env.framework_state.opengles,
+                    &mut env.objc,
+                    env.window.as_mut().unwrap(),
+                    env.current_thread,
+                );
+                match maybe_gles {
+                    Some(mut gles) => Some(unsafe {
+                        read_renderbuffer(
+                            gles.as_mut(),
+                            renderbuffer,
+                            pixels_vec,
+                            cached_readback_fbo,
+                        )
+                    }),
+                    None => {
+                        log!(
+                            "[EAGLContext presentRenderbuffer:{:#x}] lost GL \
+                             context for thread {} between fast-path and \
+                             slow-path; skipping copy-back.",
+                            target,
+                            env.current_thread
+                        );
+                        None
+                    }
                 }
-            }
-        };
-        let Some((pixels_vec, width, height, readback_fbo)) = read_result else {
-            finish_present_pacing(env, present_deadline);
-            return false;
-        };
-        env.objc
-            .borrow_mut::<EAGLContextHostObject>(this)
-            .readback_fbo = Some(readback_fbo);
-        present_pixels(env, drawable, pixels_vec, width, height);
+            };
+            let Some((pixels_vec, width, height, readback_fbo)) = read_result else {
+                finish_present_pacing(env, present_deadline);
+                return false;
+            };
+            env.objc
+                .borrow_mut::<EAGLContextHostObject>(this)
+                .readback_fbo = Some(readback_fbo);
+            present_pixels(env, drawable, pixels_vec, width, height);
+        }
 
-        // The slow path stores the freshly rendered frame in `presented_pixels`
-        // on the drawable, but the *screen* is only updated when the Core
-        // Animation compositor runs. The compositor is normally driven from
+        // The drawable now holds the frame. The screen updates only when the
+        // Core Animation compositor runs. The compositor is normally driven from
         // NSRunLoop iterations, but some games (notably Temple Run) drive
         // their own render loop and only spin NSRunLoop very rarely, so the
         // screen would otherwise update at well below 2 FPS even though the
@@ -1282,7 +1314,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         // this method returns. To honour that contract — and to keep the
         // composited overlay (UIKit controls drawn on top of the EAGL view)
         // in step with the rendered frame — drive the compositor here
-        // explicitly when we are on this slow path. We pass `force: true`
+        // explicitly. We pass `force: true`
         // so the compositor's 60Hz throttle doesn't suppress this tick;
         // recomposite_if_necessary still updates its internal scheduler so
         // NSRunLoop-driven ticks remain rate-limited.

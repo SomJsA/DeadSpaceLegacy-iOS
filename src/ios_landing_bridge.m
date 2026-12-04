@@ -1,5 +1,6 @@
 /* This Source Code Form is subject to the Mozilla Public License, v. 2.0. */
 #import <UIKit/UIKit.h>
+#import <OpenGLES/EAGL.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <TargetConditionals.h>
 #import <objc/runtime.h>
@@ -11,6 +12,10 @@
 #include <string.h>
 #include <mach/mach.h>
 #include <stddef.h>
+
+uintptr_t touchhle_ios_eagl_sharegroup(void) {
+    return (uintptr_t)(__bridge void *)[EAGLContext currentContext].sharegroup;
+}
 
 bool touchhle_ios_perf_memory(uint64_t *resident, uint64_t *footprint) {
     task_vm_info_data_t info = {0};

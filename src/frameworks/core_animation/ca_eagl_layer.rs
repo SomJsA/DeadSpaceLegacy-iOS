@@ -283,7 +283,75 @@ pub fn get_pixels_vec_for_presenting(env: &mut Environment, layer: id) -> Vec<u8
 pub fn present_pixels(env: &mut Environment, layer: id, pixels: Vec<u8>, width: u32, height: u32) {
     let host_obj = env.objc.borrow_mut::<CALayerHostObject>(layer);
     host_obj.presented_pixels = Some((pixels, width, height));
+    host_obj.presented_gpu_size = None;
     host_obj.gles_texture_is_up_to_date = false;
+}
+
+/// Reuse the compositor's texture when a native iOS guest context shares it.
+#[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+pub(crate) fn gpu_texture_for_present(
+    env: &mut Environment,
+    layer: id,
+    dimensions: (u32, u32),
+) -> Option<u32> {
+    use crate::gles::gles11_raw as gl;
+
+    let host = env.objc.borrow_mut::<CALayerHostObject>(layer);
+    if !host.opaque || host.contents != nil || host.cg_context.is_some() {
+        return None;
+    }
+    if host.presented_gpu_size == Some(dimensions) {
+        return host.gles_texture;
+    }
+    let mut gl = env.window.as_mut()?.make_internal_gl_ctx_current();
+    let mut texture = host.gles_texture.unwrap_or(0);
+    unsafe {
+        if texture == 0 {
+            gl.GenTextures(1, &mut texture);
+            if texture == 0 {
+                return None;
+            }
+            host.gles_texture = Some(texture);
+        }
+        let mut previous = 0;
+        gl.GetIntegerv(gl::TEXTURE_BINDING_2D, &mut previous);
+        gl.BindTexture(gl::TEXTURE_2D, texture);
+        // This layer is opaque. RGB storage discards the source alpha on the GPU.
+        gl.TexImage2D(
+            gl::TEXTURE_2D,
+            0,
+            gl::RGB as _,
+            dimensions.0 as _,
+            dimensions.1 as _,
+            0,
+            gl::RGB,
+            gl::UNSIGNED_BYTE,
+            std::ptr::null(),
+        );
+        for parameter in [gl::TEXTURE_MIN_FILTER, gl::TEXTURE_MAG_FILTER] {
+            gl.TexParameteri(gl::TEXTURE_2D, parameter, gl::LINEAR as _);
+        }
+        for parameter in [gl::TEXTURE_WRAP_S, gl::TEXTURE_WRAP_T] {
+            gl.TexParameteri(gl::TEXTURE_2D, parameter, gl::CLAMP_TO_EDGE as _);
+        }
+        gl.BindTexture(gl::TEXTURE_2D, previous as _);
+        gl.Flush();
+        let error = gl.GetError();
+        if error != gl::NO_ERROR {
+            log_once!("[DSGpuPresent] compositor texture allocation failed: 0x{error:x}");
+            return None;
+        }
+        gl.Flush();
+    }
+    Some(texture)
+}
+
+#[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+pub(crate) fn present_gpu_texture(env: &mut Environment, layer: id, dimensions: (u32, u32)) {
+    let host = env.objc.borrow_mut::<CALayerHostObject>(layer);
+    host.presented_pixels = None;
+    host.presented_gpu_size = Some(dimensions);
+    host.gles_texture_is_up_to_date = true;
 }
 
 /// Returns whether the layer's backing store should be retained after
@@ -293,11 +361,13 @@ pub fn is_retained_backing(env: &mut Environment, layer: id) -> bool {
     msg![env; layer _touchHLE_retainedBacking]
 }
 
-/// Returns the drawable's pixel width (from the presented pixel buffer if
-/// available, otherwise from the layer's bounds).
+/// Returns the drawable's pixel width, falling back to the layer's bounds.
 pub fn drawable_width(env: &mut Environment, layer: id) -> u32 {
     let host = env.objc.borrow::<CALayerHostObject>(layer);
     if let Some((_, w, _)) = host.presented_pixels {
+        return w;
+    }
+    if let Some((w, _)) = host.presented_gpu_size {
         return w;
     }
     host.bounds.size.width as u32
@@ -307,6 +377,9 @@ pub fn drawable_width(env: &mut Environment, layer: id) -> u32 {
 pub fn drawable_height(env: &mut Environment, layer: id) -> u32 {
     let host = env.objc.borrow::<CALayerHostObject>(layer);
     if let Some((_, _, h)) = host.presented_pixels {
+        return h;
+    }
+    if let Some((_, h)) = host.presented_gpu_size {
         return h;
     }
     host.bounds.size.height as u32

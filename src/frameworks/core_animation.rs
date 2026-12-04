@@ -23,6 +23,8 @@ mod animation;
 mod composition;
 
 pub use composition::recomposite_if_necessary;
+#[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+pub(super) use ca_eagl_layer::{gpu_texture_for_present, present_gpu_texture};
 
 use crate::abi::{impl_GuestRet_for_large_struct, GuestArg};
 use crate::dyld::{export_c_func, FunctionExports};
