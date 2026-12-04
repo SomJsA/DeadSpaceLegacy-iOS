@@ -3960,6 +3960,11 @@ impl Window {
     }
 
     pub unsafe fn make_gl_context_current(&self, gl_ctx: &GLContext) {
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        assert!(
+            crate::ios_surface_present::gl_context_trusted(),
+            "untrusted iOS GL context"
+        );
         self.window.gl_make_current(&gl_ctx.0).unwrap();
     }
 
@@ -3967,6 +3972,11 @@ impl Window {
     /// current.
     #[must_use]
     pub fn make_internal_gl_ctx_current<'win>(&'win mut self) -> Box<dyn GLES + 'win> {
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        assert!(
+            crate::ios_surface_present::gl_context_trusted(),
+            "untrusted iOS GL context"
+        );
         // The invariant is held up here - since the instance we return is
         // bound to the lifetime of window, it can't outlive the internal GL
         // context and can't outlive the window.
@@ -4070,6 +4080,10 @@ impl Window {
     fn swap_gl_window(&self) {
         #[cfg(target_os = "ios")]
         {
+            #[cfg(feature = "ios-perf-3x")]
+            if !crate::ios_surface_present::gl_context_trusted() {
+                return;
+            }
             crate::ios_text::present(self.window.raw());
             #[cfg(feature = "ios-perf-capture")]
             let _swap_timing = crate::ds_execution_profile::exact_host_scope("<SDL-swap>");

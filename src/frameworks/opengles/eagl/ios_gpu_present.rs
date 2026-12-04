@@ -14,7 +14,8 @@ use crate::gles::gles11_raw as gl;
 use crate::gles::gles11_raw::types::GLuint;
 use crate::gles::{GLESContext, GLESImplementation};
 use crate::ios_surface_present::{
-    async_producer_enabled, DrawableGeneration, FenceProbe, Frame, ProducerFence, Surface,
+    async_producer_enabled, async_trace_enabled, DrawableGeneration, FenceProbe, Frame, FrameTrace,
+    ProducerFence, Surface,
 };
 use crate::objc::id;
 use crate::Environment;
@@ -280,10 +281,26 @@ pub(super) fn copy_es2_surface_to_layer(
                 .async_surfaces
                 .prepare(generation)
             {
-                poll_async_surface(env, drawable, false);
+                if !poll_async_surface(env, drawable, false) {
+                    return false;
+                }
                 let queue = &mut env.framework_state.core_animation.async_surfaces;
                 if queue.is_pending() {
                     log_once!("[IOSPerf] IOSurface async backpressure: retaining front frame");
+                    if async_trace_enabled() {
+                        let pending_id = queue.pending_frame().map_or(0, Frame::trace_id);
+                        let retained_id = surface_for_present(env, drawable)
+                            .ok()
+                            .flatten()
+                            .as_ref()
+                            .map_or(0, Frame::trace_id);
+                        let guest_present = crate::window::DS_FRAME_COUNTER.load(Ordering::Relaxed);
+                        log!(
+                            "[IOSPerf] IOSurface async event=drop reason=busy \
+                             guest_present={guest_present} pending_frame={pending_id} \
+                             retained_frame={retained_id}"
+                        );
+                    }
                     return true;
                 }
                 async_copy = queue.key() == Some(generation);
@@ -404,6 +421,7 @@ pub(super) fn copy_es2_surface_to_layer(
                 surface,
                 dimensions,
                 texture,
+                trace: None,
             },
             fence,
         ))
@@ -413,17 +431,23 @@ pub(super) fn copy_es2_surface_to_layer(
         host.readback_fbo = Some(fbo);
     }
     match result {
-        Ok((frame, fence)) => {
+        Ok((mut frame, fence)) => {
+            let now = Instant::now();
+            let guest_present = crate::window::DS_FRAME_COUNTER.load(Ordering::Relaxed);
+            frame.trace = FrameTrace::begin(guest_present, now, fence.is_some());
             if let Some(fence) = fence {
                 env.framework_state
                     .core_animation
                     .async_surfaces
-                    .submit(fence, frame);
+                    .submit(fence, frame, now);
                 log_once!("[IOSPerf] IOSurface async producer active (two slots, synchronous consumer reuse)");
             } else {
                 if async_copy {
                     env.framework_state.core_animation.async_surfaces.disable();
                     log!("[IOSPerf] IOSurface async fallback: unavailable producer fence");
+                }
+                if let Some(trace) = &frame.trace {
+                    trace.promoted(now);
                 }
                 present_surface(env, drawable, frame);
             }

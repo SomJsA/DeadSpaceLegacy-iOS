@@ -311,6 +311,8 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())dealloc {
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    crate::frameworks::core_animation::ca_eagl_layer::clear_async_surface_context(env, this);
     let host_obj = env.objc.borrow_mut::<EAGLContextHostObject>(this);
     for &(guest_buf, _host_buf) in host_obj.mapped_buffers.values() {
         env.mem.free(guest_buf);
@@ -326,6 +328,8 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (bool)renderbufferStorage:(NSUInteger)target
                fromDrawable:(id)drawable { // EAGLDrawable (always CAEAGLayer*)
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    crate::frameworks::core_animation::ca_eagl_layer::clear_async_surface_context(env, this);
     log!("[EAGLContext renderbufferStorage:{:#x} fromDrawable:{:?}]", target, drawable);
 
     assert!(target == gles11::RENDERBUFFER_OES);
@@ -1254,9 +1258,13 @@ pub const CLASSES: ClassExports = objc_classes! {
         }
 
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
-        let copied_to_layer =
-            ios_gpu_present::copy_es2_surface_to_layer(env, this, drawable, renderbuffer)
-                || ios_gpu_present::copy_to_layer(env, this, drawable, renderbuffer);
+        let copied_to_layer = {
+            let copied = ios_gpu_present::copy_es2_surface_to_layer(env, this, drawable, renderbuffer);
+            if !crate::ios_surface_present::gl_context_trusted() {
+                return false;
+            }
+            copied || ios_gpu_present::copy_to_layer(env, this, drawable, renderbuffer)
+        };
         #[cfg(not(all(target_os = "ios", feature = "ios-perf-3x")))]
         let copied_to_layer = false;
         if !copied_to_layer {

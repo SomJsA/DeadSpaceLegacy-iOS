@@ -66,6 +66,10 @@ unsafe fn load_matrix(gles: &mut dyn GLES, matrix: Matrix<4>) {
 ///
 /// Returns the time a recomposite is due, if any.
 pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<Instant> {
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    if !crate::ios_surface_present::gl_context_trusted() {
+        return None;
+    }
     // Compositing requires a window/render target. In headless mode there is
     // none, so there is nothing to composite; skip rather than touching the
     // absent window further down.
@@ -380,14 +384,17 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
     // TODO: this may not be correct once we support windowLevel.
     for root_layer in window_layers {
         // Here's where the actual drawing happens
-        unsafe {
+        let completed = unsafe {
             composite_layer_recursive(
                 env,
                 &mut animation_state,
                 root_layer,
                 cumulative_transform,
                 opacity,
-            );
+            )
+        };
+        if !completed {
+            return new_recomposite_next;
         }
     }
 
@@ -469,9 +476,11 @@ unsafe fn composite_layer_recursive(
     layer: id,
     cumulative_transform: Matrix<4>,
     opacity: CGFloat,
-) {
+) -> bool {
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
-    super::ca_eagl_layer::poll_async_surface(env, layer, true);
+    if !super::ca_eagl_layer::poll_async_surface(env, layer, true) {
+        return false;
+    }
 
     // TODO: this can't handle zPosition among other things, but it is not
     //       supported yet :)
@@ -482,7 +491,7 @@ unsafe fn composite_layer_recursive(
     let host_obj = animation_state.create_presentation_layer(env, layer);
 
     if host_obj.hidden {
-        return;
+        return true;
     }
 
     let window = env.window.as_mut().unwrap();
@@ -802,6 +811,14 @@ unsafe fn composite_layer_recursive(
             gles11::UNSIGNED_BYTE,
             0 as *const GLvoid,
         );
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        if let Some(trace) = host_obj
+            .surface_frame
+            .as_ref()
+            .and_then(|frame| frame.trace.as_ref())
+        {
+            trace.consumed(Instant::now());
+        }
         if substitute_alpha {
             gles.TexEnvi(
                 gles11::TEXTURE_ENV,
@@ -830,14 +847,17 @@ unsafe fn composite_layer_recursive(
     };
 
     for child_layer in sorted_sublayers {
-        composite_layer_recursive(
+        if !composite_layer_recursive(
             env,
             animation_state,
             child_layer,
             cumulative_transform,
             opacity,
-        )
+        ) {
+            return false;
+        }
     }
+    true
 }
 
 const FLOATS_PER_POINT: usize = 2;

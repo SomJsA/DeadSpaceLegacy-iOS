@@ -12,6 +12,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+typedef struct SDL_Window SDL_Window;
+extern SDL_Window *SDL_GL_GetCurrentWindow(void);
+extern void *SDL_GL_GetCurrentContext(void);
+extern int SDL_GL_MakeCurrent(SDL_Window *, void *);
+
 typedef struct {
     EAGLContext *context;
     CVOpenGLESTextureCacheRef cache;
@@ -110,12 +115,24 @@ typedef struct ProducerFence {
     SurfaceSyncFunctions functions;
     GLsync fence;
     CVPixelBufferRef pixels;
+    CVOpenGLESTextureRef texture;
     struct ProducerFence *next;
 } ProducerFence;
 
 // Pending GL work retains its pixel storage until it can be drained in the
 // foreground. This is only accessed on the iOS UI thread.
 static ProducerFence *deferred_fences;
+static unsigned int fence_count;
+static _Atomic(bool) gl_context_untrusted;
+
+enum {
+    DS_CONTEXT_REBOUND = 0xD501,
+    DS_CONTEXT_UNTRUSTED = 0xD502,
+};
+
+bool touchhle_ios_surface_context_trusted(void) {
+    return !gl_context_untrusted;
+}
 
 bool touchhle_ios_surface_async_foreground(void) {
     return NSThread.isMainThread &&
@@ -126,24 +143,60 @@ bool touchhle_ios_surface_async_foreground(void) {
 // Scope the native EAGL switch without changing SDL's selected window/context.
 static bool enter_context(EAGLContext *context, EAGLContext **previous) {
     *previous = [EAGLContext.currentContext retain];
+    if (gl_context_untrusted) {
+        [*previous release];
+        return false;
+    }
     if (*previous == context)
         return true;
     if (*previous)
         glFlush();
-    if ([EAGLContext setCurrentContext:context])
+    if ([EAGLContext setCurrentContext:context] && EAGLContext.currentContext == context)
         return true;
+    if (EAGLContext.currentContext != *previous)
+        gl_context_untrusted = true;
     [*previous release];
     return false;
 }
 
-static bool leave_context(EAGLContext *context, EAGLContext *previous) {
-    bool restored = previous == context || [EAGLContext setCurrentContext:previous];
+// SDL caches the old pair in TLS. A direct SDL rebind would early-out,
+// so detach first and verify both the cache and the native EAGL context.
+static bool rebind_sdl_context(void *expected) {
+    void *sdl_context = SDL_GL_GetCurrentContext();
+    SDL_Window *window = SDL_GL_GetCurrentWindow();
+    if (sdl_context != expected || (expected && !window))
+        return false;
+    if (SDL_GL_MakeCurrent(NULL, NULL) != 0 || SDL_GL_GetCurrentContext() != NULL)
+        return false;
+    if (EAGLContext.currentContext &&
+        (![EAGLContext setCurrentContext:nil] || EAGLContext.currentContext))
+        return false;
+    if (expected && SDL_GL_MakeCurrent(window, expected) != 0)
+        return false;
+    return SDL_GL_GetCurrentContext() == expected &&
+        (void *)EAGLContext.currentContext == expected &&
+        (!expected || SDL_GL_GetCurrentWindow() == window);
+}
+
+static uint32_t leave_context(EAGLContext *context, EAGLContext *previous) {
+    uint32_t result = 0;
+    if ((previous != context && ![EAGLContext setCurrentContext:previous]) ||
+        EAGLContext.currentContext != previous) {
+        if (rebind_sdl_context(previous)) {
+            result = DS_CONTEXT_REBOUND;
+        } else {
+            gl_context_untrusted = true;
+            result = DS_CONTEXT_UNTRUSTED;
+        }
+    }
     [previous release];
-    return restored;
+    return result;
 }
 
 void *touchhle_ios_surface_producer_fence_create(void *surface) {
-    if (!touchhle_ios_surface_async_foreground())
+    // A driver that never signals can keep at most two sets of storage
+    // quarantined. A third submission falls back to synchronous presentation.
+    if (!touchhle_ios_surface_async_foreground() || gl_context_untrusted || fence_count >= 2)
         return NULL;
     EAGLContext *context = EAGLContext.currentContext;
     PresentSurface *target = surface;
@@ -171,6 +224,8 @@ void *touchhle_ios_surface_producer_fence_create(void *surface) {
     pending->context = [context retain];
     pending->functions = functions;
     pending->pixels = CVPixelBufferRetain(target->pixels);
+    pending->texture = (CVOpenGLESTextureRef)CFRetain(view->texture);
+    fence_count++;
     glFlush();
     return pending;
 }
@@ -181,41 +236,37 @@ uint32_t touchhle_ios_surface_producer_fence_poll(void *ptr) {
     ProducerFence *pending = ptr;
     EAGLContext *previous;
     if (!enter_context(pending->context, &previous))
-        return GL_WAIT_FAILED_APPLE;
+        return gl_context_untrusted ? DS_CONTEXT_UNTRUSTED : GL_WAIT_FAILED_APPLE;
     GLenum wait = pending->functions.wait(pending->fence, 0, 0);
     if (wait == GL_ALREADY_SIGNALED_APPLE || wait == GL_CONDITION_SATISFIED_APPLE) {
         pending->functions.destroy(pending->fence);
         pending->fence = NULL;
     }
-    return leave_context(pending->context, previous) ? wait : GL_WAIT_FAILED_APPLE;
+    uint32_t restore = leave_context(pending->context, previous);
+    return restore ? restore : wait;
 }
 
 static void release_producer_fence(ProducerFence *pending) {
-    EAGLContext *previous;
-    if (pending->fence && enter_context(pending->context, &previous)) {
-        // Only abandoned writes use Finish. A signaled copy deletes its fence in poll.
-        glFinish();
-        pending->functions.destroy(pending->fence);
-        (void)leave_context(pending->context, previous);
-    }
     [pending->context release];
+    CFRelease(pending->texture);
     CVPixelBufferRelease(pending->pixels);
+    fence_count--;
     free(pending);
 }
 
 void touchhle_ios_surface_producer_fence_release(void *ptr) {
     ProducerFence *pending = ptr;
-    if (pending->fence && !touchhle_ios_surface_async_foreground()) {
-        // No GL calls are safe in the background. Ownership is moved to the
-        // main-thread cleanup list before the Rust frame releases its view.
-        if (NSThread.isMainThread) {
-            pending->next = deferred_fences;
-            deferred_fences = pending;
-        } else {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                touchhle_ios_surface_producer_fence_release(pending);
-            });
-        }
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            touchhle_ios_surface_producer_fence_release(pending);
+        });
+        return;
+    }
+    if (pending->fence) {
+        // Never wait synchronously on an abandoned or timed-out copy. Keep
+        // its source context, texture view and pixel storage until signaled.
+        pending->next = deferred_fences;
+        deferred_fences = pending;
         return;
     }
     release_producer_fence(pending);
@@ -229,24 +280,33 @@ bool touchhle_ios_surface_consumer_is_current(void *ptr) {
 bool touchhle_ios_surface_finish_previous_consumer(void *ptr) {
     PresentSurface *surface = ptr;
     EAGLContext *context = surface->consumer.context;
-    if (!context || !touchhle_ios_surface_async_foreground())
+    if (!context || gl_context_untrusted || !touchhle_ios_surface_async_foreground())
         return false;
     EAGLContext *previous;
     if (!enter_context(context, &previous))
         return false;
     glFinish();
-    return leave_context(context, previous);
+    return leave_context(context, previous) != DS_CONTEXT_UNTRUSTED;
 }
 
 uintptr_t touchhle_ios_surface_current_context(void) {
-    if (!touchhle_ios_surface_async_foreground())
+    if (gl_context_untrusted || !touchhle_ios_surface_async_foreground())
         return 0;
-    while (deferred_fences) {
-        ProducerFence *pending = deferred_fences;
-        deferred_fences = pending->next;
+    EAGLContext *context = EAGLContext.currentContext;
+    ProducerFence **slot = &deferred_fences;
+    while (*slot) {
+        ProducerFence *pending = *slot;
+        GLenum wait = context == pending->context ?
+            pending->functions.wait(pending->fence, 0, 0) : GL_TIMEOUT_EXPIRED_APPLE;
+        if (wait != GL_ALREADY_SIGNALED_APPLE && wait != GL_CONDITION_SATISFIED_APPLE) {
+            slot = &pending->next;
+            continue;
+        }
+        *slot = pending->next;
+        pending->functions.destroy(pending->fence);
         release_producer_fence(pending);
     }
-    return (uintptr_t)EAGLContext.currentContext;
+    return (uintptr_t)context;
 }
 
 static void release_view(TextureView *view) {

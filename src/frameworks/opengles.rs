@@ -112,6 +112,10 @@ fn get_thread_context<'objc>(
     objc: &'objc mut crate::objc::ObjC,
     current_thread: crate::ThreadId,
 ) -> Option<&'objc mut dyn crate::gles::GLESContext> {
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    if !crate::ios_surface_present::gl_context_trusted() {
+        return None;
+    }
     // Note: `Box<dyn GLESContext>` carries the default `'static` trait-object
     // bound, so the returned mutable reference re-borrows from the
     // (`'objc`) ObjC store without imposing a tighter lifetime.

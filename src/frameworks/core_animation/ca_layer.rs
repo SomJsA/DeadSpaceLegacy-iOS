@@ -407,6 +407,8 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())dealloc {
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    super::ca_eagl_layer::clear_async_surface(env, this);
     let &mut CALayerHostObject {
         drawable_properties,
         contents,

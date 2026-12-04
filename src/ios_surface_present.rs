@@ -1,10 +1,13 @@
 /* This Source Code Form is subject to the Mozilla Public License, v. 2.0. */
 
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::num::NonZeroU32;
 use std::ptr::NonNull;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Once, OnceLock};
+use std::time::Instant;
 
 use crate::ios_surface_queue::SurfaceQueue;
 use crate::objc::id;
@@ -38,6 +41,19 @@ extern "C" {
     fn touchhle_ios_surface_finish_previous_consumer(surface: *mut c_void) -> bool;
     fn touchhle_ios_surface_current_context() -> usize;
     fn touchhle_ios_surface_async_foreground() -> bool;
+    fn touchhle_ios_surface_context_trusted() -> bool;
+}
+
+static GL_CONTEXT_UNTRUSTED: AtomicBool = AtomicBool::new(false);
+
+fn mark_context_untrusted() {
+    GL_CONTEXT_UNTRUSTED.store(true, Ordering::Relaxed);
+}
+
+/// Only the experimental native bridge can set this latch. No GL entry may
+/// rely on SDL's cached selection once restoring the actual context failed.
+pub(crate) fn gl_context_trusted() -> bool {
+    !GL_CONTEXT_UNTRUSTED.load(Ordering::Relaxed)
 }
 
 /// Reports native capability once per role, with the expected context current.
@@ -161,6 +177,9 @@ impl Surface {
     pub(crate) fn rebind_consumer(&self) -> Option<NonZeroU32> {
         let finished = unsafe { touchhle_ios_surface_finish_previous_consumer(self.0.as_ptr()) };
         if !finished {
+            if !unsafe { touchhle_ios_surface_context_trusted() } {
+                mark_context_untrusted();
+            }
             return None;
         }
         self.texture(false).ok()
@@ -178,6 +197,78 @@ pub(crate) struct Frame {
     pub(crate) surface: Rc<Surface>,
     pub(crate) dimensions: (u32, u32),
     pub(crate) texture: NonZeroU32,
+    pub(crate) trace: Option<Rc<FrameTrace>>,
+}
+
+pub(crate) struct FrameTrace {
+    id: u64,
+    submitted: Instant,
+    promoted: Cell<Option<Instant>>,
+    consumed: Cell<bool>,
+}
+
+impl FrameTrace {
+    pub(crate) fn begin(guest_present: u64, submitted: Instant, queued: bool) -> Option<Rc<Self>> {
+        if !async_trace_enabled() {
+            return None;
+        }
+        static NEXT_FRAME: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_FRAME.fetch_add(1, Ordering::Relaxed);
+        let state = if queued { "queued" } else { "synchronous" };
+        log!("[IOSPerf] IOSurface async frame={id} event={state} guest_present={guest_present}");
+        Some(Rc::new(Self {
+            id,
+            submitted,
+            promoted: Cell::new(None),
+            consumed: Cell::new(false),
+        }))
+    }
+
+    pub(crate) fn promoted(&self, now: Instant) {
+        if self.promoted.replace(Some(now)).is_none() {
+            log!(
+                "[IOSPerf] IOSurface async frame={} event=promoted submit_to_promote_us={}",
+                self.id,
+                now.saturating_duration_since(self.submitted).as_micros()
+            );
+        }
+    }
+
+    pub(crate) fn consumed(&self, now: Instant) {
+        let Some(promoted) = self.promoted.get() else {
+            return;
+        };
+        if !self.consumed.replace(true) {
+            log!(
+                "[IOSPerf] IOSurface async frame={} event=first_compositor_draw \
+                 submit_to_draw_us={} promote_to_draw_us={}",
+                self.id,
+                now.saturating_duration_since(self.submitted).as_micros(),
+                now.saturating_duration_since(promoted).as_micros(),
+            );
+        }
+    }
+
+    pub(crate) fn dropped(&self, now: Instant, reason: &str) {
+        log!(
+            "[IOSPerf] IOSurface async frame={} event=drop reason={reason} pending_us={}",
+            self.id,
+            now.saturating_duration_since(self.submitted).as_micros(),
+        );
+    }
+}
+
+impl Frame {
+    pub(crate) fn trace_id(&self) -> u64 {
+        self.trace.as_ref().map_or(0, |trace| trace.id)
+    }
+}
+
+pub(crate) fn async_trace_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    async_producer_enabled()
+        && *ENABLED
+            .get_or_init(|| std::env::var("TOUCHHLE_IOS_SURFACE_ASYNC_TRACE").as_deref() == Ok("1"))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -216,17 +307,29 @@ pub(crate) fn async_foreground() -> bool {
 
 pub(crate) struct ProducerFence(NonNull<c_void>);
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FenceFailure {
+    Wait,
+    Rebound,
+    Untrusted,
+}
+
 impl ProducerFence {
     pub(crate) fn create(surface: &Surface) -> Option<Self> {
         NonNull::new(unsafe { touchhle_ios_surface_producer_fence_create(surface.0.as_ptr()) })
             .map(Self)
     }
 
-    pub(crate) fn poll(&mut self) -> Result<bool, ()> {
+    pub(crate) fn poll(&mut self) -> Result<bool, FenceFailure> {
         match unsafe { touchhle_ios_surface_producer_fence_poll(self.0.as_ptr()) } {
             0x911a | 0x911c => Ok(true),
             0x911b => Ok(false),
-            _ => Err(()),
+            0xd501 => Err(FenceFailure::Rebound),
+            0xd502 => {
+                mark_context_untrusted();
+                Err(FenceFailure::Untrusted)
+            }
+            _ => Err(FenceFailure::Wait),
         }
     }
 }

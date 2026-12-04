@@ -326,10 +326,25 @@ pub(crate) fn clear_async_surface(env: &mut Environment, layer: id) {
     }
 }
 
+#[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+pub(crate) fn clear_async_surface_context(env: &mut Environment, context: id) {
+    let queue = &mut env.framework_state.core_animation.async_surfaces;
+    if queue.key().is_some_and(|key| key.context == context) {
+        queue.clear();
+    }
+}
+
 /// Poll from either the producer entry or the normal CA traversal. Only a
 /// live matching layer is ever accessed. A timeout leaves its front in place.
 #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
-pub(crate) fn poll_async_surface(env: &mut Environment, layer: id, composing: bool) {
+pub(crate) fn poll_async_surface(env: &mut Environment, layer: id, composing: bool) -> bool {
+    use crate::ios_surface_present::{gl_context_trusted, FenceFailure, ProducerFence};
+    use crate::ios_surface_queue::PollError;
+    use std::time::Instant;
+
+    if !gl_context_trusted() {
+        return false;
+    }
     if !env
         .framework_state
         .core_animation
@@ -338,11 +353,11 @@ pub(crate) fn poll_async_surface(env: &mut Environment, layer: id, composing: bo
         .is_some_and(|key| key.drawable == layer)
         || !crate::ios_surface_present::async_foreground()
     {
-        return;
+        return true;
     }
     let Ok(Some(mut front)) = surface_for_present(env, layer) else {
         clear_async_surface(env, layer);
-        return;
+        return true;
     };
     if composing {
         drop(env.window.as_mut().unwrap().make_internal_gl_ctx_current());
@@ -357,22 +372,36 @@ pub(crate) fn poll_async_surface(env: &mut Environment, layer: id, composing: bo
                 layer.presented_gpu_size = None;
             }
             log!("[IOSPerf] IOSurface async fallback: consumer context changed");
-            return;
+            return gl_context_trusted();
         }
     }
     let queue = &mut env.framework_state.core_animation.async_surfaces;
-    match queue.poll(crate::ios_surface_present::ProducerFence::poll) {
+    let now = Instant::now();
+    match queue.poll(now, ProducerFence::poll) {
         Ok(Some(frame)) => {
+            if let Some(trace) = &frame.trace {
+                trace.promoted(Instant::now());
+            }
             queue.retire(front);
             present_surface(env, layer, frame);
             log_once!("[IOSPerf] IOSurface async frame promoted");
         }
         Ok(None) => {}
-        Err(()) => {
+        Err(error) => {
+            let reason = match error {
+                PollError::TimedOut => "producer-timeout",
+                PollError::Fence(FenceFailure::Wait) => "producer-wait-failed",
+                PollError::Fence(FenceFailure::Rebound) => "context-restored-through-sdl",
+                PollError::Fence(FenceFailure::Untrusted) => "untrusted-gl-context",
+            };
+            if let Some(trace) = queue.pending_frame().and_then(|frame| frame.trace.as_ref()) {
+                trace.dropped(Instant::now(), reason);
+            }
             queue.disable();
-            log!("[IOSPerf] IOSurface async fallback: producer fence wait failed");
+            log!("[IOSPerf] IOSurface async fallback reason={reason}");
         }
     }
+    gl_context_trusted()
 }
 
 /// Reuse the compositor's texture when a native iOS guest context shares it.

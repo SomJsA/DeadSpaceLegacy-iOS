@@ -1,9 +1,19 @@
 /* This Source Code Form is subject to the Mozilla Public License, v. 2.0. */
 
+use std::time::{Duration, Instant};
+
+pub(crate) const MAX_PENDING_AGE: Duration = Duration::from_millis(120);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PollError<E> {
+    TimedOut,
+    Fence(E),
+}
+
 /// One pending producer copy and one retired frame, never the layer's front.
 pub(crate) struct SurfaceQueue<Key, Fence, Frame> {
     key: Option<Key>,
-    pending: Option<(Fence, Frame)>,
+    pending: Option<(Fence, Frame, Instant)>,
     spare: Option<Frame>,
     disabled: bool,
 }
@@ -53,6 +63,10 @@ impl<Key: Copy + Eq, Fence, Frame> SurfaceQueue<Key, Fence, Frame> {
         self.pending.is_some()
     }
 
+    pub(crate) fn pending_frame(&self) -> Option<&Frame> {
+        self.pending.as_ref().map(|(_, frame, _)| frame)
+    }
+
     pub(crate) fn take_spare(&mut self) -> Option<Frame> {
         debug_assert!(!self.is_pending());
         self.spare.take()
@@ -63,28 +77,33 @@ impl<Key: Copy + Eq, Fence, Frame> SurfaceQueue<Key, Fence, Frame> {
         self.spare = Some(frame);
     }
 
-    pub(crate) fn submit(&mut self, fence: Fence, frame: Frame) {
+    pub(crate) fn submit(&mut self, fence: Fence, frame: Frame, submitted_at: Instant) {
         debug_assert!(!self.is_pending() && self.spare.is_none());
-        self.pending = Some((fence, frame));
+        self.pending = Some((fence, frame, submitted_at));
     }
 
-    pub(crate) fn poll(
+    pub(crate) fn poll<E>(
         &mut self,
-        poll_fence: impl FnOnce(&mut Fence) -> Result<bool, ()>,
-    ) -> Result<Option<Frame>, ()> {
-        let Some((fence, _)) = self.pending.as_mut() else {
+        now: Instant,
+        poll_fence: impl FnOnce(&mut Fence) -> Result<bool, E>,
+    ) -> Result<Option<Frame>, PollError<E>> {
+        let Some((fence, _, submitted_at)) = self.pending.as_mut() else {
             return Ok(None);
         };
-        if !poll_fence(fence)? {
+        if now.saturating_duration_since(*submitted_at) >= MAX_PENDING_AGE {
+            return Err(PollError::TimedOut);
+        }
+        if !poll_fence(fence).map_err(PollError::Fence)? {
             return Ok(None);
         }
-        Ok(self.pending.take().map(|(_, frame)| frame))
+        Ok(self.pending.take().map(|(_, frame, _)| frame))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::SurfaceQueue;
+    use super::{PollError, SurfaceQueue, MAX_PENDING_AGE};
+    use std::time::Instant;
     use std::{cell::RefCell, rc::Rc};
 
     struct Resource(&'static str, Rc<RefCell<Vec<&'static str>>>);
@@ -101,11 +120,12 @@ mod tests {
         assert!(!q.prepare(1));
         assert!(q.prepare(1));
         assert_eq!(q.take_spare(), None);
-        q.submit(10, "new");
+        let now = Instant::now();
+        q.submit(10, "new", now);
         assert!(q.is_pending());
-        assert_eq!(q.poll(|_| Ok(false)), Ok(None));
+        assert_eq!(q.poll(now, |_| Ok::<_, ()>(false)), Ok(None));
         assert!(q.is_pending());
-        assert_eq!(q.poll(|_| Ok(true)), Ok(Some("new")));
+        assert_eq!(q.poll(now, |_| Ok::<_, ()>(true)), Ok(Some("new")));
         assert!(!q.is_pending());
         q.retire("old");
         assert_eq!(q.take_spare(), Some("old"));
@@ -116,11 +136,16 @@ mod tests {
         let events = Rc::new(RefCell::new(Vec::new()));
         let mut q = SurfaceQueue::default();
         q.prepare(1);
+        let now = Instant::now();
         q.submit(
             Resource("fence", events.clone()),
             Resource("pixels", events.clone()),
+            now,
         );
-        assert!(q.poll(|_| Err(())).is_err());
+        assert!(matches!(
+            q.poll(now, |_| Err(())),
+            Err(PollError::Fence(()))
+        ));
         assert!(q.is_pending());
         q.disable();
         assert_eq!(&*events.borrow(), &["fence", "pixels"]);
@@ -148,10 +173,29 @@ mod tests {
         q.submit(
             Resource("fence", events.clone()),
             Resource("pixels", events.clone()),
+            Instant::now(),
         );
         assert!(!q.prepare((1, 1440, 960)));
         assert_eq!(&*events.borrow(), &["fence", "pixels"]);
         assert!(!q.is_pending());
         assert!(q.prepare((1, 1440, 960)));
+    }
+
+    #[test]
+    fn stalled_copy_expires_without_polling_or_retiring_the_front() {
+        let mut q = SurfaceQueue::default();
+        let now = Instant::now();
+        q.prepare(1);
+        q.submit(1, "pending", now);
+        assert_eq!(q.pending_frame(), Some(&"pending"));
+        assert_eq!(q.poll(now, |_| Ok::<_, ()>(false)), Ok(None));
+        assert_eq!(
+            q.poll::<()>(now + MAX_PENDING_AGE, |_| panic!("past deadline")),
+            Err(PollError::TimedOut)
+        );
+        q.disable();
+        assert!(!q.is_pending());
+        assert!(q.take_spare().is_none());
+        assert!(!q.prepare(1));
     }
 }
