@@ -2419,6 +2419,23 @@ impl Environment {
             };
             self.yielder = std::ptr::null();
             let panic_cell = self.panic_cell.clone();
+            #[cfg(all(target_os = "ios", feature = "ios-perf-capture"))]
+            let wait_thread = self.current_thread;
+            #[cfg(all(target_os = "ios", feature = "ios-perf-capture"))]
+            let trace_wait = crate::ios_frame_stages::begin_wait(wait_thread, || {
+                use crate::ios_frame_stages::WaitKind;
+                match &self.threads[wait_thread].blocked_by {
+                    ThreadBlock::NotBlocked => WaitKind::Runnable,
+                    ThreadBlock::Sleeping(deadline) => WaitKind::Sleep(*deadline),
+                    ThreadBlock::Mutex(_) => WaitKind::Mutex,
+                    ThreadBlock::Semaphore(_) => WaitKind::Semaphore,
+                    ThreadBlock::Condition(_, _) => WaitKind::Condition,
+                    ThreadBlock::Joining(_, _) => WaitKind::Join,
+                    ThreadBlock::WaitingForDebugger(_) | ThreadBlock::Suspended(_, _) => {
+                        WaitKind::Other
+                    }
+                }
+            });
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let env = std::mem::replace(self, Self::new_fake());
                 yielder.suspend(env)
@@ -2427,6 +2444,13 @@ impl Environment {
                 Ok(env) => {
                     let _ = std::mem::replace(self, env);
                     self.yielder = yielder;
+                    #[cfg(all(target_os = "ios", feature = "ios-perf-capture"))]
+                    if trace_wait {
+                        crate::ios_frame_stages::finish_wait(
+                            wait_thread,
+                            self.current_thread == wait_thread,
+                        );
+                    }
                 }
                 Err(payload) => {
                     let Some(env) = panic_cell.take() else {
@@ -2435,6 +2459,10 @@ impl Environment {
                     };
                     let _ = std::mem::replace(self, env);
                     self.yielder = yielder;
+                    #[cfg(all(target_os = "ios", feature = "ios-perf-capture"))]
+                    if trace_wait {
+                        crate::ios_frame_stages::finish_wait(wait_thread, false);
+                    }
                     std::panic::resume_unwind(payload);
                 }
             }

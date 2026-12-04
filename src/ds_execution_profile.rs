@@ -140,13 +140,13 @@ pub fn exact_host_scope(symbol: &'static str) -> HostScope {
     }
 }
 /// Actual native-present boundary. Bounded reports; disabled runs read no clock.
-pub fn present(frame: u64) {
+pub fn present(frame: u64, _presenting_thread: usize) {
     if !enabled() {
         return;
     }
     let now = Instant::now();
     #[cfg(all(target_os = "ios", feature = "ios-perf-capture"))]
-    crate::ios_frame_stages::present(frame, now);
+    crate::ios_frame_stages::present(frame, now, _presenting_thread);
     let report = PROFILE.with(|p| {
         let mut p = p.borrow_mut();
         let Some(since) = p.since else {

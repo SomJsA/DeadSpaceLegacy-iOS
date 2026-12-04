@@ -872,7 +872,7 @@ pub const CLASSES: ClassExports = objc_classes! {
             crate::ds_startup_report::iphone_first_present(api);
         }
         crate::window::ds_record_present_frame();
-        crate::ds_execution_profile::present(n);
+        crate::ds_execution_profile::present(n, env.current_thread);
         #[cfg(feature = "cpu-aot-strict")]
         env.cpu.present_aot_profile(n);
         #[cfg(all(feature = "ios-perf-capture", feature = "cpu-interpreter"))]

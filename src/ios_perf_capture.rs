@@ -87,9 +87,19 @@ fn start_frame_stages(
             .create_new(true)
             .open(folder.join("frame-stages.csv"))?,
     );
-    writeln!(out, "{}", FrameStageSample::HEADER)?;
+    let trace_waits = std::env::var("TOUCHHLE_IOS_FRAME_WAIT_TRACE").as_deref() == Ok("1");
+    if trace_waits {
+        writeln!(
+            out,
+            "{},{}",
+            FrameStageSample::HEADER,
+            FrameStageSample::WAIT_HEADER
+        )?;
+    } else {
+        writeln!(out, "{}", FrameStageSample::HEADER)?;
+    }
     out.flush()?;
-    Ok(ios_frame_stages::start().map(|receiver| (out, receiver)))
+    Ok(ios_frame_stages::start(trace_waits).map(|receiver| (out, receiver)))
 }
 
 fn write_frame_stages(
