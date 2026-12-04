@@ -39,16 +39,60 @@ static bool has_apple_sync(const char *extensions) {
     return false;
 }
 
+typedef struct {
+    GLsync (*fence)(GLenum, GLbitfield);
+    GLenum (*wait)(GLsync, GLbitfield, GLuint64);
+    void (*destroy)(GLsync);
+} SurfaceSyncFunctions;
+
+static SurfaceSyncFunctions surface_sync_functions(void) {
+    return (SurfaceSyncFunctions){
+        dlsym(RTLD_DEFAULT, "glFenceSyncAPPLE"),
+        dlsym(RTLD_DEFAULT, "glClientWaitSyncAPPLE"),
+        dlsym(RTLD_DEFAULT, "glDeleteSyncAPPLE"),
+    };
+}
+
 // Extension support is context-specific. Exported symbols alone do not imply it.
 bool touchhle_ios_surface_sync_support(bool producer, bool *advertised, bool *fence_sync,
                                       bool *client_wait_sync, bool *delete_sync) {
     EAGLContext *context = EAGLContext.currentContext;
     if (!context || context.API != surface_api(producer))
         return false;
+    SurfaceSyncFunctions functions = surface_sync_functions();
     *advertised = has_apple_sync((const char *)glGetString(GL_EXTENSIONS));
-    *fence_sync = dlsym(RTLD_DEFAULT, "glFenceSyncAPPLE") != NULL;
-    *client_wait_sync = dlsym(RTLD_DEFAULT, "glClientWaitSyncAPPLE") != NULL;
-    *delete_sync = dlsym(RTLD_DEFAULT, "glDeleteSyncAPPLE") != NULL;
+    *fence_sync = functions.fence != NULL;
+    *client_wait_sync = functions.wait != NULL;
+    *delete_sync = functions.destroy != NULL;
+    return true;
+}
+
+bool touchhle_ios_surface_sync_probe_begin(bool producer, void **context_out,
+                                          void **fence_out, uint32_t *wait_out) {
+    EAGLContext *context = EAGLContext.currentContext;
+    if (!context || context.API != surface_api(producer) ||
+        !has_apple_sync((const char *)glGetString(GL_EXTENSIONS)))
+        return false;
+    SurfaceSyncFunctions functions = surface_sync_functions();
+    if (!functions.fence || !functions.wait || !functions.destroy)
+        return false;
+    GLsync fence = functions.fence(GL_SYNC_GPU_COMMANDS_COMPLETE_APPLE, 0);
+    if (fence) {
+        glFlush();
+        *context_out = context;
+        *fence_out = fence;
+        *wait_out = functions.wait(fence, 0, 0);
+    }
+    return true;
+}
+
+// Called immediately after the path's existing Finish, in the same context.
+bool touchhle_ios_surface_sync_probe_end(void *context, void *fence, uint32_t *wait_out) {
+    if (EAGLContext.currentContext != (EAGLContext *)context)
+        return false;
+    SurfaceSyncFunctions functions = surface_sync_functions();
+    *wait_out = functions.wait(fence, 0, 0);
+    functions.destroy(fence);
     return true;
 }
 

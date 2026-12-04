@@ -11,7 +11,7 @@ use crate::frameworks::core_animation::{gpu_texture_for_present, present_gpu_tex
 use crate::gles::gles11_raw as gl;
 use crate::gles::gles11_raw::types::GLuint;
 use crate::gles::{GLESContext, GLESImplementation};
-use crate::ios_surface_present::{Frame, Surface};
+use crate::ios_surface_present::{FenceProbe, Frame, Surface};
 use crate::objc::id;
 use crate::Environment;
 use std::cell::RefCell;
@@ -212,6 +212,19 @@ fn time_surface_operation(profile: bool, operation: impl FnOnce()) -> Duration {
     started.map_or(Duration::ZERO, |start| start.elapsed())
 }
 
+fn time_surface_finish(profile: bool, producer: bool, finish: impl FnOnce()) -> Duration {
+    let probe = if profile {
+        FenceProbe::begin(producer)
+    } else {
+        None
+    };
+    let elapsed = time_surface_operation(profile, finish);
+    if let Some(probe) = probe {
+        probe.after_existing_finish();
+    }
+    elapsed
+}
+
 /// Copy the resolved GLES2 renderbuffer into storage sampled by the GLES1
 /// compositor, keeping the normal CALayer tree and all overlay passes.
 pub(super) fn copy_es2_surface_to_layer(
@@ -268,7 +281,7 @@ pub(super) fn copy_es2_surface_to_layer(
             if reused {
                 // The last composite may still be sampling the surface.
                 timing.consumer_sync =
-                    time_surface_operation(profile, || unsafe { compositor.Finish() });
+                    time_surface_finish(profile, false, || unsafe { compositor.Finish() });
             }
             surface
                 .texture(false)
@@ -333,7 +346,7 @@ pub(super) fn copy_es2_surface_to_layer(
             }
             // Distinct EAGL sharegroups have no common GL fence. Complete the
             // write before exposing storage to the compositor.
-            timing.producer_sync = time_surface_operation(profile, || gles.Finish());
+            timing.producer_sync = time_surface_finish(profile, true, || gles.Finish());
         }
         Ok(Frame {
             surface,

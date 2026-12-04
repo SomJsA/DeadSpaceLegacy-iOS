@@ -4,7 +4,7 @@ use std::ffi::c_void;
 use std::num::NonZeroU32;
 use std::ptr::NonNull;
 use std::rc::Rc;
-use std::sync::Once;
+use std::sync::{Once, OnceLock};
 
 extern "C" {
     fn touchhle_ios_surface_create(width: u32, height: u32) -> *mut c_void;
@@ -16,6 +16,17 @@ extern "C" {
         fence_sync: *mut bool,
         client_wait_sync: *mut bool,
         delete_sync: *mut bool,
+    ) -> bool;
+    fn touchhle_ios_surface_sync_probe_begin(
+        producer: bool,
+        context: *mut *mut c_void,
+        fence: *mut *mut c_void,
+        wait: *mut u32,
+    ) -> bool;
+    fn touchhle_ios_surface_sync_probe_end(
+        context: *mut c_void,
+        fence: *mut c_void,
+        wait: *mut u32,
     ) -> bool;
 }
 
@@ -46,6 +57,76 @@ pub(crate) fn log_sync_support_once(producer: bool) {
              glDeleteSyncAPPLE={delete_sync}"
         );
     });
+}
+
+pub(crate) struct FenceProbe {
+    role: &'static str,
+    api: &'static str,
+    context: *mut c_void,
+    fence: NonNull<c_void>,
+    initial_wait: u32,
+}
+
+impl FenceProbe {
+    pub(crate) fn begin(producer: bool) -> Option<Self> {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        if !*ENABLED
+            .get_or_init(|| std::env::var("TOUCHHLE_IOS_SURFACE_FENCE_PROBE").as_deref() == Ok("1"))
+        {
+            return None;
+        }
+        static PRODUCER: Once = Once::new();
+        static CONSUMER: Once = Once::new();
+        let (once, role, api) = if producer {
+            (&PRODUCER, "producer", "GLES2")
+        } else {
+            (&CONSUMER, "consumer", "GLES1")
+        };
+        let mut probe = None;
+        once.call_once(|| {
+            let mut context = std::ptr::null_mut();
+            let mut fence = std::ptr::null_mut();
+            let mut initial_wait = 0;
+            let supported = unsafe {
+                touchhle_ios_surface_sync_probe_begin(
+                    producer,
+                    &mut context,
+                    &mut fence,
+                    &mut initial_wait,
+                )
+            };
+            if let Some(fence) = NonNull::new(fence) {
+                probe = Some(Self {
+                    role,
+                    api,
+                    context,
+                    fence,
+                    initial_wait,
+                });
+            } else {
+                log!(
+                    "[IOSPerf] IOSurface fence probe role={role} api={api} \
+                     supported={supported} created=false"
+                );
+            }
+        });
+        probe
+    }
+
+    pub(crate) fn after_existing_finish(self) {
+        let mut final_wait = 0;
+        let delete_called = unsafe {
+            touchhle_ios_surface_sync_probe_end(self.context, self.fence.as_ptr(), &mut final_wait)
+        };
+        log!(
+            "[IOSPerf] IOSurface fence probe role={} api={} supported=true created=true \
+             initial_wait={:#06x} after_existing_finish={final_wait:#06x} \
+             context_unchanged={delete_called} delete_called={delete_called}",
+            self.role,
+            self.api,
+            self.initial_wait
+        );
+    }
 }
 
 pub(crate) struct Surface(NonNull<c_void>);
