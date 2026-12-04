@@ -104,3 +104,40 @@ def assert_native_dispatch(nm_output):
         raise ValueError("Strict AOT dispatch or identity symbols missing from the native host")
     if any("arm_interpreter" in name or "Dynarmic" in name for name in names):
         raise ValueError("Interpreter or JIT symbols found in the strict AOT host")
+
+
+def accept_precompiled_objects(directory, receipt, root, output):
+    # Import lazily: the standalone compiler uses the source-list helpers above.
+    from compile_aot_objects import FLAGS, TARGET, check_object
+
+    manifest = json.loads((directory / "aot-objects.json").read_text(encoding="utf-8"))
+    if (manifest.get("schema"), manifest.get("target"), manifest.get("flags")) != (1, TARGET, list(FLAGS)):
+        raise ValueError("AOT object set has the wrong target or compiler flags")
+    expected = {
+        "abi_sha256": digest(root / "src/cpu/aot_abi.h"),
+        "helper_sha256": digest(root / "tools/ios-ci/guest_aot/native.h"),
+        "coverage_sha256": receipt["coverage_sha256"],
+    }
+    if any(manifest.get(key) != value for key, value in expected.items()):
+        raise ValueError("AOT objects were compiled from a different ABI, header or coverage")
+    objects = manifest["objects"]
+    if len(objects) != len(receipt["compiled_inputs"]):
+        raise ValueError("AOT object set is incomplete")
+    added = []
+    for obj, original in zip(objects, receipt["compiled_inputs"]):
+        source = Path(original["path"])
+        name = source.stem + ".o"
+        path = directory / name
+        if (obj["name"] != name or obj["source"] != source.name
+                or obj["source_sha256"] != original["sha256"]
+                or path.is_symlink() or not path.is_file()
+                or obj["size"] != path.stat().st_size or obj["sha256"] != digest(path)):
+            raise ValueError(f"AOT object disagrees with its source: {source.name}")
+        check_object(path)
+        added.append({"path": str(path.resolve()), "sha256": obj["sha256"], "bytes": obj["size"]})
+    list_path = output / "aot-link-objects.txt"
+    with list_path.open("w", encoding="utf-8", newline="\n") as links:
+        links.write("\n".join(item["path"] for item in added) + "\n")
+    receipt["cross_compiler"] = manifest["compiler"]
+    receipt["compiled_inputs"].extend(added)
+    return list_path

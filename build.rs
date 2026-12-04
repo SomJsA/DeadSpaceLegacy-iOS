@@ -34,9 +34,13 @@ fn link_ios_aot(package_root: &Path) {
         .lines()
     {
         let source = Path::new(name);
-        assert!(source.is_absolute() && source.extension().is_some_and(|ext| ext == "c"));
+        assert!(source.is_absolute() && source.is_file());
         rerun_if_changed(source);
-        compile.file(source);
+        match source.extension().and_then(|extension| extension.to_str()) {
+            Some("c") => compile.file(source),
+            Some("o") => compile.object(source),
+            _ => panic!("AOT link input must be a C source or an ARM64 object"),
+        };
     }
     compile.compile("touchhle_ds_static_aot");
 }

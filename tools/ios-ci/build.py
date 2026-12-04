@@ -45,10 +45,13 @@ parser.add_argument(
     help='host package target (default: ipad; universal adds iPhone and uses an SE 3 setup smoke test when building a simulator host)',
 )
 parser.add_argument('--aot-code', type=Path, help='local output directory from the fixed guest AOT translator')
+parser.add_argument('--aot-objects', type=Path, help='locally cross-compiled and verified ARM64 objects')
 args = parser.parse_args()
 strict_aot = args.stage == 'device-aot'
 if strict_aot != (args.aot_code is not None):
     parser.error('--aot-code is required for device-aot and must be omitted for other stages')
+if args.aot_objects is not None and not strict_aot:
+    parser.error('--aot-objects requires device-aot')
 if sys.platform != 'darwin':
     raise SystemExit('This stage requires real macOS with Xcode and the Apple iOS SDK.')
 OUT = output_directory(ROOT, args.device_family)
@@ -75,9 +78,12 @@ env.pop('RUSTFLAGS', None)
 env['CARGO_ENCODED_RUSTFLAGS'] = '\x1f'.join(flags)
 aot_receipt = None
 if strict_aot:
-    from aot_build import assert_link_inputs, assert_native_dispatch, write_link_inputs
+    from aot_build import accept_precompiled_objects, assert_link_inputs, assert_native_dispatch, write_link_inputs
     source_list, aot_receipt = write_link_inputs(args.aot_code, OUT)
     env['TOUCHHLE_AOT_LINK_INPUTS'] = str(source_list.resolve())
+    if args.aot_objects is not None:
+        objects = accept_precompiled_objects(args.aot_objects, aot_receipt, ROOT, OUT)
+        env['TOUCHHLE_AOT_LINK_INPUTS'] = str(objects.resolve())
 
 metadata = {'host':platform.platform(),'sdk':sdk,'deployment_target':'15.0',
             'cpu_backend':'static-aot' if strict_aot else 'interpreter',
