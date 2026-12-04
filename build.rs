@@ -89,6 +89,13 @@ pub fn main() {
         rerun_if_changed(&package_root.join("src/ios_landing_bridge.m"));
         rerun_if_changed(&package_root.join("src/ios_text_bridge.m"));
         if std::env::var_os("CARGO_FEATURE_IOS_PERF_3X").is_some() {
+            println!("cargo:rustc-link-lib=framework=CoreVideo");
+            let surface_bridge = "src/ios_surface_present.m";
+            cc::Build::new()
+                .file(surface_bridge)
+                .compile("touchhle_ios_surface_present");
+            rerun_if_changed(&package_root.join(surface_bridge));
+
             let skin_kernel = "src/cpu/dynarmic_wrapper/skin_math.cpp";
             let filter_kernel = "src/ios_aot_filter.cpp";
             cc::Build::new()

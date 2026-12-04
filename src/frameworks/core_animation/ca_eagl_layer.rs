@@ -282,9 +282,38 @@ pub fn get_pixels_vec_for_presenting(env: &mut Environment, layer: id) -> Vec<u8
 /// stale. Data must be in RGBA8 format.
 pub fn present_pixels(env: &mut Environment, layer: id, pixels: Vec<u8>, width: u32, height: u32) {
     let host_obj = env.objc.borrow_mut::<CALayerHostObject>(layer);
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    {
+        host_obj.surface_frame = None;
+    }
     host_obj.presented_pixels = Some((pixels, width, height));
     host_obj.presented_gpu_size = None;
     host_obj.gles_texture_is_up_to_date = false;
+}
+
+#[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+pub(crate) fn surface_for_present(
+    env: &Environment,
+    layer: id,
+) -> Result<Option<crate::ios_surface_present::Frame>, ()> {
+    let host = env.objc.borrow::<CALayerHostObject>(layer);
+    if !host.opaque || host.contents != nil || host.cg_context.is_some() {
+        return Err(());
+    }
+    Ok(host.surface_frame.clone())
+}
+
+#[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+pub(crate) fn present_surface(
+    env: &mut Environment,
+    layer: id,
+    frame: crate::ios_surface_present::Frame,
+) {
+    let host = env.objc.borrow_mut::<CALayerHostObject>(layer);
+    host.presented_pixels = None;
+    host.presented_gpu_size = Some(frame.dimensions);
+    host.surface_frame = Some(frame);
+    host.gles_texture_is_up_to_date = true;
 }
 
 /// Reuse the compositor's texture when a native iOS guest context shares it.
@@ -350,6 +379,7 @@ pub(crate) fn gpu_texture_for_present(
 pub(crate) fn present_gpu_texture(env: &mut Environment, layer: id, dimensions: (u32, u32)) {
     let host = env.objc.borrow_mut::<CALayerHostObject>(layer);
     host.presented_pixels = None;
+    host.surface_frame = None;
     host.presented_gpu_size = Some(dimensions);
     host.gles_texture_is_up_to_date = true;
 }

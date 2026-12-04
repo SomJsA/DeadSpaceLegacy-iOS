@@ -6,12 +6,15 @@
 //! Diagnostic GPU transfer from a native EAGL drawable to the UIKit compositor.
 
 use super::{get_renderbuffer_size, EAGLContextHostObject, EAGLRenderingAPI};
+use crate::frameworks::core_animation::ca_eagl_layer::{present_surface, surface_for_present};
 use crate::frameworks::core_animation::{gpu_texture_for_present, present_gpu_texture};
 use crate::gles::gles11_raw as gl;
 use crate::gles::gles11_raw::types::GLuint;
 use crate::gles::{GLESContext, GLESImplementation};
+use crate::ios_surface_present::{Frame, Surface};
 use crate::objc::id;
 use crate::Environment;
+use std::sync::OnceLock;
 
 extern "C" {
     fn touchhle_ios_eagl_sharegroup() -> usize;
@@ -145,4 +148,141 @@ pub(super) fn copy_to_layer(
         log_once!("[IOSPerf] GPU layer present active: {width}x{height} shared RGB texture");
     }
     copied
+}
+
+/// Copy the resolved GLES2 renderbuffer into storage sampled by the GLES1
+/// compositor, keeping the normal CALayer tree and all overlay passes.
+pub(super) fn copy_es2_surface_to_layer(
+    env: &mut Environment,
+    context: id,
+    drawable: id,
+    renderbuffer: GLuint,
+) -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var("TOUCHHLE_IOS_SURFACE_PRESENT").as_deref() == Ok("1"))
+        || env.bundle.bundle_identifier() != "com.ea.deadspace.bv"
+        || env.bundle.bundle_version() != "1.3.34"
+    {
+        return false;
+    }
+    let host = env.objc.borrow::<EAGLContextHostObject>(context);
+    if host.api != super::kEAGLRenderingAPIOpenGLES2 || host.surface_present_failed {
+        return false;
+    }
+    let mut fbo = host.readback_fbo.unwrap_or(0);
+    let Ok(previous) = surface_for_present(env, drawable) else {
+        return false;
+    };
+    let _timing = crate::ds_execution_profile::exact_host_scope("<EAGL-IOSurface-copy>");
+    let dimensions = {
+        let Some(mut gles) = super::super::sync_context(
+            &mut env.framework_state.opengles,
+            &mut env.objc,
+            env.window.as_mut().unwrap(),
+            env.current_thread,
+        ) else {
+            return false;
+        };
+        let (width, height) = unsafe { get_renderbuffer_size(gles.as_mut(), renderbuffer) };
+        if width <= 0 || height <= 0 {
+            return false;
+        }
+        (width as u32, height as u32)
+    };
+    let previous = previous.filter(|frame| frame.dimensions == dimensions);
+    let result = (|| {
+        let surface = match &previous {
+            Some(frame) => frame.surface.clone(),
+            None => Surface::new(dimensions).ok_or("pixel buffer allocation".to_owned())?,
+        };
+        let texture = {
+            let mut compositor = env.window.as_mut().unwrap().make_internal_gl_ctx_current();
+            if previous.is_some() {
+                // The last composite may still be sampling the surface.
+                unsafe { compositor.Finish() };
+            }
+            surface
+                .texture(false)
+                .map_err(|status| format!("GLES1 texture cache status {status}"))?
+        };
+        let Some(mut gles) = super::super::sync_context(
+            &mut env.framework_state.opengles,
+            &mut env.objc,
+            env.window.as_mut().unwrap(),
+            env.current_thread,
+        ) else {
+            return Err("lost GLES2 context".to_owned());
+        };
+        let producer_texture = surface
+            .texture(true)
+            .map_err(|status| format!("GLES2 texture cache status {status}"))?;
+        if fbo == 0 {
+            unsafe { gles.GenFramebuffersOES(1, &mut fbo) };
+        }
+        if fbo == 0 {
+            return Err("source framebuffer allocation".to_owned());
+        }
+        unsafe {
+            let (mut previous_fbo, mut previous_binding) = (0, 0);
+            gles.GetIntegerv(gl::FRAMEBUFFER_BINDING_OES, &mut previous_fbo);
+            gles.GetIntegerv(gl::TEXTURE_BINDING_2D, &mut previous_binding);
+            gles.BindFramebufferOES(gl::FRAMEBUFFER_OES, fbo);
+            gles.FramebufferRenderbufferOES(
+                gl::FRAMEBUFFER_OES,
+                gl::COLOR_ATTACHMENT0_OES,
+                gl::RENDERBUFFER_OES,
+                renderbuffer,
+            );
+            let status = gles.CheckFramebufferStatusOES(gl::FRAMEBUFFER_OES);
+            if status == gl::FRAMEBUFFER_COMPLETE_OES {
+                gles.BindTexture(gl::TEXTURE_2D, producer_texture.get());
+                gles.CopyTexSubImage2D(
+                    gl::TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    dimensions.0 as _,
+                    dimensions.1 as _,
+                );
+            }
+            gles.BindFramebufferOES(gl::FRAMEBUFFER_OES, previous_fbo as _);
+            gles.BindTexture(gl::TEXTURE_2D, previous_binding as _);
+            let error = gles.GetError();
+            if status != gl::FRAMEBUFFER_COMPLETE_OES || error != gl::NO_ERROR {
+                return Err(format!(
+                    "source FBO 0x{status:x}, GPU copy error 0x{error:x}"
+                ));
+            }
+            // Distinct EAGL sharegroups have no common GL fence. Complete the
+            // write before exposing storage to the compositor.
+            gles.Finish();
+        }
+        Ok(Frame {
+            surface,
+            dimensions,
+            texture,
+        })
+    })();
+    let host = env.objc.borrow_mut::<EAGLContextHostObject>(context);
+    if fbo != 0 {
+        host.readback_fbo = Some(fbo);
+    }
+    match result {
+        Ok(frame) => {
+            present_surface(env, drawable, frame);
+            log_once!(
+                "[IOSPerf] IOSurface GLES2 to GLES1 compositor active: {}x{}",
+                dimensions.0,
+                dimensions.1,
+            );
+            true
+        }
+        Err(error) => {
+            host.surface_present_failed = true;
+            log!("[IOSPerf] IOSurface compositor fallback: {error}");
+            false
+        }
+    }
 }

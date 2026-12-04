@@ -669,13 +669,23 @@ unsafe fn composite_layer_recursive(
         have_background
     };
 
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    let surface_texture = host_obj
+        .surface_frame
+        .as_ref()
+        .map(|frame| frame.texture.get());
+    #[cfg(not(all(target_os = "ios", feature = "ios-perf-3x")))]
+    let surface_texture: Option<GLuint> = None;
     let need_texture = host_obj.presented_pixels.is_some()
         || host_obj.presented_gpu_size.is_some()
         || host_obj.contents != nil
         || host_obj.cg_context.is_some();
-    let need_update = need_texture && !host_obj.gles_texture_is_up_to_date;
+    let need_update =
+        need_texture && surface_texture.is_none() && !host_obj.gles_texture_is_up_to_date;
 
-    if need_texture {
+    if let Some(texture) = surface_texture {
+        gles.BindTexture(gles11::TEXTURE_2D, texture);
+    } else if need_texture {
         if let Some(texture) = host_obj.gles_texture {
             gles.BindTexture(gles11::TEXTURE_2D, texture);
         } else {
@@ -743,11 +753,27 @@ unsafe fn composite_layer_recursive(
             .unwrap();
 
         gles.Color4f(opacity, opacity, opacity, opacity);
-        if opacity == 1.0 && host_obj.opaque && !have_background {
-            gles.Disable(gles11::BLEND);
-        } else {
+        let blend = opacity != 1.0 || !host_obj.opaque || have_background;
+        if blend {
             gles.Enable(gles11::BLEND);
             gles.BlendFunc(gles11::ONE, gles11::ONE_MINUS_SRC_ALPHA);
+        } else {
+            gles.Disable(gles11::BLEND);
+        }
+        let substitute_alpha = blend && surface_texture.is_some();
+        if substitute_alpha {
+            // Match the opaque CPU path: the renderer's alpha is ignored.
+            for (parameter, value) in [
+                (gles11::TEXTURE_ENV_MODE, gles11::COMBINE),
+                (gles11::COMBINE_RGB, gles11::MODULATE),
+                (gles11::SRC0_RGB, gles11::TEXTURE),
+                (gles11::SRC1_RGB, gles11::PRIMARY_COLOR),
+                (gles11::COMBINE_ALPHA, gles11::REPLACE),
+                (gles11::SRC0_ALPHA, gles11::PRIMARY_COLOR),
+                (gles11::OPERAND0_ALPHA, gles11::SRC_ALPHA),
+            ] {
+                gles.TexEnvi(gles11::TEXTURE_ENV, parameter, value as _);
+            }
         }
 
         gles.EnableClientState(gles11::VERTEX_ARRAY);
@@ -773,6 +799,13 @@ unsafe fn composite_layer_recursive(
             gles11::UNSIGNED_BYTE,
             0 as *const GLvoid,
         );
+        if substitute_alpha {
+            gles.TexEnvi(
+                gles11::TEXTURE_ENV,
+                gles11::TEXTURE_ENV_MODE,
+                gles11::MODULATE as _,
+            );
+        }
     }
     std::mem::drop(gles);
 

@@ -47,6 +47,8 @@ mod ds_skin_math;
 mod ds_signal_filter;
 #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
 mod ds_pcm16_convert;
+#[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+mod ios_surface_present;
 #[cfg(any(target_os = "android", all(target_os = "ios", feature = "ios-perf-3x")))]
 mod ds_native_call;
 #[cfg(target_os = "android")]

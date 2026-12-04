@@ -138,6 +138,8 @@ pub(super) struct EAGLContextHostObject {
     pub(super) readback_fbo: Option<GLuint>,
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     compositor_sharegroup: Option<usize>,
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    surface_present_failed: bool,
     pub mapped_buffers: HashMap<GLuint, (MutPtr<GLvoid>, *mut GLvoid)>,
 }
 impl HostObject for EAGLContextHostObject {}
@@ -164,6 +166,8 @@ pub const CLASSES: ClassExports = objc_classes! {
         readback_fbo: None,
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
         compositor_sharegroup: None,
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        surface_present_failed: false,
         mapped_buffers: HashMap::new(),
     });
     env.objc.alloc_object(this, host_object, &mut env.mem)
@@ -1248,7 +1252,9 @@ pub const CLASSES: ClassExports = objc_classes! {
         }
 
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
-        let copied_to_layer = ios_gpu_present::copy_to_layer(env, this, drawable, renderbuffer);
+        let copied_to_layer =
+            ios_gpu_present::copy_es2_surface_to_layer(env, this, drawable, renderbuffer)
+                || ios_gpu_present::copy_to_layer(env, this, drawable, renderbuffer);
         #[cfg(not(all(target_os = "ios", feature = "ios-perf-3x")))]
         let copied_to_layer = false;
         if !copied_to_layer {
