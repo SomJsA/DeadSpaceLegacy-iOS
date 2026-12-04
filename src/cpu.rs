@@ -280,6 +280,15 @@ impl Cpu {
     }
 
     #[cfg(feature = "cpu-aot-strict")]
+    pub(crate) fn present_aot_profile(&mut self, frame: u64) {
+        match &mut self.backend {
+            Backend::Aot(cpu) => cpu.present_profile(frame),
+            #[cfg(any(feature = "cpu-dynarmic", feature = "cpu-interpreter"))]
+            _ => {}
+        }
+    }
+
+    #[cfg(feature = "cpu-aot-strict")]
     #[must_use]
     pub(crate) fn run_or_step_linked(
         &mut self,

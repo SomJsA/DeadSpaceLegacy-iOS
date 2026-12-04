@@ -6,6 +6,7 @@ use crate::mem::{ConstVoidPtr, Mem, Ptr};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ops::Bound::{Excluded, Unbounded};
+use std::time::{Duration, Instant};
 
 const ABI_VERSION: u32 = 1;
 const BLOCK_ABI_VERSION: u32 = 2;
@@ -163,6 +164,73 @@ pub(super) fn validate_dependency_images(
     Ok(())
 }
 
+#[derive(Default)]
+struct AotCounters {
+    native_dispatches: u64,
+    native_ticks: u64,
+    linker_ticks: u64,
+    patch_ticks: u64,
+    reads: AccessCounts,
+    writes: AccessCounts,
+}
+
+#[derive(Default)]
+struct AccessCounts {
+    // Width order for the diagnostic row: 1, 2, 4, 8, 16, other.
+    width: [u64; 6],
+    failures: u64,
+}
+
+impl AccessCounts {
+    fn record(&mut self, size: u32, success: u32) {
+        let bucket = match size {
+            1 => 0,
+            2 => 1,
+            4 => 2,
+            8 => 3,
+            16 => 4,
+            _ => 5,
+        };
+        self.width[bucket] += 1;
+        self.failures += u64::from(success == 0);
+    }
+}
+
+#[derive(Default)]
+struct AotProfile {
+    window_start: Option<(Instant, u64)>,
+    counters: AotCounters,
+}
+
+impl AotProfile {
+    fn present(&mut self, frame: u64, now: Instant) {
+        let Some((start, start_frame)) = self.window_start else {
+            self.window_start = Some((now, frame));
+            self.counters = AotCounters::default();
+            return;
+        };
+        let elapsed = now.saturating_duration_since(start);
+        if elapsed < Duration::from_secs(2) {
+            return;
+        }
+
+        let counts = std::mem::take(&mut self.counters);
+        self.window_start = Some((now, frame));
+        log!(
+            "[DSAOT-profile] first_frame_exclusive={start_frame} last_frame={frame} window_ms={:.3} native_dispatches={} native_ticks={} linker_ticks={} patch_ticks={} read_1_2_4_8_16_other={:?} write_1_2_4_8_16_other={:?} read_failures={} write_failures={}",
+            elapsed.as_secs_f64() * 1000.0,
+            counts.native_dispatches,
+            counts.native_ticks,
+            counts.linker_ticks,
+            counts.patch_ticks,
+            counts.reads.width,
+            counts.writes.width,
+            counts.reads.failures,
+            counts.writes.failures,
+        );
+    }
+}
+
 pub(super) struct AotCpu {
     pub context: AotContext,
     abi_version: u32,
@@ -172,6 +240,7 @@ pub(super) struct AotCpu {
     reported_translation: bool,
     /// Local single-CPU reservation, never part of a swapped guest context.
     reservation: Option<(u32, u32)>,
+    profile: Option<Box<AotProfile>>,
 }
 
 impl AotCpu {
@@ -182,6 +251,14 @@ impl AotCpu {
             arm_patches: BTreeMap::new(),
             reported_translation: false,
             reservation: None,
+            profile: (std::env::var("TOUCHHLE_DS_AOT_PROFILE").as_deref() == Ok("1"))
+                .then(|| Box::new(AotProfile::default())),
+        }
+    }
+
+    pub fn present_profile(&mut self, frame: u64) {
+        if let Some(profile) = &mut self.profile {
+            profile.present(frame, Instant::now());
         }
     }
 
@@ -214,10 +291,14 @@ impl AotCpu {
         #[cfg(test)]
         let dispatch = test_dispatch;
 
-        self.run_with(mem, ticks, host_thunk, next_host_boundary, dispatch)
+        if self.profile.is_some() {
+            self.run_with::<true>(mem, ticks, host_thunk, next_host_boundary, dispatch)
+        } else {
+            self.run_with::<false>(mem, ticks, host_thunk, next_host_boundary, dispatch)
+        }
     }
 
-    fn run_with(
+    fn run_with<const COUNT: bool>(
         &mut self,
         mem: &mut Mem,
         ticks: Option<&mut u64>,
@@ -232,8 +313,16 @@ impl AotCpu {
             cpsr: self.context.cpsr,
             fpscr: self.context.fpscr,
             memory: std::ptr::null_mut(),
-            read: read_memory,
-            write: write_memory,
+            read: if COUNT {
+                read_memory_counted
+            } else {
+                read_memory
+            },
+            write: if COUNT {
+                write_memory_counted
+            } else {
+                write_memory
+            },
             ticks_left: budget,
             svc_number: 0,
             fault_encoding: 0,
@@ -252,7 +341,13 @@ impl AotCpu {
             }
             let key = pc | u32::from(thumb);
             if let Some(thunk) = host_thunk(mem, key) {
-                match run_host_thunk(&mut frame, mem, pc, thumb, thunk) {
+                let before = frame.ticks_left;
+                let state = run_host_thunk(&mut frame, mem, pc, thumb, thunk);
+                if COUNT {
+                    self.profile.as_mut().unwrap().counters.linker_ticks +=
+                        before - frame.ticks_left;
+                }
+                match state {
                     CpuState::Normal => continue,
                     exit => break exit,
                 }
@@ -264,6 +359,9 @@ impl AotCpu {
                     }
                     frame.regs[Cpu::PC] = pc.wrapping_add(4);
                     frame.ticks_left -= 1;
+                    if COUNT {
+                        self.profile.as_mut().unwrap().counters.patch_ticks += 1;
+                    }
                     if instruction == ARM_BKPT {
                         break CpuState::Error(CpuError::Breakpoint);
                     }
@@ -289,13 +387,29 @@ impl AotCpu {
             }
             // A fresh pointer borrow covers only the synchronous native call.
             // The callbacks finish before the Rust dispatch loop reuses Mem.
-            let mut bridge = MemoryBridge {
+            let bridge = MemoryBridge {
                 mem,
                 reservation: &mut self.reservation,
             };
-            frame.memory = std::ptr::from_mut(&mut bridge).cast();
-            let status = unsafe { dispatch(&mut frame, key) };
-            frame.memory = std::ptr::null_mut();
+            let status = if COUNT {
+                let counters = &mut self.profile.as_mut().unwrap().counters;
+                let mut memory = CountedMemoryBridge {
+                    base: bridge,
+                    counters,
+                };
+                frame.memory = std::ptr::from_mut(&mut memory).cast();
+                let status = unsafe { dispatch(&mut frame, key) };
+                frame.memory = std::ptr::null_mut();
+                memory.counters.native_dispatches += 1;
+                memory.counters.native_ticks += before.saturating_sub(frame.ticks_left);
+                status
+            } else {
+                let mut memory = bridge;
+                frame.memory = std::ptr::from_mut(&mut memory).cast();
+                let status = unsafe { dispatch(&mut frame, key) };
+                frame.memory = std::ptr::null_mut();
+                status
+            };
             if frame.ticks_left > before {
                 frame.ticks_left = before;
                 break fault(pc, thumb, None, "native dispatch increased its tick budget");
@@ -460,6 +574,56 @@ fn branch(frame: &mut Frame, target: u32) {
 struct MemoryBridge<'a> {
     mem: &'a mut Mem,
     reservation: &'a mut Option<(u32, u32)>,
+}
+
+// The exclusive monitor functions still see the base MemoryBridge at
+// offset zero. Only counted callbacks downcast to the larger bridge.
+#[repr(C)]
+struct CountedMemoryBridge<'a> {
+    base: MemoryBridge<'a>,
+    counters: &'a mut AotCounters,
+}
+
+unsafe extern "C" fn read_memory_counted(
+    memory: *mut c_void,
+    address: u32,
+    dst: *mut u8,
+    size: u32,
+) -> u32 {
+    let Some(memory) = (unsafe { memory.cast::<CountedMemoryBridge<'_>>().as_mut() }) else {
+        return u32::from(size == 0);
+    };
+    let result = unsafe {
+        read_memory(
+            std::ptr::from_mut(&mut memory.base).cast(),
+            address,
+            dst,
+            size,
+        )
+    };
+    memory.counters.reads.record(size, result);
+    result
+}
+
+unsafe extern "C" fn write_memory_counted(
+    memory: *mut c_void,
+    address: u32,
+    src: *const u8,
+    size: u32,
+) -> u32 {
+    let Some(memory) = (unsafe { memory.cast::<CountedMemoryBridge<'_>>().as_mut() }) else {
+        return u32::from(size == 0);
+    };
+    let result = unsafe {
+        write_memory(
+            std::ptr::from_mut(&mut memory.base).cast(),
+            address,
+            src,
+            size,
+        )
+    };
+    memory.counters.writes.record(size, result);
+    result
 }
 
 fn valid_exclusive_width(size: u32) -> bool {
@@ -729,6 +893,72 @@ mod tests {
     }
 
     #[test]
+    fn counted_bridge_retains_exclusives_and_counts_failure_without_retiring() {
+        let mut cpu = AotCpu::new();
+        cpu.profile = Some(Box::new(AotProfile::default()));
+        let mut memory = Mem::new();
+        cpu.context.regs[Cpu::PC] = 0x6000;
+        cpu.context.regs[1] = 0x3000;
+        cpu.context.regs[2] = 0x1122_3344;
+        let mut budget = 2;
+        assert_eq!(
+            cpu.run(&mut memory, Some(&mut budget), |_, _| None, |_| None),
+            CpuState::Normal
+        );
+        assert_eq!(read_word(&memory, 0x3000), Some(0x1122_3344));
+        assert_eq!(budget, 0);
+
+        cpu.context.regs[Cpu::PC] = 0x6000;
+        cpu.context.regs[1] = u32::MAX;
+        assert!(matches!(
+            cpu.run(&mut memory, None, |_, _| None, |_| None),
+            CpuState::Error(CpuError::AotStrictFault { .. })
+        ));
+        let counts = &cpu.profile.as_ref().unwrap().counters;
+        assert_eq!(counts.native_dispatches, 3);
+        assert_eq!(counts.native_ticks, 2);
+        assert_eq!(counts.reads.width, [0, 0, 2, 0, 0, 0]);
+        assert_eq!(counts.reads.failures, 1);
+        assert_eq!(counts.writes.width, [0, 0, 1, 0, 0, 0]);
+        assert_eq!(counts.writes.failures, 0);
+    }
+
+    #[test]
+    fn counted_linker_and_patch_ticks_are_separate_at_present_window() {
+        let mut cpu = AotCpu::new();
+        cpu.profile = Some(Box::new(AotProfile::default()));
+        let mut memory = Mem::new();
+        let start = Instant::now();
+        cpu.profile.as_mut().unwrap().present(10, start);
+        cpu.context.regs[Cpu::PC] = 0x4000;
+        cpu.note_host_arm_patch(0x4000, ARM_NOP);
+        memory
+            .bytes_at_mut(Ptr::from_bits(0x4000), 4)
+            .copy_from_slice(&ARM_NOP.to_le_bytes());
+        let mut budget = 3;
+        assert_eq!(
+            cpu.run(
+                &mut memory,
+                Some(&mut budget),
+                |_, pc| (pc == 0x4004).then_some(HostThunk::Service(2)),
+                |_| None,
+            ),
+            CpuState::Svc(2)
+        );
+        let profile = cpu.profile.as_mut().unwrap();
+        assert_eq!(budget, 1);
+        assert_eq!(profile.counters.native_ticks, 0);
+        assert_eq!(profile.counters.patch_ticks, 1);
+        assert_eq!(profile.counters.linker_ticks, 1);
+        profile.present(11, start + Duration::from_secs(1));
+        assert_eq!(profile.counters.patch_ticks, 1);
+        profile.present(12, start + Duration::from_secs(2));
+        assert_eq!(profile.counters.patch_ticks, 0);
+        assert_eq!(profile.counters.linker_ticks, 0);
+        assert_eq!(profile.window_start.unwrap().1, 12);
+    }
+
+    #[test]
     fn frame_layout_matches_native_header() {
         assert_eq!(std::mem::offset_of!(Frame, regs), 0);
         assert_eq!(std::mem::offset_of!(Frame, extregs), 64);
@@ -915,7 +1145,7 @@ mod tests {
             .copy_from_slice(&ARM_NOP.to_le_bytes());
         let mut budget = 3;
         assert_eq!(
-            cpu.run_with(
+            cpu.run_with::<false>(
                 &mut mem,
                 Some(&mut budget),
                 |_, _| None,
@@ -938,7 +1168,7 @@ mod tests {
         let thunk = |_: &Mem, key| (key == 0x1004).then_some(HostThunk::Service(17));
         let boundary = |pc| (pc < 0x1004).then_some(0x1004);
         assert_eq!(
-            cpu.run_with(&mut mem, None, thunk, boundary, block_fixture),
+            cpu.run_with::<false>(&mut mem, None, thunk, boundary, block_fixture),
             CpuState::Normal
         );
         assert_eq!(cpu.context.regs[0], 1);
@@ -946,7 +1176,7 @@ mod tests {
         cpu.context.regs[Cpu::PC] = 0x1000;
         let mut budget = 6;
         assert_eq!(
-            cpu.run_with(&mut mem, Some(&mut budget), thunk, boundary, block_fixture),
+            cpu.run_with::<false>(&mut mem, Some(&mut budget), thunk, boundary, block_fixture),
             CpuState::Svc(17)
         );
         assert_eq!(cpu.context.regs[0], 2);
@@ -963,7 +1193,7 @@ mod tests {
         cpu.context.regs[1] = 1;
         let mut budget = 4;
         assert!(matches!(
-            cpu.run_with(
+            cpu.run_with::<false>(
                 &mut mem,
                 Some(&mut budget),
                 |_, _| None,
@@ -997,7 +1227,7 @@ mod tests {
         };
         let mut budget = 5;
         assert_eq!(
-            cpu.run_with(&mut mem, Some(&mut budget), thunk, |_| None, block_fixture),
+            cpu.run_with::<false>(&mut mem, Some(&mut budget), thunk, |_| None, block_fixture),
             CpuState::Normal
         );
         assert_eq!(seen_pc.get(), 2);

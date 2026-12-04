@@ -855,6 +855,8 @@ pub const CLASSES: ClassExports = objc_classes! {
         }
         crate::window::ds_record_present_frame();
         crate::ds_execution_profile::present(n);
+        #[cfg(feature = "cpu-aot-strict")]
+        env.cpu.present_aot_profile(n);
         #[cfg(all(feature = "ios-perf-capture", feature = "cpu-interpreter"))]
         if n == 1 || n % 120 == 0 {
             crate::ds_guest_pc_trace::present(env, n);
