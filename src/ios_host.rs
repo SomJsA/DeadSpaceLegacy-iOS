@@ -15,6 +15,7 @@ extern "C" {
     fn objc_msgSend();
 }
 extern "C" {
+    fn touchhle_ios_advanced_lighting_preference() -> bool;
     fn SDL_UIKitRunApp(
         argc: i32,
         argv: *mut *mut c_char,
@@ -108,6 +109,10 @@ unsafe extern "C" fn run_core(_: i32, _: *mut *mut c_char) -> i32 {
             std::env::set_var("TOUCHHLE_DS_TEX_MIP", "1");
         }
         touchHLE::configure_ios_text();
+        if std::env::var_os("TOUCHHLE_DS_NATIVE_EFFECTS").is_none() {
+            let enabled = touchhle_ios_advanced_lighting_preference();
+            std::env::set_var("TOUCHHLE_DS_NATIVE_EFFECTS", if enabled { "1" } else { "0" });
+        }
         args.push("--gles1=gles1_native".to_owned());
         #[cfg(feature = "ios-perf-3x")]
         {

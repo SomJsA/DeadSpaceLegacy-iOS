@@ -151,7 +151,7 @@ impl Image {
         }
     }
 
-    fn pixels_mut(&mut self) -> &mut [u8] {
+    pub(crate) fn pixels_mut(&mut self) -> &mut [u8] {
         match self.pixels {
             PixelStore::Empty => &mut [],
             PixelStore::Vec(ref mut vec) => vec,

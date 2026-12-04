@@ -121,8 +121,9 @@ def bundle_metadata(simulator=False, device_family='ipad'):
 def package(root, binary, simulator=False, *, device_family='ipad', performance=False, performance_scale=1):
     info, ipa_name = bundle_metadata(simulator, device_family)
     if performance:
-        info['CFBundleDisplayName'] = 'DSL Performance 3×' if performance_scale == 3 else 'DSL Performance'
+        info['CFBundleDisplayName'] = 'DSL Perf Lighting 3×' if performance_scale == 3 else 'DSL Perf Lighting'
         info['DSLPerformanceCapture'] = True
+        info['DSLVisualParity'] = True
         info['DSLInternalScale'] = performance_scale
     root = Path(root)
     out = output_directory(root, device_family)

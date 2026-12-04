@@ -6480,6 +6480,10 @@ fn glCompressedTexImage2D(
         }
     }
     let fix_filter = env.options.fix_texture_min_filter && level == 0;
+    let ios_material_parity = cfg!(target_os = "ios")
+        && env.bundle.bundle_identifier() == "com.ea.deadspace.bv"
+        && env.bundle.bundle_version() == "1.3.34"
+        && std::env::var("TOUCHHLE_DS_PVRTC_AMBIENT_DIM").as_deref() != Ok("0");
     with_ctx_and_mem(env, |gles, mem| unsafe {
         let mut texture: GLint = 0;
         gles.GetIntegerv(gles11::TEXTURE_BINDING_2D, &mut texture);
@@ -6640,8 +6644,16 @@ fn glCompressedTexImage2D(
                             crate::ds_execution_profile::end_host("<HD-PNG-decode>", decode_timing);
                             drop(bytes);
                             match decoded {
-                                Ok(img) => {
+                                Ok(mut img) => {
                                     let (iw, ih) = img.dimensions();
+                                    if ios_material_parity {
+                                        if let Some(scale) = crate::gles::ds_ambient_dim_scale(tex_key) {
+                                            if img.pixels().chunks_exact(4).all(|pixel| pixel[3] == 255) {
+                                                crate::gles::ds_dim_ambient_rgba8(img.pixels_mut(), scale);
+                                                log!("[DSvisual] HD ambient key={tex_key:08x} scale={scale}/255");
+                                            }
+                                        }
+                                    }
                                     let pixels = img.pixels();
                                     log!(
                                         "[DSTEX override] tex={} {}x{} -> {} ({}x{})",
@@ -6815,16 +6827,46 @@ fn glCompressedTexImage2D(
                 }
             }
         }
-        gles.CompressedTexImage2D(
+        // Only matched opaque environment atlases bypass Apple's native PVRTC upload.
+        // The decoder applies the same exposure to all mip levels of the material.
+        let corrected_key = if ios_material_parity
+            && target == gles11::TEXTURE_2D
+            && internalformat == gles11::COMPRESSED_RGB_PVRTC_4BPPV1_IMG
+            && !data.is_null()
+            && image_size > 0
+        {
+            crate::ds_texid::lookup(texture as u32)
+                .map(|ident| ident.key)
+                .filter(|key| crate::gles::ds_ambient_dim_scale(*key).is_some())
+        } else {
+            None
+        };
+        let decoded = corrected_key.is_some() && crate::gles::try_decode_pvrtc(
+            gles,
             target,
             level,
             internalformat,
             width,
             height,
             border,
-            image_size,
-            data,
+            std::slice::from_raw_parts(data as *const u8, image_size as usize),
         );
+        if !decoded {
+            gles.CompressedTexImage2D(
+                target,
+                level,
+                internalformat,
+                width,
+                height,
+                border,
+                image_size,
+                data,
+            );
+        } else if level == 0 {
+            if let Some(key) = corrected_key {
+                log!("[DSvisual] original PVRTC ambient key={key:08x} software decode");
+            }
+        }
         ds_finish_texture_upload(gles);
         if level == 0 {
             ds_apply_anisotropy(gles);

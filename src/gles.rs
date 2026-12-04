@@ -78,6 +78,7 @@ mod gles_generic;
 pub mod present;
 pub(crate) mod ds_color_probe;
 mod util;
+pub(crate) use util::{ds_ambient_dim_scale, ds_dim_ambient_rgba8, try_decode_pvrtc};
 use touchHLE_gl_bindings::gl21compat as gl21compat_raw;
 use touchHLE_gl_bindings::gl33core as gl33core_raw;
 pub use touchHLE_gl_bindings::gles11 as gles11_raw;

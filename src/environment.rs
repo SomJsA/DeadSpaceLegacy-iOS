@@ -386,7 +386,16 @@ impl Environment {
         // Default model picked for each class when the user hasn't chosen one.
         // iPhone 3GS (iPhone2,1) is the historical touchHLE phone default
         // (320x480, GLES2-capable); iPad 2 (iPad2,1) is the tablet default.
-        let default_phone = DeviceFamily::iPhone3GS;
+        let ios_dead_space = cfg!(target_os = "ios")
+            && bundle.bundle_identifier() == "com.ea.deadspace.bv"
+            && bundle.bundle_version() == "1.3.34";
+        let native_effects = ios_dead_space
+            && std::env::var("TOUCHHLE_DS_NATIVE_EFFECTS").as_deref() != Ok("0");
+        let default_phone = if native_effects {
+            DeviceFamily::iPhone4s
+        } else {
+            DeviceFamily::iPhone3GS
+        };
         let default_ipad = DeviceFamily::iPad2;
 
         let device_family = if let Some(dfo) = device_family_override {
@@ -423,6 +432,14 @@ impl Environment {
             default_phone
         };
         log!("{:?} device family is chosen.", device_family);
+        if ios_dead_space {
+            log!(
+                "[DSvisual] advanced_lighting_requested={} game_device={} advanced_phone_profile={}",
+                native_effects,
+                device_family.machine_name(),
+                matches!(device_family, DeviceFamily::iPhone4s),
+            );
+        }
         options.device_family = Some(device_family);
 
         let window = if options.headless {

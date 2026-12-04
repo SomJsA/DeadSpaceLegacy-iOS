@@ -22,17 +22,29 @@ const MAX_MANIFEST: u64 = 8 * 1024 * 1024;
 
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(C)]
 pub(crate) struct HostPreferences {
     pub fps: i32,
     pub tier: i32,
     pub text_layers: u32,
+    pub advanced_lighting: u32,
+}
+
+impl Default for HostPreferences {
+    fn default() -> Self {
+        Self { fps: 0, tier: 0, text_layers: 0, advanced_lighting: 1 }
+    }
 }
 
 impl HostPreferences {
     fn encode(self) -> Value {
-        json!({"fps": self.fps, "tier": self.tier, "text_layers": self.text_layers})
+        json!({
+            "fps": self.fps,
+            "tier": self.tier,
+            "text_layers": self.text_layers,
+            "advanced_lighting": self.advanced_lighting != 0,
+        })
     }
 
     fn decode(data: &Value) -> Result<Self> {
@@ -42,7 +54,11 @@ impl HostPreferences {
         if !matches!(fps, -1 | 0 | 30 | 60 | 70) || !matches!(tier, 0 | 2 | 4 | 6) || text_layers > 7 {
             return Err("Invalid launcher preferences".into());
         }
-        Ok(Self { fps, tier, text_layers })
+        let advanced_lighting = match data.get("advanced_lighting") {
+            Some(value) => u32::from(value.as_bool().ok_or("Invalid advanced lighting preference")?),
+            None => 1,
+        };
+        Ok(Self { fps, tier, text_layers, advanced_lighting })
     }
 }
 

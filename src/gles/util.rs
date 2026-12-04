@@ -47,6 +47,24 @@ const DS_AMBIENT_DIM_KEYS: &[u32] = &[
     0xf4d1_78fa,
 ];
 
+pub(crate) fn ds_ambient_dim_scale(content_key: u32) -> Option<u32> {
+    DS_AMBIENT_DIM_KEYS
+        .contains(&content_key)
+        .then_some(if content_key == 0x62bf_6ba7 { 128 } else { 214 })
+}
+
+fn dim_ambient_channel(value: u32, scale: u32) -> u32 {
+    (value * scale + 127) / 255
+}
+
+pub(crate) fn ds_dim_ambient_rgba8(pixels: &mut [u8], scale: u32) {
+    for pixel in pixels.chunks_exact_mut(4) {
+        for channel in &mut pixel[..3] {
+            *channel = dim_ambient_channel(u32::from(*channel), scale) as u8;
+        }
+    }
+}
+
 fn ds_dim_ambient_pixels(pixels: &mut [u32], scale: u32) {
     // Preserve hue and the relative separation between dark panels and
     // silver highlights while applying the material-specific exposure.
@@ -56,7 +74,7 @@ fn ds_dim_ambient_pixels(pixels: &mut [u32], scale: u32) {
         let g = (channels >> 8) & 0xff;
         let b = (channels >> 16) & 0xff;
         let a = channels & 0xff00_0000;
-        let dim = |value: u32| (value * scale + 127) / 255;
+        let dim = |value| dim_ambient_channel(value, scale);
         *pixel = a | dim(r) | (dim(g) << 8) | (dim(b) << 16);
     }
 }
@@ -519,11 +537,7 @@ pub fn try_decode_pvrtc(
         && std::env::var("TOUCHHLE_DS_PVRTC_AMBIENT_DIM").as_deref() != Ok("0")
     {
         let mut dimmed = pixels.as_ref().to_vec();
-        let scale = if ambient_key == Some(0x62bf_6ba7) {
-            128
-        } else {
-            214
-        };
+        let scale = ambient_key.and_then(ds_ambient_dim_scale).unwrap();
         ds_dim_ambient_pixels(&mut dimmed, scale);
         dimmed.into()
     } else {

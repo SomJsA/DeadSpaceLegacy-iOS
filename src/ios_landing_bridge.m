@@ -30,6 +30,15 @@ int32_t touchhle_ios_perf_thermal_state(void) {
     }
 }
 
+static NSString *const nativeEffectsKey = @"DSHostAdvancedLighting";
+
+bool touchhle_ios_advanced_lighting_preference(void) {
+    @autoreleasepool {
+        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+        return [defaults objectForKey:nativeEffectsKey] == nil || [defaults boolForKey:nativeEffectsKey];
+    }
+}
+
 int32_t touchhle_ios_fps_limit_preference(void) {
     @autoreleasepool {
         id preference = [[NSUserDefaults standardUserDefaults] objectForKey:@"DSHostFrameRateLimit"];
@@ -90,6 +99,7 @@ typedef struct {
     int32_t fps;
     int32_t tier;
     uint32_t text_layers;
+    uint32_t advanced_lighting;
 } TouchHLEPortablePreferences;
 
 typedef bool (*TouchHLEFolderAccess)(const char *, void *);
@@ -344,6 +354,9 @@ bool touchhle_ios_landing_set(SDL_Window *sdlWindow, const char *text, const cha
                     numberMenu(@"Frame Rate", @"DSHostFrameRateLimit",
                         @[@"Game Default", @"30 FPS", @"60 FPS", @"70 FPS", @"Unlimited"],
                         @[@0, @30, @60, @70, @(-1)], 0),
+                    numberMenu(@"Advanced Lighting", nativeEffectsKey,
+                        @[@"On (4S device profile)", @"Off (3GS device profile)"],
+                        @[@1, @0], 1),
                     textLayerMenu(),
                     numberMenu(@"Texture Tier on Import", textureTierKey,
                         @[@"Original", @"2×", @"4×", @"6×"], @[@0, @2, @4, @6], 2),
@@ -562,6 +575,7 @@ void touchhle_ios_get_portable_preferences(TouchHLEPortablePreferences *out) {
     out->fps = (fps == -1 || fps == 30 || fps == 60 || fps == 70) ? (int32_t)fps : 0;
     out->tier = (tier == 0 || tier == 4 || tier == 6) ? (int32_t)tier : 2;
     out->text_layers = (uint32_t)[defaults integerForKey:@"DSHostTextLayers"] & 7;
+    out->advanced_lighting = touchhle_ios_advanced_lighting_preference() ? 1 : 0;
 }
 
 bool touchhle_ios_set_portable_preferences(const TouchHLEPortablePreferences *values) {
@@ -569,6 +583,7 @@ bool touchhle_ios_set_portable_preferences(const TouchHLEPortablePreferences *va
     [defaults setInteger:values->fps forKey:@"DSHostFrameRateLimit"];
     [defaults setInteger:values->tier forKey:textureTierKey];
     [defaults setInteger:values->text_layers forKey:@"DSHostTextLayers"];
+    [defaults setInteger:values->advanced_lighting forKey:nativeEffectsKey];
     // The pending portable preset is cleared from the generation only after
     // the launcher has written these values.
     return [defaults synchronize];
