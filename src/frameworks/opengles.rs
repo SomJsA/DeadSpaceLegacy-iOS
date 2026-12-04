@@ -129,6 +129,10 @@ fn get_thread_context<'objc>(
             match *state.current_ctx_for_thread(0) {
                 Some(c) if c != crate::objc::nil => c,
                 _ => {
+                    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+                    if !crate::ios_surface_present::live_direct_before_context(0) {
+                        return None;
+                    }
                     log!(
                         "[gl-debug] thread {} has no current EAGL ctx; bindings={:?}",
                         current_thread,
@@ -139,6 +143,10 @@ fn get_thread_context<'objc>(
             }
         }
     };
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    if !crate::ios_surface_present::live_direct_before_context(current_ctx.to_bits()) {
+        return None;
+    }
     let host_obj = objc.borrow_mut::<eagl::EAGLContextHostObject>(current_ctx);
     let gles_ctx: Option<&mut (dyn crate::gles::GLESContext + 'static)> =
         host_obj.gles_ctx.as_deref_mut();

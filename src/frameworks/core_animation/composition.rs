@@ -166,6 +166,10 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
         .composition
         .recomposite_next = new_recomposite_next;
 
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    if !crate::ios_surface_present::live_direct_before_change("compositor") {
+        return None;
+    }
     let window_layers: Vec<id> = windows
         .into_iter()
         .map(|window| {

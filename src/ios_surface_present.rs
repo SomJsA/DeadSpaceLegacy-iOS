@@ -56,6 +56,22 @@ extern "C" {
         height: i32,
         proof: *mut AttachmentProof,
     );
+    fn touchhle_ios_surface_direct_frame_begin(
+        surface: *mut c_void,
+        framebuffer: u32,
+        color: u32,
+        width: i32,
+        height: i32,
+        generation: u64,
+        frame: u64,
+        clear_mask: u32,
+    ) -> u32;
+    fn touchhle_ios_surface_direct_frame_finish(
+        generation: u64,
+        frame: u64,
+        proof: *mut CopybackProof,
+    ) -> u32;
+    fn touchhle_ios_surface_direct_frame_current() -> bool;
 }
 
 #[repr(C)]
@@ -124,6 +140,30 @@ static FBO_PROBED: Once = Once::new();
 static FBO_VERIFIED: AtomicBool = AtomicBool::new(false);
 static COPYBACK_VERIFIED: AtomicBool = AtomicBool::new(false);
 static ATTACHMENT_PROBED: Once = Once::new();
+static DIRECT_FRAME_ATTEMPTED: AtomicBool = AtomicBool::new(false);
+static DIRECT_FRAME_OPEN: AtomicBool = AtomicBool::new(false);
+
+struct LiveDirectFrame {
+    _surface: Rc<Surface>,
+    context: u32,
+    framebuffer: u32,
+    generation: u64,
+    previous_present: u64,
+    draws: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DirectAttachmentKey {
+    context: u32,
+    framebuffer: u32,
+    color: u32,
+    generation: u64,
+}
+
+thread_local! {
+    static LIVE_DIRECT_FRAME: RefCell<Option<LiveDirectFrame>> = const { RefCell::new(None) };
+    static VERIFIED_DIRECT_ATTACHMENT: Cell<Option<DirectAttachmentKey>> = const { Cell::new(None) };
+}
 
 fn fbo_probes() -> (bool, bool) {
     static ENABLED: OnceLock<(bool, bool)> = OnceLock::new();
@@ -212,12 +252,27 @@ pub(crate) fn direct_attachment_probe_pending() -> bool {
 
 /// The caller has verified that the upcoming operation is the first full
 /// color clear. The attachment is always restored before returning to GL.
-pub(crate) fn probe_direct_attachment(framebuffer: u32, color: u32) {
+pub(crate) fn probe_direct_attachment(context: u32, framebuffer: u32, color: u32, generation: u64) {
     ATTACHMENT_PROBED.call_once(|| {
         let mut proof = AttachmentProof::default();
         unsafe { touchhle_ios_surface_attachment_probe(framebuffer, color, 960, 1440, &mut proof) };
         if !unsafe { touchhle_ios_surface_context_trusted() } {
             mark_context_untrusted();
+        }
+        if proof.status == 1
+            && proof.attachment_restored != 0
+            && proof.bindings_restored != 0
+            && proof.prior_context_verified != 0
+            && gl_context_trusted()
+        {
+            VERIFIED_DIRECT_ATTACHMENT.with(|verified| {
+                verified.set(Some(DirectAttachmentKey {
+                    context,
+                    framebuffer,
+                    color,
+                    generation,
+                }));
+            });
         }
         log!(
             "[IOSPerf] IOSurface direct attachment probe fbo={framebuffer} color_rb={color} \
@@ -236,6 +291,187 @@ pub(crate) fn probe_direct_attachment(framebuffer: u32, color: u32) {
             proof.prior_context_verified,
         );
     });
+}
+
+/// True means native consumed the clear, or the guest is stopped after a
+/// fatal native failure. Only a recoverable rejection may run the old clear.
+pub(crate) fn begin_live_direct_frame(
+    context: u32,
+    framebuffer: u32,
+    color: u32,
+    generation: u64,
+    previous_present: u64,
+    mask: u32,
+) -> bool {
+    static AFTER: OnceLock<Option<u64>> = OnceLock::new();
+    let after = AFTER.get_or_init(|| {
+        std::env::var("TOUCHHLE_IOS_SURFACE_LIVE_DIRECT_AFTER_PRESENT")
+            .ok()
+            .and_then(|value| value.parse().ok())
+    });
+    if !after.is_some_and(|minimum| previous_present >= minimum)
+        || !VERIFIED_DIRECT_ATTACHMENT.with(|verified| {
+            verified.get()
+                == Some(DirectAttachmentKey {
+                    context,
+                    framebuffer,
+                    color,
+                    generation,
+                })
+        })
+        || !gl_context_trusted()
+        || !async_foreground()
+        || DIRECT_FRAME_ATTEMPTED.swap(true, Ordering::Relaxed)
+    {
+        return false;
+    }
+    let Some(surface) = Surface::new((960, 1440)) else {
+        log!("[IOSPerf] IOSurface live event=rejected reason=allocation accepted=0 retired=0 aborted=0");
+        return false;
+    };
+    let status = unsafe {
+        touchhle_ios_surface_direct_frame_begin(
+            surface.0.as_ptr(),
+            framebuffer,
+            color,
+            960,
+            1440,
+            generation,
+            previous_present,
+            mask,
+        )
+    };
+    match status {
+        1 => {
+            LIVE_DIRECT_FRAME.with(|active| {
+                *active.borrow_mut() = Some(LiveDirectFrame {
+                    _surface: surface,
+                    context,
+                    framebuffer,
+                    generation,
+                    previous_present,
+                    draws: 0,
+                });
+            });
+            DIRECT_FRAME_OPEN.store(true, Ordering::Relaxed);
+            log!("[IOSPerf] IOSurface live event=accepted accepted=1 retired=0 aborted=0 \
+                 generation={generation} previous_present={previous_present} fbo={framebuffer} color_rb={color}");
+            true
+        }
+        0xd502 | 0xd504 => {
+            mark_context_untrusted();
+            log!("[IOSPerf] IOSurface live event=begin-failed status={status:#x} accepted=0 retired=0 aborted=0");
+            true
+        }
+        _ => {
+            log!("[IOSPerf] IOSurface live event=rejected status={status:#x} accepted=0 retired=0 aborted=0");
+            false
+        }
+    }
+}
+
+pub(crate) fn live_direct_draw(context: u32, framebuffer: Option<u32>) {
+    if DIRECT_FRAME_OPEN.load(Ordering::Relaxed) {
+        LIVE_DIRECT_FRAME.with(|active| {
+            if let Some(frame) = active.borrow_mut().as_mut() {
+                if frame.context == context && Some(frame.framebuffer) == framebuffer {
+                    frame.draws += 1;
+                }
+            }
+        });
+    }
+}
+
+fn finish_live_direct_frame(reason: &str, present_owner: Option<u32>) -> bool {
+    if !DIRECT_FRAME_OPEN.load(Ordering::Relaxed) {
+        return gl_context_trusted();
+    }
+    LIVE_DIRECT_FRAME.with(|active| {
+        let mut active = active.borrow_mut();
+        let Some(frame) = active.as_ref() else {
+            mark_context_untrusted();
+            return false;
+        };
+        if !gl_context_trusted() {
+            return false;
+        }
+        let mut proof = CopybackProof::default();
+        let status = unsafe {
+            touchhle_ios_surface_direct_frame_finish(frame.generation, frame.previous_present, &mut proof)
+        };
+        let generation = frame.generation;
+        let previous_present = frame.previous_present;
+        let draws = frame.draws;
+        match status {
+            1 => {
+                let retired = u32::from(present_owner == Some(frame.context) && draws > 0);
+                let aborted = 1 - retired;
+                log!(
+                    "[IOSPerf] IOSurface live event=restored reason={reason} accepted=1 \
+                     retired={retired} aborted={aborted} generation={generation} \
+                     previous_present={previous_present} draws={draws} \
+                     copy_fbo={:#x} context_restored={}",
+                    proof.destination_fbo, proof.prior_context_verified,
+                );
+                *active = None;
+                DIRECT_FRAME_OPEN.store(false, Ordering::Relaxed);
+                true
+            }
+            0xd503 => {
+                log_once!("[IOSPerf] IOSurface live event=deferred accepted=1 retired=0 aborted=0");
+                false
+            }
+            _ => {
+                mark_context_untrusted();
+                log!(
+                    "[IOSPerf] IOSurface live event=restore-failed reason={reason} accepted=1 \
+                     retired=0 aborted=1 generation={generation} previous_present={previous_present} \
+                     draws={draws} status={status:#x} copy_error={:#x} context_restored={}",
+                    proof.gl_error, proof.prior_context_verified,
+                );
+                false
+            }
+        }
+    })
+}
+
+pub(crate) fn live_direct_before_change(reason: &str) -> bool {
+    finish_live_direct_frame(reason, None)
+}
+
+pub(crate) fn live_direct_before_present(context: u32) -> bool {
+    finish_live_direct_frame("present", Some(context))
+}
+
+pub(crate) fn live_direct_before_context(context: u32) -> bool {
+    let same = DIRECT_FRAME_OPEN.load(Ordering::Relaxed)
+        && LIVE_DIRECT_FRAME.with(|active| {
+            active
+                .borrow()
+                .as_ref()
+                .is_some_and(|f| f.context == context)
+        });
+    if same {
+        gl_context_trusted() && unsafe { touchhle_ios_surface_direct_frame_current() }
+    } else {
+        live_direct_before_change("context")
+    }
+}
+
+pub(crate) fn live_direct_before_bind(target: u32, framebuffer: u32) -> bool {
+    let same = target == 0x8d40
+        && DIRECT_FRAME_OPEN.load(Ordering::Relaxed)
+        && LIVE_DIRECT_FRAME.with(|active| {
+            active
+                .borrow()
+                .as_ref()
+                .is_some_and(|f| f.framebuffer == framebuffer)
+        });
+    if same {
+        gl_context_trusted() && unsafe { touchhle_ios_surface_direct_frame_current() }
+    } else {
+        live_direct_before_change("bind")
+    }
 }
 
 /// Reports native capability once per role, with the expected context current.

@@ -177,6 +177,10 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.framework_state.opengles.current_ctx_for_thread(env.current_thread).unwrap_or(nil)
 }
 + (bool)setCurrentContext:(id)context { // EAGLContext*
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    if !crate::ios_surface_present::live_direct_before_context(context.to_bits()) {
+        return false;
+    }
     retain(env, context);
 
     let current_ctx = env.framework_state.opengles.current_ctx_for_thread(env.current_thread);
@@ -196,6 +200,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (id)initWithAPI:(EAGLRenderingAPI)api sharegroup:(id)group {
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    if !crate::ios_surface_present::live_direct_before_change("init-context") {
+        return nil;
+    }
     if api != kEAGLRenderingAPIOpenGLES1
         && api != kEAGLRenderingAPIOpenGLES2
         && api != kEAGLRenderingAPIOpenGLES3
@@ -254,6 +262,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (id)initWithAPI:(EAGLRenderingAPI)api {
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    if !crate::ios_surface_present::live_direct_before_change("init-context") {
+        return nil;
+    }
     if api != kEAGLRenderingAPIOpenGLES1
         && api != kEAGLRenderingAPIOpenGLES2
         && api != kEAGLRenderingAPIOpenGLES3
@@ -312,6 +324,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())dealloc {
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    if !crate::ios_surface_present::live_direct_before_change("dealloc-context") {
+        return;
+    }
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     crate::ds_drawable_topology::invalidate(this);
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     crate::frameworks::core_animation::ca_eagl_layer::clear_async_surface_context(env, this);
@@ -330,6 +346,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (bool)renderbufferStorage:(NSUInteger)target
                fromDrawable:(id)drawable { // EAGLDrawable (always CAEAGLayer*)
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    if !crate::ios_surface_present::live_direct_before_change("drawable-storage") {
+        return false;
+    }
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     crate::ds_drawable_topology::invalidate(this);
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
@@ -839,6 +859,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (bool)presentRenderbuffer:(NSUInteger)target {
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    if !crate::ios_surface_present::live_direct_before_present(this.to_bits()) {
+        return false;
+    }
     let _execution_present = crate::ds_execution_profile::exact_host_scope("<EAGL-present>");
     // Some games (e.g. Angry Birds 1.0) run their main loop without going
     // through the NSRunLoop, so handle_events() in the run loop never fires.

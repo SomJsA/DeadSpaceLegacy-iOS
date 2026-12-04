@@ -971,6 +971,11 @@ typedef struct {
 
 static DirectFrame direct_frame;
 
+bool touchhle_ios_surface_direct_frame_current(void) {
+    return touchhle_ios_surface_async_foreground() && direct_frame.producer &&
+        prior_context_matches(direct_frame.producer, direct_frame.window);
+}
+
 static uint32_t direct_fail_closed(void) {
     // Keep the attachment and its storage alive. It may be the only complete
     // copy of the frame, and showing the old renderbuffer would be incorrect.

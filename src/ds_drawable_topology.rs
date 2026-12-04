@@ -451,7 +451,8 @@ mod ios {
         with_context(context, |state| state.color_mask = Some(all));
     }
 
-    pub(crate) fn clear(context: Option<u32>, gles: &mut dyn GLES) {
+    pub(crate) fn clear(context: Option<u32>, gles: &mut dyn GLES, mask: u32) -> bool {
+        let mut consumed = false;
         with_context(context, |state| {
             if state.first.is_none() && state.is_drawable(state.draw) == Some(true) {
                 if state.scissor.is_none() || state.color_mask.is_none() {
@@ -463,17 +464,36 @@ mod ios {
                     state.color_mask = Some(mask.into_iter().all(|v| v != 0));
                 }
             }
-            if crate::ios_surface_present::direct_attachment_probe_pending() {
-                if let Some(fbo) = state.direct_attachment_target() {
-                    crate::ios_surface_present::probe_direct_attachment(fbo, state.drawable_rb);
+            if let Some(fbo) = state.direct_attachment_target() {
+                if crate::ios_surface_present::direct_attachment_probe_pending() {
+                    crate::ios_surface_present::probe_direct_attachment(
+                        state.context,
+                        fbo,
+                        state.drawable_rb,
+                        state.generation,
+                    );
                 }
+                let previous_present =
+                    crate::window::DS_FRAME_COUNTER.load(std::sync::atomic::Ordering::Relaxed);
+                consumed = crate::ios_surface_present::begin_live_direct_frame(
+                    state.context,
+                    fbo,
+                    state.drawable_rb,
+                    state.generation,
+                    previous_present,
+                    mask,
+                );
             }
             state.note_color(state.clear_op());
         });
+        consumed
     }
 
     pub(crate) fn draw(context: Option<u32>) {
-        with_context(context, |state| state.note_color(FirstColorOp::Draw));
+        with_context(context, |state| {
+            crate::ios_surface_present::live_direct_draw(state.context, state.draw);
+            state.note_color(FirstColorOp::Draw);
+        });
     }
 
     pub(crate) fn read(context: Option<u32>, operation: &'static str, resolves: bool) {
