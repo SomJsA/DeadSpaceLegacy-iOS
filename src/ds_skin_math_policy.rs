@@ -42,6 +42,15 @@ pub(crate) fn choose(
         Action::Host
     }
 }
+
+/// The interpreter executes these finite NEON operations without updating
+/// cumulative FP exception bits. Keep its entire FPSCR and fall back if the
+/// host also encountered an exceptional operand or result.
+pub(crate) fn interpreter_kernel_fpscr(before: u32, host_flags: u32) -> Option<u32> {
+    const INEXACT: u32 = 1 << 4;
+    (host_flags & !INEXACT == 0).then_some(before)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -77,6 +86,16 @@ mod tests {
         );
         for text in [None, Some(""), Some("1"), Some("unknown")] {
             assert_eq!(Mode::parse(text), Mode::Off);
+        }
+    }
+
+    #[test]
+    fn interpreter_keeps_all_guest_flags_for_ordinary_rounded_operations() {
+        let previous = 0x6000_0090;
+        assert_eq!(interpreter_kernel_fpscr(previous, 0x10), Some(previous));
+        assert_eq!(interpreter_kernel_fpscr(previous, 0), Some(previous));
+        for exception in [0x01, 0x02, 0x04, 0x08, 0x80] {
+            assert_eq!(interpreter_kernel_fpscr(previous, exception | 0x10), None);
         }
     }
 }
