@@ -14,6 +14,7 @@ import capstone
 from capstone import arm as a
 
 import integer_ops
+from control_tables import recover_jump_table
 try:
     import float_ops
 except ModuleNotFoundError as error:
@@ -102,12 +103,20 @@ class Compiler:
         self.unsupported = Counter()
         self.problem_samples = defaultdict(list)
         self.unresolved = Counter()
+        self.control = Counter()
+        self.table_bytes = []
 
     def source_at(self, address):
         for part in self.sections:
             if part.address <= address < part.address + part.size:
+                inline_end = part.address + part.size
+                for start, end in self.table_bytes:
+                    if start <= address < end:
+                        return None
+                    if address < start < inline_end:
+                        inline_end = start
                 file_offset = part.offset + address - part.address
-                end = part.offset + part.size
+                end = part.offset + inline_end - part.address
                 if end > len(self.binary):
                     return None
                 if self.data_ranges:
@@ -118,6 +127,58 @@ class Compiler:
                         end = min(end, self.data_starts[i])
                 return self.binary[file_offset : min(file_offset + 4, end)]
         return None
+
+    def raw_at(self, address, length):
+        for part in self.sections:
+            if part.address <= address and address + length <= part.address + part.size:
+                offset = part.offset + address - part.address
+                if offset + length <= len(self.binary):
+                    return self.binary[offset : offset + length]
+        return None
+
+    def is_executable(self, address, length):
+        data = self.source_at(address)
+        return data is not None and len(data) >= length
+
+    def decode(self, address, thumb):
+        data = self.source_at(address)
+        return next(self.disassemblers[thumb].disasm(data, address, 1), None) if data else None
+
+    @staticmethod
+    def needs_table_check(instruction):
+        if instruction.id in {a.ARM_INS_TBB, a.ARM_INS_TBH}:
+            return True
+        operands = instruction.operands
+        return (
+            instruction.id == a.ARM_INS_ADD and len(operands) == 3
+            and operands[0].type == a.ARM_OP_REG and operands[0].reg == a.ARM_REG_PC
+            and operands[1].type == a.ARM_OP_REG and operands[1].reg == a.ARM_REG_PC
+        )
+
+    def table_predecessors(self, key, decoded, alternate_entries):
+        # For Thumb an incoming branch can make a syntactically adjacent CMP
+        # irrelevant. Require one observed sequential predecessor per step and
+        # reject an alternate known entry while following the bounds check.
+        thumb = bool(key & 1)
+        needed = 2 if thumb else 1
+        chain = []
+        for _ in range(needed):
+            if key in alternate_entries:
+                break
+            pc = key & ~1
+            options = []
+            for width in ((2, 4) if thumb else (4,)):
+                preceding = pc - width
+                if preceding < 0 or (preceding | thumb) not in decoded:
+                    continue
+                insn = self.decode(preceding, thumb)
+                if insn is not None and insn.size == width and key in self.next_paths(insn, thumb):
+                    options.append(insn)
+            if len(options) != 1:
+                break
+            chain.insert(0, options[0])
+            key = options[0].address | thumb
+        return chain
 
     def next_paths(self, insn, thumb):
         mnemonic = insn.insn_name()
@@ -138,10 +199,50 @@ class Compiler:
         if not writes_pc or insn.cc not in {0, a.ARM_CC_AL}:
             yield next_linear
 
-    def recover(self, seeds, limit=None):
+    def add_table_targets(self, candidates, queue, decoded, alternate_entries):
+        for key in candidates:
+            thumb = bool(key & 1)
+            insn = self.decode(key & ~1, thumb)
+            if insn is None:
+                continue
+            prior = self.table_predecessors(key, decoded, alternate_entries)
+            table = recover_jump_table(insn, prior, read_bytes=self.raw_at,
+                                       is_executable=self.is_executable)
+            if table is None:
+                continue
+            if table.unresolved:
+                self.control["unresolved:" + table.unresolved] += 1
+                continue
+            if any((addr | mode) in decoded
+                   for start, end in table.data_ranges
+                   for addr in range(start & ~1, end, 2)
+                   for mode in (0, 1)):
+                # Don't silently reclassify known decoded addresses as data.
+                self.control["unresolved:inline_bytes_already_claimed_as_code"] += 1
+                continue
+            self.table_bytes.extend(table.data_ranges)
+            self.control["thumb_tables" if thumb else "arm_tables"] += 1
+            self.control["case_count"] += len(table.targets)
+            self.control["inline_data_bytes"] += sum(end - start for start, end in table.data_ranges)
+            for target in table.case_entries or table.targets:
+                dest = target | thumb
+                alternate_entries.add(dest)
+                queue.append(dest)
+
+    def recover(self, seeds, limit=None, observed=()):
         queue = deque(seeds)
+        queue.extend(observed)
         seen = set()
-        while queue and (limit is None or len(seen) < limit):
+        decoded = set()
+        alternate_entries = set(seeds)
+        candidates = []
+        while queue or candidates:
+            if queue and limit is not None and len(seen) >= limit:
+                break
+            if not queue:
+                self.add_table_targets(candidates, queue, decoded, alternate_entries)
+                candidates.clear()
+                continue
             key = queue.popleft()
             if key in seen:
                 continue
@@ -162,6 +263,9 @@ class Compiler:
             if instruction is None:
                 self.unresolved["cannot_decode"] += 1
                 continue
+            decoded.add(key)
+            if self.needs_table_check(instruction):
+                candidates.append(key)
             raw = int.from_bytes(instruction.bytes, "little")
             if thumb and instruction.size == 4:
                 raw = ((raw & 0xffff) << 16) | (raw >> 16)
@@ -193,10 +297,15 @@ class Compiler:
                 key, raw, instruction.size, instruction.mnemonic, condition, linear,
                 None if status is None else tuple(status),
             ))
-            queue.extend(self.next_paths(instruction, thumb))
+            next_linear = (pc + instruction.size) | thumb
+            for target in self.next_paths(instruction, thumb):
+                if target != next_linear:
+                    alternate_entries.add(target)
+                queue.append(target)
 
         return {"addresses_seen": len(seen), "pending_targets": len(queue),
                 "coverage": dict(self.covered), "unresolved": dict(self.unresolved),
+                "jump_tables": dict(self.control), "pending_jump_tables": len(candidates),
                 "unsupported_counts": dict(self.unsupported.most_common()),
                 "unsupported_examples": dict(self.problem_samples)}
 
@@ -331,13 +440,43 @@ def append_instructions(aggregate, compiler):
         aggregate[page].extend(members)
 
 
+def read_observed_roots(path):
+    if path is None:
+        return {}, None
+    source = path.read_bytes()
+    grouped = json.loads(source)["verified_code_roots"]
+    if not isinstance(grouped, dict):
+        raise ValueError("observed roots must be grouped by Mach-O name")
+    verified = {}
+    for name, items in grouped.items():
+        if not isinstance(items, list) or not all(type(key) is int and 0 < key < 2**32 for key in items):
+            raise ValueError(f"invalid encoded observed PC for {name}")
+        verified[name] = tuple(dict.fromkeys(items))
+    return verified, hashlib.sha256(source).hexdigest()
+
+
+def validate_observed_roots(compiler, roots, name):
+    for key in roots:
+        pc, thumb = key & ~1, bool(key & 1)
+        if not thumb and pc % 4:
+            raise ValueError(f"observed ARM PC is unaligned in {name}: {key:#010x}")
+        if not compiler.is_executable(pc, 2 if thumb else 4):
+            raise ValueError(f"observed PC leaves verified executable sections in {name}: {key:#010x}")
+        modes = compiler.hints.get(pc)
+        if modes is not None and ("thumb" if thumb else "arm") not in modes:
+            raise ValueError(f"observed PC mode disagrees with nlist in {name}: {key:#010x}")
+    return roots
+
+
 def compile_manifest(manifest, output, seeds=(), whole=False, limit=None, fixture=False,
-                     dylibs=None, linear=False):
+                     dylibs=None, linear=False, observed_seeds=None):
     image, binary, digest = load_input(manifest, fixture=fixture)
     entry = image["entry"]["address"] | int(image["entry"]["isa"] == "thumb")
     roots = roots_for(image, entry, seeds, whole)
     compiler = Compiler(image, binary)
-    report = compiler.recover(roots, limit=limit)
+    observed, observed_digest = read_observed_roots(observed_seeds)
+    used = validate_observed_roots(compiler, observed.pop("Dead Space", ()), "Dead Space")
+    report = compiler.recover(roots, limit=limit, observed=used)
     instructions = compiler.instructions
     dep_metadata = []
     if dylibs is not None:
@@ -361,7 +500,8 @@ def compile_manifest(manifest, output, seeds=(), whole=False, limit=None, fixtur
             dep_roots = roots_for(dependency_image, None, (), True)
             if not dep_roots:
                 raise ValueError(f"dependency has no verified code starts: {name}")
-            dep_reports[name] = dep.recover(dep_roots, limit=limit)
+            used = validate_observed_roots(dep, observed.pop(name, ()), name)
+            dep_reports[name] = dep.recover(dep_roots, limit=limit, observed=used)
             append_instructions(instructions, dep)
             dep_metadata.append({
                 "name": name, "image_base": dependency_image["load_address"],
@@ -372,7 +512,9 @@ def compile_manifest(manifest, output, seeds=(), whole=False, limit=None, fixtur
     report.update({"guest_sha256": digest, "entry": entry, "whole_input": whole,
                    "root_count": len(roots), "capstone": capstone.__version__,
                    "instruction_budget": limit, "generated_sources": files,
-                   "dependency_images": dep_metadata, "abi": 2 if linear else 1})
+                   "dependency_images": dep_metadata, "abi": 2 if linear else 1,
+                   "observed_seed_sha256": observed_digest,
+                   "unmatched_observed_roots": {name: len(items) for name, items in observed.items()}})
     (output / "coverage.json").write_text(
         json.dumps(report, indent=2) + "\n", encoding="utf-8", newline="\n",
     )
@@ -390,6 +532,8 @@ def main():
                         help="extra known entry VA, bit zero selects Thumb")
     parser.add_argument("--limit", type=int, help="bound the exploratory address sweep per image")
     parser.add_argument("--dylibs", type=Path, help="verified dependency registry dylibs.json")
+    parser.add_argument("--observed-seeds", type=Path,
+                        help="admit observed PC roots after checking the image and ISA mode")
     parser.add_argument("--linear", action="store_true",
                         help="emit ABI v2 straight-line paths within the runtime hook boundary")
     args = parser.parse_args()
@@ -400,7 +544,7 @@ def main():
             raise ValueError("use a fresh output directory so old generated files can't be linked")
         report = compile_manifest(
             args.input, args.output, args.seed, args.all_symbols, args.limit,
-            dylibs=args.dylibs, linear=args.linear,
+            dylibs=args.dylibs, linear=args.linear, observed_seeds=args.observed_seeds,
         )
         print(json.dumps({field: report[field] for field in
                           ("guest_sha256", "entry", "coverage", "unresolved", "pending_targets")}))
