@@ -105,3 +105,16 @@ pub extern "system" fn Java_org_touchhle_android_ObjectiveOverlay_nativeSetReady
     READY.store(ready!=0,Ordering::Release);
     if ready==0 { SNAPSHOT.store(0,Ordering::Release); }
 }
+
+#[cfg(target_os = "ios")]
+pub(crate) fn ios_snapshot() -> u64 {
+    SNAPSHOT.load(Ordering::Acquire)
+}
+
+#[cfg(target_os = "ios")]
+pub(crate) fn ios_set_ready(ready: bool) {
+    READY.store(ready, Ordering::Release);
+    if !ready {
+        SNAPSHOT.store(0, Ordering::Release);
+    }
+}

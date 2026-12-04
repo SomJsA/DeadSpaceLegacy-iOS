@@ -84,9 +84,10 @@ pub fn main() {
 
     if std::env::var("CARGO_CFG_TARGET_OS").unwrap() == "ios" {
         println!("cargo:rustc-link-lib=framework=UniformTypeIdentifiers");
-        cc::Build::new().file("src/ios_sdl_bridge.c").file("src/ios_landing_bridge.m").include("vendor/rust-sdl2/sdl2-sys/SDL/include").compile("touchhle_ios_sdl_bridge");
+        cc::Build::new().file("src/ios_sdl_bridge.c").file("src/ios_landing_bridge.m").file("src/ios_text_bridge.m").include("vendor/rust-sdl2/sdl2-sys/SDL/include").compile("touchhle_ios_sdl_bridge");
         rerun_if_changed(&package_root.join("src/ios_sdl_bridge.c"));
         rerun_if_changed(&package_root.join("src/ios_landing_bridge.m"));
+        rerun_if_changed(&package_root.join("src/ios_text_bridge.m"));
     }
 
     // libc++_shared.so has to be copied into the APK. See README of cargo-ndk.

@@ -199,3 +199,16 @@ pub extern "system" fn Java_org_touchhle_android_MainActivity_nativePrepareCapti
 pub extern "system" fn Java_org_touchhle_android_MainActivity_nativeResumeCaptionMenu(_env:*mut std::ffi::c_void,_class:*mut std::ffi::c_void){
     if MENU_SAVED_CONTEXT.load(Ordering::Acquire)!=0{MENU_RESUME.store(true,Ordering::Release);}
 }
+
+#[cfg(target_os = "ios")]
+pub(crate) fn ios_snapshot() -> u64 {
+    SNAPSHOT.load(Ordering::Acquire)
+}
+
+#[cfg(target_os = "ios")]
+pub(crate) fn ios_set_ready(ready: bool) {
+    READY.store(ready, Ordering::Release);
+    if !ready {
+        SNAPSHOT.store(0, Ordering::Release);
+    }
+}

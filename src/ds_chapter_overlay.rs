@@ -250,3 +250,16 @@ pub(crate) fn benchmark_scene_ready(env: &mut Environment, player: u32) -> bool 
         && word(env, hud.saturating_add(0x234)) == Some(0)
         && word(env, hud.saturating_add(0x240)) == Some(0)
 }
+
+#[cfg(target_os = "ios")]
+pub(crate) fn ios_snapshot() -> u64 {
+    SNAPSHOT.load(Ordering::Acquire)
+}
+
+#[cfg(target_os = "ios")]
+pub(crate) fn ios_set_ready(ready: bool) {
+    READY.store(ready, Ordering::Release);
+    if !ready {
+        SNAPSHOT.store(0, Ordering::Release);
+    }
+}

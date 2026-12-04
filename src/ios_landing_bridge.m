@@ -39,6 +39,7 @@ int32_t touchhle_ios_fps_limit_preference(void) {
 @interface TouchHLEHostOverlay : UIView <UIDocumentPickerDelegate>
 @property(nonatomic, retain) UIButton *play;
 @property(nonatomic, retain) UIButton *importGame;
+@property(nonatomic, retain) UIButton *saves;
 @property(nonatomic, copy) NSString *pickedPath;
 @property(nonatomic) BOOL playRequested;
 - (void)chooseGame;
@@ -46,6 +47,16 @@ int32_t touchhle_ios_fps_limit_preference(void) {
 @end
 
 static BOOL launcherSettingsDirty;
+static int32_t saveSlotRequest = -1;
+
+typedef struct {
+    uint32_t slot;
+    uint32_t mask;
+    uint32_t values[3];
+} TouchHLESaveChange;
+
+static TouchHLESaveChange saveChange;
+static BOOL saveChangePending;
 static NSString *const textureTierKey = @"DSTextureTier";
 
 static UIMenu *numberMenu(NSString *title, NSString *key, NSArray<NSString *> *labels,
@@ -61,10 +72,29 @@ static UIMenu *numberMenu(NSString *title, NSString *key, NSArray<NSString *> *l
                 [defaults setObject:value forKey:key];
                 launcherSettingsDirty = YES;
             }];
-        choice.state = [selected isEqualToNumber:value] ? UIMenuElementStateOn : UIMenuElementStateOff;
+        choice.state = [selected isEqual:value] ? UIMenuElementStateOn : UIMenuElementStateOff;
         [choices addObject:choice];
     }
     return [UIMenu menuWithTitle:title children:choices];
+}
+
+static UIMenu *textLayerMenu(void) {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    NSInteger mask = [defaults integerForKey:@"DSHostTextLayers"];
+    NSArray<NSString *> *titles = @[@"Subtitles", @"Chapter Titles", @"Objectives"];
+    NSMutableArray<UIAction *> *actions = [NSMutableArray arrayWithCapacity:titles.count];
+    for (NSUInteger index = 0; index < titles.count; index++) {
+        NSInteger bit = 1 << index;
+        UIAction *action = [UIAction actionWithTitle:titles[index] image:nil identifier:nil
+            handler:^(UIAction *item) {
+                (void)item;
+                NSInteger saved = [defaults integerForKey:@"DSHostTextLayers"];
+                [defaults setInteger:saved ^ bit forKey:@"DSHostTextLayers"];
+            }];
+        action.state = (mask & bit) ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [actions addObject:action];
+    }
+    return [UIMenu menuWithTitle:@"HD Text" children:actions];
 }
 
 static UIButton *launcherButton(NSString *title, NSString *identifier) {
@@ -81,6 +111,7 @@ static UIButton *launcherButton(NSString *title, NSString *identifier) {
 - (void)dealloc {
     [_play release];
     [_importGame release];
+    [_saves release];
     [_pickedPath release];
     [super dealloc];
 }
@@ -112,7 +143,7 @@ static UIButton *launcherButton(NSString *title, NSString *identifier) {
 
 static char hostOverlayKey;
 
-static UIWindow *touchhle_ios_window(SDL_Window *window) {
+UIWindow *touchhle_ios_window(SDL_Window *window) {
     SDL_SysWMinfo info;
     SDL_VERSION(&info.version);
     if (!window || !SDL_GetWindowWMInfo(window, &info) || info.subsystem != SDL_SYSWM_UIKIT)
@@ -192,6 +223,17 @@ bool touchhle_ios_landing_set(SDL_Window *sdlWindow, const char *text, const cha
             forControlEvents:UIControlEventPrimaryActionTriggered];
         [overlay.importGame addTarget:overlay action:@selector(chooseGame)
             forControlEvents:UIControlEventPrimaryActionTriggered];
+        overlay.saves = launcherButton(@"Saves", @"launcher-saves");
+        overlay.saves.showsMenuAsPrimaryAction = YES;
+        NSMutableArray<UIAction *> *slots = [NSMutableArray arrayWithCapacity:3];
+        for (int32_t slot = 0; slot < 3; slot++) {
+            [slots addObject:[UIAction actionWithTitle:[NSString stringWithFormat:@"Story Slot %d", slot + 1]
+                image:nil identifier:nil handler:^(UIAction *action) {
+                    (void)action;
+                    saveSlotRequest = slot;
+                }]];
+        }
+        overlay.saves.menu = [UIMenu menuWithTitle:@"Save Editor" children:slots];
         UIButton *options = launcherButton(@"Options", @"launcher-options");
         options.showsMenuAsPrimaryAction = YES;
         options.menu = [UIMenu menuWithChildren:@[
@@ -200,13 +242,14 @@ bool touchhle_ios_landing_set(SDL_Window *sdlWindow, const char *text, const cha
                     numberMenu(@"Frame Rate", @"DSHostFrameRateLimit",
                         @[@"Game Default", @"30 FPS", @"60 FPS", @"70 FPS", @"Unlimited"],
                         @[@0, @30, @60, @70, @(-1)], 0),
+                    textLayerMenu(),
                     numberMenu(@"Texture Tier on Import", textureTierKey,
                         @[@"Original", @"2×", @"4×", @"6×"], @[@0, @2, @4, @6], 2),
                 ]);
             }]
         ]];
         UIStackView *actions = [[UIStackView alloc]
-            initWithArrangedSubviews:@[overlay.play, overlay.importGame, options]];
+            initWithArrangedSubviews:@[overlay.play, overlay.importGame, options, overlay.saves]];
         actions.translatesAutoresizingMaskIntoConstraints = NO;
         actions.axis = UILayoutConstraintAxisHorizontal;
         actions.distribution = UIStackViewDistributionFillEqually;
@@ -247,6 +290,7 @@ void touchhle_ios_landing_controls(SDL_Window *window, bool ready, bool importin
     TouchHLEHostOverlay *overlay = host_overlay(touchhle_ios_window(window));
     overlay.play.enabled = ready && !importing;
     overlay.importGame.enabled = !importing;
+    overlay.saves.enabled = !importing;
 }
 
 bool touchhle_ios_landing_take_path(SDL_Window *window, char *path, size_t capacity) {
@@ -274,8 +318,77 @@ bool touchhle_ios_landing_take_settings(void) {
 }
 
 int32_t touchhle_ios_landing_tier(void) {
-    NSNumber *value = [[NSUserDefaults standardUserDefaults] objectForKey:textureTierKey];
-    return value ? value.intValue : 2;
+    id value = [[NSUserDefaults standardUserDefaults] objectForKey:textureTierKey];
+    return [value isKindOfClass:NSNumber.class] ? [value intValue] : 2;
+}
+
+int32_t touchhle_ios_landing_take_save_slot(void) {
+    int32_t request = saveSlotRequest;
+    saveSlotRequest = -1;
+    return request;
+}
+
+bool touchhle_ios_landing_take_save_change(TouchHLESaveChange *change) {
+    if (!saveChangePending) return false;
+    *change = saveChange;
+    saveChangePending = NO;
+    return true;
+}
+
+void touchhle_ios_landing_show_save(SDL_Window *window, uint32_t slot,
+                                   uint32_t present, const uint32_t *values) {
+    UIViewController *root = touchhle_ios_window(window).rootViewController;
+    if (!root || root.presentedViewController) return;
+    NSString *title = [NSString stringWithFormat:@"Story Slot %u", slot + 1];
+    UIAlertController *editor = [UIAlertController alertControllerWithTitle:title
+        message:@"Credits · Power Nodes · RIG Level (0–4)"
+        preferredStyle:UIAlertControllerStyleAlert];
+    const uint32_t initial0 = values[0], initial1 = values[1], initial2 = values[2];
+    NSArray<NSString *> *names = @[@"Credits", @"Power Nodes", @"RIG Level"];
+    for (NSUInteger field = 0; field < names.count; field++) {
+        NSString *name = names[field];
+        BOOL available = (present & (1 << field)) != 0;
+        uint32_t initial = values[field];
+        [editor addTextFieldWithConfigurationHandler:^(UITextField *box) {
+            box.accessibilityLabel = name;
+            box.keyboardType = UIKeyboardTypeNumberPad;
+            box.placeholder = name;
+            box.text = available ? [NSString stringWithFormat:@"%u", initial] : nil;
+            box.enabled = available;
+        }];
+    }
+    NSArray<UITextField *> *fields = editor.textFields;
+    [editor addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [editor addAction:[UIAlertAction actionWithTitle:@"Save" style:UIAlertActionStyleDefault
+        handler:^(UIAlertAction *action) {
+            (void)action;
+            uint32_t original[] = {initial0, initial1, initial2};
+            uint32_t limits[] = {9999999, 99999, 4};
+            TouchHLESaveChange change = {.slot = slot, .mask = 0, .values = {0, 0, 0}};
+            for (NSUInteger field = 0; field < 3; field++) {
+                if ((present & (1 << field)) == 0) continue;
+                NSScanner *scan = [NSScanner scannerWithString:fields[field].text ?: @""];
+                long long number = 0;
+                if (![scan scanLongLong:&number] || !scan.isAtEnd || number < 0 || number > limits[field]) {
+                    UIAlertController *error = [UIAlertController alertControllerWithTitle:@"Invalid save value"
+                        message:[NSString stringWithFormat:@"%@ must be in 0–%u.", names[field], limits[field]]
+                        preferredStyle:UIAlertControllerStyleAlert];
+                    [error addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 350 * NSEC_PER_MSEC),
+                        dispatch_get_main_queue(), ^{ [root presentViewController:error animated:YES completion:nil]; });
+                    return;
+                }
+                if ((uint32_t)number != original[field]) {
+                    change.values[field] = (uint32_t)number;
+                    change.mask |= 1 << field;
+                }
+            }
+            if (change.mask != 0) {
+                saveChange = change;
+                saveChangePending = YES;
+            }
+        }]];
+    [root presentViewController:editor animated:YES completion:nil];
 }
 
 // SDL 2.26 gives every GL context its own UIKit view. Its MakeCurrent keeps

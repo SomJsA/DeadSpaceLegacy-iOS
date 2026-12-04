@@ -338,11 +338,10 @@ pub fn selected(root: &Path) -> Result<Option<LaunchResource>> {
 pub fn import_selected(path: &Path, root: &Path, preferred: &str) -> Result<LaunchResource> {
     let tier = if path.extension().is_some_and(|value| value.eq_ignore_ascii_case("marker")) {
         let supported = marker_tiers(path)?;
-        if preferred == "original" || supported.contains(&preferred) {
-            preferred
-        } else {
-            supported.first().copied().unwrap_or("original")
+        if preferred != "original" && !supported.contains(&preferred) {
+            return Err(format!("This marker does not contain the requested {preferred}× texture tier").into());
         }
+        preferred
     } else {
         "original"
     };

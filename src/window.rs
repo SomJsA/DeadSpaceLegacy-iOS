@@ -4067,7 +4067,10 @@ impl Window {
     /// presented.
     fn swap_gl_window(&self) {
         #[cfg(target_os = "ios")]
-        crate::ios_sdl::swap_window(self.window.raw());
+        {
+            crate::ios_text::present(self.window.raw());
+            crate::ios_sdl::swap_window(self.window.raw());
+        }
         #[cfg(not(target_os = "ios"))]
         self.window.gl_swap_window();
     }

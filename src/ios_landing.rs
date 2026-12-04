@@ -2,6 +2,7 @@
 //! The iOS launcher uses SDL's existing UIKit loop and a native document picker.
 use crate::gles::gles11_raw as gl;
 use crate::ios_launcher_storage::{self as storage, LaunchResource};
+use crate::ios_save_editor;
 use crate::ios_settings::current_fps_limit_setting;
 use std::ffi::{c_char, CStr, CString};
 use std::path::{Path, PathBuf};
@@ -26,6 +27,14 @@ extern "C" {
     fn touchhle_ios_landing_take_play(window: *mut sdl2_sys::SDL_Window) -> bool;
     fn touchhle_ios_landing_tier() -> i32;
     fn touchhle_ios_landing_take_settings() -> bool;
+    fn touchhle_ios_landing_take_save_slot() -> i32;
+    fn touchhle_ios_landing_take_save_change(change: *mut SaveChange) -> bool;
+    fn touchhle_ios_landing_show_save(
+        window: *mut sdl2_sys::SDL_Window,
+        slot: u32,
+        present: u32,
+        values: *const u32,
+    );
     #[cfg(target_abi = "sim")]
     fn touchhle_ios_validate_landing_overlay(
         window: *mut sdl2_sys::SDL_Window,
@@ -35,6 +44,52 @@ extern "C" {
 }
 
 type ImportJob = JoinHandle<Result<LaunchResource, String>>;
+
+#[repr(C)]
+#[derive(Default)]
+struct SaveChange {
+    slot: u32,
+    mask: u32,
+    values: [u32; 3],
+}
+
+fn save_event(window: &sdl2::video::Window, documents: &Path) -> Option<String> {
+    let root = documents.join(crate::paths::SANDBOX_DIR)
+        .join("com.ea.deadspace.bv").join("Documents").join("var");
+    let mut change = SaveChange::default();
+    if unsafe { touchhle_ios_landing_take_save_change(&mut change) } {
+        let mask = change.mask;
+        let values = std::array::from_fn(|i| (mask & (1 << i) != 0).then_some(change.values[i]));
+        return Some(match ios_save_editor::edit(
+            &root,
+            &documents.join("save-editor-backups"),
+            change.slot as u8,
+            values,
+        ) {
+            Ok(()) => "Save updated. The original is in save-editor-backups.".to_owned(),
+            Err(error) => format!("Save edit failed: {error}"),
+        });
+    }
+
+    let slot = unsafe { touchhle_ios_landing_take_save_slot() };
+    if !(0..3).contains(&slot) {
+        return None;
+    }
+    match ios_save_editor::read(&root, slot as u8) {
+        Ok(fields) => {
+            let mask = fields.iter().enumerate().fold(0, |mask, (index, value)| {
+                mask | (u32::from(value.is_some()) << index)
+            });
+            if mask == 0 {
+                return Some(format!("Story slot {} has no editable save.", slot + 1));
+            }
+            let values = fields.map(|value| value.unwrap_or_default());
+            unsafe { touchhle_ios_landing_show_save(window.raw(), slot as u32, mask, values.as_ptr()) };
+            None
+        }
+        Err(error) => Some(format!("Could not read story slot {}: {error}", slot + 1)),
+    }
+}
 
 fn refresh(
     window: &sdl2::video::Window,
@@ -144,6 +199,10 @@ pub fn show(documents: &Path) -> Result<Option<LaunchResource>, String> {
         }
 
         if import.is_none() {
+            if let Some(message) = save_event(&window, documents) {
+                notice = message;
+                refresh(&window, resource.as_ref(), &notice, false)?;
+            }
             if let Some(path) = picked_path(&window) {
                 let root = documents.to_path_buf();
                 let tier = match unsafe { touchhle_ios_landing_tier() } {

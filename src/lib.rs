@@ -76,7 +76,13 @@ mod ios_landing;
 #[cfg(target_os = "ios")]
 mod ios_launcher_storage;
 #[cfg(target_os = "ios")]
+mod ios_save_editor;
+#[cfg(target_os = "ios")]
 mod ios_settings;
+#[cfg(target_os = "ios")]
+mod ios_text;
+#[cfg(target_os = "ios")]
+pub use ios_text::configure as configure_ios_text;
 #[cfg(target_os = "ios")]
 pub use ios_landing::show as show_ios_launcher;
 #[cfg(target_os = "ios")]

@@ -76,7 +76,7 @@ fn initialize() -> Result<PathBuf, String> {
         libc::sysconf(libc::_SC_PAGESIZE)
     });
     match std::fs::OpenOptions::new().write(true).create_new(true).open(docs.join("START-HERE.txt")) {
-        Ok(mut file) => file.write_all(b"Put the unchanged DeadSpace.ipa in this Documents directory, then reopen the host.\nThe host uses the ARMv7 interpreter. host-log.txt contains the startup and runtime log.\nNo game is bundled. Existing game files and saves are never replaced by setup.\n").map_err(|e| e.to_string())?,
+        Ok(mut file) => file.write_all(b"Open the launcher and import the original Dead Space 1.3.34 IPA or vandal.marker. A copy named DeadSpace.ipa in this Documents directory is also recognized.\nThe host uses the ARMv7 interpreter. host-log.txt contains the startup and runtime log.\nNo game is bundled. Existing game files and saves are never replaced by setup.\n").map_err(|e| e.to_string())?,
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (),
         Err(error) => return Err(error.to_string()),
     }
@@ -102,6 +102,7 @@ unsafe extern "C" fn run_core(_: i32, _: *mut *mut c_char) -> i32 {
         if let Some(textures) = game.textures {
             std::env::set_var("TOUCHHLE_DS_TEX_OVERRIDE", textures);
         }
+        touchHLE::configure_ios_text();
         args.push("--gles1=gles1_native".to_owned());
         if let Some(argument) = touchHLE::current_ios_fps_limit_argument() {
             eprintln!("[IOSHost] applying system settings preference {argument}");
