@@ -75,6 +75,8 @@ def describe_macho(data):
     section_ordinal = 0
     base = entry = starts = symbols = None
     exclusions = []
+    initializers = []
+    stub_sections = []
     for cmd, row in command_rows(data):
         if cmd == 0x1:  # LC_SEGMENT
             _, _, segment, vmaddr, _, _, _, _, prot, count, _ = SEGMENT.unpack_from(row)
@@ -82,7 +84,20 @@ def describe_macho(data):
                 base = vmaddr
             for fields in SECTION.iter_unpack(span(row, SEGMENT.size, count * SECTION.size)):
                 section_ordinal += 1
-                name, segment, address, size, offset, _, _, _, flags, _, _ = fields
+                name, segment, address, size, offset, _, _, _, flags, _, stub_size = fields
+                if flags & 0xFF == 9:  # S_MOD_INIT_FUNC_POINTERS
+                    initializers.extend(
+                        address for (address,) in struct.iter_unpack("<I", span(data, offset, size))
+                        if address
+                    )
+                if flags & 0xFF == 8:  # S_SYMBOL_STUBS
+                    if not stub_size or size % stub_size:
+                        raise ValueError("Invalid Mach-O stub section stride")
+                    stub_sections.append({
+                        "vm_address": address,
+                        "size": size,
+                        "stride": stub_size,
+                    })
                 if not (prot & 4 and flags & 0x80000400):
                     continue
                 span(data, offset, size)
@@ -133,8 +148,13 @@ def describe_macho(data):
             isa_modes.setdefault(address & ~1, set()).add(mode)
 
     starts = list(function_starts(starts, base)) if starts is not None else []
-    if any(not any(contains(s, address) for s in code) for address in starts):
-        raise ValueError("Function starts outside executable sections")
+    if any(not any(contains(section, address & ~1) for section in code)
+           for address in (*starts, *initializers)):
+        raise ValueError("Function starts or initializer addresses outside executable sections")
+    for encoded in starts:
+        mode = "thumb" if encoded & 1 else "arm"
+        if mode not in isa_modes.get(encoded & ~1, ()):
+            raise ValueError(f"Conflicting ARM/Thumb hints for function start {encoded:#x}")
     return {
         "isa_profile": "armv7-apple-ios",
         "load_address": base,
@@ -146,6 +166,8 @@ def describe_macho(data):
             for address, modes in sorted(isa_modes.items())
         ],
         "data_in_code": exclusions,
+        "initializers": initializers,
+        "stub_sections": stub_sections,
     }
 
 
