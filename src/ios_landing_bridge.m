@@ -1,5 +1,6 @@
 /* This Source Code Form is subject to the Mozilla Public License, v. 2.0. */
 #import <UIKit/UIKit.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <TargetConditionals.h>
 #import <objc/runtime.h>
 #include "SDL.h"
@@ -7,6 +8,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 int32_t touchhle_ios_fps_limit_preference(void) {
     @autoreleasepool {
@@ -34,10 +36,74 @@ int32_t touchhle_ios_fps_limit_preference(void) {
 }
 @end
 
-@interface TouchHLEHostOverlay : UIView
+@interface TouchHLEHostOverlay : UIView <UIDocumentPickerDelegate>
+@property(nonatomic, retain) UIButton *play;
+@property(nonatomic, retain) UIButton *importGame;
+@property(nonatomic, copy) NSString *pickedPath;
+@property(nonatomic) BOOL playRequested;
+- (void)chooseGame;
+- (void)startGame;
 @end
 
+static BOOL launcherSettingsDirty;
+static NSString *const textureTierKey = @"DSTextureTier";
+
+static UIMenu *numberMenu(NSString *title, NSString *key, NSArray<NSString *> *labels,
+                          NSArray<NSNumber *> *values, NSInteger preset) {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    NSNumber *selected = [defaults objectForKey:key] ?: @(preset);
+    NSMutableArray<UIAction *> *choices = [NSMutableArray arrayWithCapacity:values.count];
+    for (NSUInteger index = 0; index < values.count; index++) {
+        NSNumber *value = values[index];
+        UIAction *choice = [UIAction actionWithTitle:labels[index] image:nil identifier:nil
+            handler:^(UIAction *action) {
+                (void)action;
+                [defaults setObject:value forKey:key];
+                launcherSettingsDirty = YES;
+            }];
+        choice.state = [selected isEqualToNumber:value] ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [choices addObject:choice];
+    }
+    return [UIMenu menuWithTitle:title children:choices];
+}
+
+static UIButton *launcherButton(NSString *title, NSString *identifier) {
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButtonConfiguration *configuration = [UIButtonConfiguration tintedButtonConfiguration];
+    configuration.title = title;
+    button.configuration = configuration;
+    button.accessibilityIdentifier = identifier;
+    [button.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
+    return button;
+}
+
 @implementation TouchHLEHostOverlay
+- (void)dealloc {
+    [_play release];
+    [_importGame release];
+    [_pickedPath release];
+    [super dealloc];
+}
+
+- (void)startGame { self.playRequested = YES; }
+
+- (void)chooseGame {
+    UIViewController *controller = self.window.rootViewController;
+    if (!controller || controller.presentedViewController) return;
+    // Files coordinates the import and returns a sandboxed copy to the host.
+    UIDocumentPickerViewController *picker =
+        [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeData] asCopy:YES];
+    picker.delegate = self;
+    picker.allowsMultipleSelection = NO;
+    [controller presentViewController:picker animated:YES completion:nil];
+    [picker release];
+}
+
+- (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    (void)controller;
+    NSURL *url = urls.firstObject;
+    if (url.isFileURL) self.pickedPath = url.path;
+}
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     UIView *hit = [super hitTest:point withEvent:event];
     return hit == self ? nil : hit;
@@ -120,7 +186,33 @@ bool touchhle_ios_landing_set(SDL_Window *sdlWindow, const char *text, const cha
         [button addTarget:button action:@selector(openHostSettings)
             forControlEvents:UIControlEventPrimaryActionTriggered];
 
+        overlay.play = launcherButton(@"Play", @"launcher-play");
+        overlay.importGame = launcherButton(@"Import", @"launcher-import");
+        [overlay.play addTarget:overlay action:@selector(startGame)
+            forControlEvents:UIControlEventPrimaryActionTriggered];
+        [overlay.importGame addTarget:overlay action:@selector(chooseGame)
+            forControlEvents:UIControlEventPrimaryActionTriggered];
+        UIButton *options = launcherButton(@"Options", @"launcher-options");
+        options.showsMenuAsPrimaryAction = YES;
+        options.menu = [UIMenu menuWithChildren:@[
+            [UIDeferredMenuElement elementWithUncachedProvider:^(void (^complete)(NSArray<UIMenuElement *> *)) {
+                complete(@[
+                    numberMenu(@"Frame Rate", @"DSHostFrameRateLimit",
+                        @[@"Game Default", @"30 FPS", @"60 FPS", @"70 FPS", @"Unlimited"],
+                        @[@0, @30, @60, @70, @(-1)], 0),
+                    numberMenu(@"Texture Tier on Import", textureTierKey,
+                        @[@"Original", @"2×", @"4×", @"6×"], @[@0, @2, @4, @6], 2),
+                ]);
+            }]
+        ]];
+        UIStackView *actions = [[UIStackView alloc]
+            initWithArrangedSubviews:@[overlay.play, overlay.importGame, options]];
+        actions.translatesAutoresizingMaskIntoConstraints = NO;
+        actions.axis = UILayoutConstraintAxisHorizontal;
+        actions.distribution = UIStackViewDistributionFillEqually;
+        actions.spacing = 8;
         [overlay addSubview:label];
+        [overlay addSubview:actions];
         [overlay addSubview:button];
         // Keep the instructions centered when there is space. Move them up
         // when the footer needs room, including in landscape.
@@ -130,7 +222,10 @@ bool touchhle_ios_landing_set(SDL_Window *sdlWindow, const char *text, const cha
             [label.leadingAnchor constraintEqualToAnchor:overlay.leadingAnchor constant:32],
             [label.trailingAnchor constraintEqualToAnchor:overlay.trailingAnchor constant:-32],
             [label.topAnchor constraintGreaterThanOrEqualToAnchor:overlay.topAnchor constant:12],
-            [label.bottomAnchor constraintLessThanOrEqualToAnchor:button.topAnchor constant:-8],
+            [label.bottomAnchor constraintLessThanOrEqualToAnchor:actions.topAnchor constant:-8],
+            [actions.leadingAnchor constraintEqualToAnchor:overlay.leadingAnchor constant:16],
+            [actions.trailingAnchor constraintEqualToAnchor:overlay.trailingAnchor constant:-16],
+            [actions.bottomAnchor constraintEqualToAnchor:button.topAnchor constant:-8],
             centerMessage,
             [button.centerXAnchor constraintEqualToAnchor:overlay.centerXAnchor],
             [button.leadingAnchor constraintGreaterThanOrEqualToAnchor:overlay.leadingAnchor constant:16],
@@ -141,10 +236,46 @@ bool touchhle_ios_landing_set(SDL_Window *sdlWindow, const char *text, const cha
         objc_setAssociatedObject(window, &hostOverlayKey, overlay, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         attach_overlay(overlay, view);
         [overlay release];
+        [actions release];
         [button release];
         [label release];
     }
     return true;
+}
+
+void touchhle_ios_landing_controls(SDL_Window *window, bool ready, bool importing) {
+    TouchHLEHostOverlay *overlay = host_overlay(touchhle_ios_window(window));
+    overlay.play.enabled = ready && !importing;
+    overlay.importGame.enabled = !importing;
+}
+
+bool touchhle_ios_landing_take_path(SDL_Window *window, char *path, size_t capacity) {
+    TouchHLEHostOverlay *overlay = host_overlay(touchhle_ios_window(window));
+    const char *value = overlay.pickedPath.fileSystemRepresentation;
+    if (!value) return false;
+    size_t bytes = strlen(value) + 1;
+    if (bytes > capacity) return false;
+    memcpy(path, value, bytes);
+    overlay.pickedPath = nil;
+    return true;
+}
+
+bool touchhle_ios_landing_take_play(SDL_Window *window) {
+    TouchHLEHostOverlay *overlay = host_overlay(touchhle_ios_window(window));
+    BOOL requested = overlay.playRequested;
+    overlay.playRequested = NO;
+    return requested;
+}
+
+bool touchhle_ios_landing_take_settings(void) {
+    BOOL dirty = launcherSettingsDirty;
+    launcherSettingsDirty = NO;
+    return dirty;
+}
+
+int32_t touchhle_ios_landing_tier(void) {
+    NSNumber *value = [[NSUserDefaults standardUserDefaults] objectForKey:textureTierKey];
+    return value ? value.intValue : 2;
 }
 
 // SDL 2.26 gives every GL context its own UIKit view. Its MakeCurrent keeps

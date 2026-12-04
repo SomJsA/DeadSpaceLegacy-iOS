@@ -197,6 +197,7 @@ try:
     inbox=docs/'simulator-touch-inbox.txt';inbox.write_text('0 mark\n',encoding='utf-8');log=docs/'host-log.txt'
     dump_dir=docs/'drawable-dumps';dump_dir.mkdir()
     all_dump_dir=docs/'present-dumps';all_dump_dir.mkdir()
+    safe_env['SIMCTL_CHILD_TOUCHHLE_IOS_AUTO_LAUNCH']='1'
     safe_env['SIMCTL_CHILD_TOUCHHLE_DS_CONTROL_INBOX']=str(inbox)
     safe_env['SIMCTL_CHILD_TOUCHHLE_DUMP_FRAMES']=str(dump_dir)
     safe_env['SIMCTL_CHILD_TOUCHHLE_DS_DUMP_FRAMES']=str(all_dump_dir)

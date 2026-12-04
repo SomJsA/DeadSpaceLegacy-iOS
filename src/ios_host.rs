@@ -91,14 +91,16 @@ unsafe extern "C" fn run_core(_: i32, _: *mut *mut c_char) -> i32 {
             .ok_or("iOS host resource directory is missing after SDL launch")?;
         std::env::set_current_dir(&resources).map_err(|e| e.to_string())?;
         eprintln!("[IOSHost] resource directory restored after SDL UIKit bootstrap");
-        let game = docs.join("DeadSpace.ipa");
-        let mut args = vec!["DSNoJITHost".to_owned()];
-        if game.is_file() {
-            eprintln!("[IOSHost] attempting original guest {}", game.display());
-            args.push(game.to_string_lossy().into_owned());
-        } else {
-            eprintln!("[IOSHost] original guest absent; showing mobile setup screen");
-            return touchHLE::show_ios_landing("Dead Space No-JIT Host 0.4.2\n\nAndroid mobile baseline\n\nCopy the unchanged DeadSpace.ipa to this app\'s Documents folder, then reopen.\n\nTouch controls only. No game is bundled.");
+        let Some(game) = touchHLE::show_ios_launcher(&docs)? else {
+            return Ok(());
+        };
+        eprintln!("[IOSHost] attempting original guest {}", game.ipa.display());
+        let mut args = vec![
+            "DSNoJITHost".to_owned(),
+            game.ipa.to_string_lossy().into_owned(),
+        ];
+        if let Some(textures) = game.textures {
+            std::env::set_var("TOUCHHLE_DS_TEX_OVERRIDE", textures);
         }
         args.push("--gles1=gles1_native".to_owned());
         if let Some(argument) = touchHLE::current_ios_fps_limit_argument() {

@@ -83,6 +83,7 @@ pub fn main() {
     std::fs::write(out_dir.join("dynarmic_license.txt"), dynarmic_summary).unwrap();
 
     if std::env::var("CARGO_CFG_TARGET_OS").unwrap() == "ios" {
+        println!("cargo:rustc-link-lib=framework=UniformTypeIdentifiers");
         cc::Build::new().file("src/ios_sdl_bridge.c").file("src/ios_landing_bridge.m").include("vendor/rust-sdl2/sdl2-sys/SDL/include").compile("touchhle_ios_sdl_bridge");
         rerun_if_changed(&package_root.join("src/ios_sdl_bridge.c"));
         rerun_if_changed(&package_root.join("src/ios_landing_bridge.m"));

@@ -74,9 +74,11 @@ mod ios_sdl;
 #[cfg(target_os = "ios")]
 mod ios_landing;
 #[cfg(target_os = "ios")]
+mod ios_launcher_storage;
+#[cfg(target_os = "ios")]
 mod ios_settings;
 #[cfg(target_os = "ios")]
-pub use ios_landing::show as show_ios_landing;
+pub use ios_landing::show as show_ios_launcher;
 #[cfg(target_os = "ios")]
 pub use ios_settings::current_ios_fps_limit_argument;
 
