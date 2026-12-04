@@ -87,6 +87,39 @@ pub use touchHLE_gl_bindings::gles11 as gles11_raw;
 pub use touchHLE_gl_bindings::gles2 as gles2_raw;
 pub use touchHLE_gl_bindings::gles30 as gles30_raw;
 
+// UIKit SDL resolves native ES entry points from the process via dlsym.
+// Switching EAGL contexts still changes driver state, but the entry point
+// addresses are shared across that process. Capability checks stay per context.
+fn load_native_gles11(load: impl FnMut(&'static str) -> *const std::ffi::c_void) {
+    #[cfg(target_os = "ios")]
+    {
+        static LOAD: std::sync::Once = std::sync::Once::new();
+        LOAD.call_once(|| gles11_raw::load_with(load));
+    }
+    #[cfg(not(target_os = "ios"))]
+    gles11_raw::load_with(load);
+}
+
+fn load_native_gles2(load: impl FnMut(&'static str) -> *const std::ffi::c_void) {
+    #[cfg(target_os = "ios")]
+    {
+        static LOAD: std::sync::Once = std::sync::Once::new();
+        LOAD.call_once(|| gles2_raw::load_with(load));
+    }
+    #[cfg(not(target_os = "ios"))]
+    gles2_raw::load_with(load);
+}
+
+fn load_native_gles3(load: impl FnMut(&'static str) -> *const std::ffi::c_void) {
+    #[cfg(target_os = "ios")]
+    {
+        static LOAD: std::sync::Once = std::sync::Once::new();
+        LOAD.call_once(|| gles30_raw::load_with(load));
+    }
+    #[cfg(not(target_os = "ios"))]
+    gles30_raw::load_with(load);
+}
+
 use crate::environment::Environment;
 use gles1_native::GLES1NativeContext;
 use gles1_on_gl2::GLES1OnGL2Context;

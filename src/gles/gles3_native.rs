@@ -77,9 +77,9 @@ impl GLESContext for GLES3NativeContext {
         // three is harmless and keeps the legacy ES 1.1 / ES 2.0 helpers
         // working when this backend is selected for
         // `kEAGLRenderingAPIOpenGLES3`.
-        gles30::load_with(|s| window.gl_get_proc_address(s));
+        super::load_native_gles3(|s| window.gl_get_proc_address(s));
         super::gles2_raw::load_with(|s| window.gl_get_proc_address(s));
-        gles11::load_with(|s| window.gl_get_proc_address(s));
+        super::load_native_gles11(|s| window.gl_get_proc_address(s));
         self.is_loaded = true;
         if !self.pvrtc_native_checked {
             self.pvrtc_native = unsafe { detect_pvrtc_support() };
@@ -103,9 +103,9 @@ impl GLESContext for GLES3NativeContext {
             });
         }
         make_current_fn(&self.gl_ctx);
-        gles30::load_with(&mut *loader_fn);
+        super::load_native_gles3(&mut *loader_fn);
         super::gles2_raw::load_with(&mut *loader_fn);
-        gles11::load_with(&mut *loader_fn);
+        super::load_native_gles11(&mut *loader_fn);
         self.is_loaded = true;
         if !self.pvrtc_native_checked {
             self.pvrtc_native = detect_pvrtc_support();

@@ -209,7 +209,7 @@ impl GLESContext for GLES1NativeContext {
         unsafe {
             window.make_gl_context_current(&self.gl_ctx);
         }
-        gles11::load_with(|s| window.gl_get_proc_address(s));
+        super::load_native_gles11(|s| window.gl_get_proc_address(s));
         self.is_loaded = true;
         unsafe {
             self.init_palette();
@@ -261,7 +261,7 @@ impl GLESContext for GLES1NativeContext {
         }
 
         make_current_fn(&self.gl_ctx);
-        gles11::load_with(loader_fn);
+        super::load_native_gles11(loader_fn);
         self.is_loaded = true;
         self.init_palette();
         if !self.pvrtc_native_checked {

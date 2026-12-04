@@ -25,10 +25,17 @@ int touchhle_ios_swap_window(SDL_Window *window) {
     if (drawable_info(window, &info) != 0) return -1;
     typedef void (*GetInteger)(unsigned int, int *);
     typedef void (*BindRenderbuffer)(unsigned int, unsigned int);
-    GetInteger get_integer = (GetInteger)SDL_GL_GetProcAddress("glGetIntegerv");
-    BindRenderbuffer bind_renderbuffer = (BindRenderbuffer)SDL_GL_GetProcAddress("glBindRenderbufferOES");
-    if (!bind_renderbuffer)
-        bind_renderbuffer = (BindRenderbuffer)SDL_GL_GetProcAddress("glBindRenderbuffer");
+    /* UIKit owns this view on the app thread. Its GL entry point addresses
+       are process-wide, including when SDL switches the current EAGL profile. */
+    static GetInteger get_integer;
+    static BindRenderbuffer bind_renderbuffer;
+    if (!get_integer)
+        get_integer = (GetInteger)SDL_GL_GetProcAddress("glGetIntegerv");
+    if (!bind_renderbuffer) {
+        bind_renderbuffer = (BindRenderbuffer)SDL_GL_GetProcAddress("glBindRenderbufferOES");
+        if (!bind_renderbuffer)
+            bind_renderbuffer = (BindRenderbuffer)SDL_GL_GetProcAddress("glBindRenderbuffer");
+    }
     if (!get_integer || !bind_renderbuffer)
         return SDL_SetError("UIKit renderbuffer functions unavailable");
     int old_renderbuffer = 0;

@@ -68,11 +68,11 @@ impl GLESContext for GLES2NativeContext {
         unsafe {
             window.make_gl_context_current(&self.gl_ctx);
         }
-        gles2::load_with(|s| window.gl_get_proc_address(s));
+        super::load_native_gles2(|s| window.gl_get_proc_address(s));
         // Some symbols (e.g. glGetString) are technically also part of ES 1.1
         // and are referenced via gles11:: in the surrounding code; load those
         // too so the existing helpers continue to work.
-        gles11::load_with(|s| window.gl_get_proc_address(s));
+        super::load_native_gles11(|s| window.gl_get_proc_address(s));
         self.is_loaded = true;
         if !self.pvrtc_native_checked {
             self.pvrtc_native = unsafe { detect_pvrtc_support() };
@@ -99,8 +99,8 @@ impl GLESContext for GLES2NativeContext {
             });
         }
         make_current_fn(&self.gl_ctx);
-        gles2::load_with(&mut *loader_fn);
-        gles11::load_with(&mut *loader_fn);
+        super::load_native_gles2(&mut *loader_fn);
+        super::load_native_gles11(&mut *loader_fn);
         self.is_loaded = true;
         if !self.pvrtc_native_checked {
             self.pvrtc_native = detect_pvrtc_support();
