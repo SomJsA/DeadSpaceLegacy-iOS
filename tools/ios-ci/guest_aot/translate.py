@@ -76,8 +76,9 @@ def load_input(manifest: Path, fixture=False, dependency=None):
 
 
 class Compiler:
-    def __init__(self, image, binary):
+    def __init__(self, image, binary, page_shift=PAGE_SHIFT):
         self.image = image
+        self.page_shift = page_shift
         self.binary = binary
         self.sections = [
             Section(part["name"], part["vm_address"], part["file_offset"], part["size"])
@@ -301,7 +302,7 @@ class Compiler:
             linear = (instruction.insn_name() not in BRANCHES | {"svc"}
                       and capstone.CS_GRP_JUMP not in instruction.groups
                       and a.ARM_REG_PC not in instruction.regs_access()[1])
-            self.instructions[pc >> PAGE_SHIFT].append(Instruction(
+            self.instructions[pc >> self.page_shift].append(Instruction(
                 key, raw, instruction.size, instruction.mnemonic, condition, linear,
                 None if status is None else tuple(status),
             ))
@@ -379,7 +380,7 @@ def write_source(path, text):
         output.write(text)
 
 
-def render_pages(instructions, output, digest, base, linear=False):
+def render_pages(instructions, output, digest, base, linear=False, page_shift=PAGE_SHIFT):
     output.mkdir(parents=True, exist_ok=True)
     numbers = sorted(instructions)
     page_files = []
@@ -428,7 +429,7 @@ def render_pages(instructions, output, digest, base, linear=False):
     lines += ["", "uint32_t ds_aot_dispatch(DSAotFrame *s, uint32_t address) {",
               "    if (!s->ticks_left) return DS_AOT_CONTINUE;",
               "    if (address != (s->regs[15] | ((s->cpsr >> 5) & 1))) return DS_AOT_MISSING_PC;",
-              f"    switch (address >> {PAGE_SHIFT}) {{"]
+              f"    switch (address >> {page_shift}) {{"]
     lines += [f"    case {i}: return ds_aot_page_{i}(s, address);" for i in numbers]
     lines += ["    default: return DS_AOT_MISSING_PC;", "    }", "}", ""]
     write_source(output / "dispatch.c", "\n".join(lines))
@@ -487,11 +488,11 @@ def validate_observed_roots(compiler, roots, name):
 
 
 def compile_manifest(manifest, output, seeds=(), whole=False, limit=None, fixture=False,
-                     dylibs=None, linear=False, observed_seeds=None, exclusive=False):
+                     dylibs=None, linear=False, observed_seeds=None, exclusive=False, page_shift=PAGE_SHIFT):
     image, binary, digest = load_input(manifest, fixture=fixture)
     entry = image["entry"]["address"] | int(image["entry"]["isa"] == "thumb")
     roots = roots_for(image, entry, seeds, whole)
-    compiler = Compiler(image, binary)
+    compiler = Compiler(image, binary, page_shift=page_shift)
     observed, observed_digest = read_observed_roots(observed_seeds)
     used = validate_observed_roots(compiler, observed.pop("Dead Space", ()), "Dead Space")
     report = compiler.recover(roots, limit=limit, observed=used, exclusive=exclusive)
@@ -514,7 +515,7 @@ def compile_manifest(manifest, output, seeds=(), whole=False, limit=None, fixtur
             dependency_image, code, code_digest = load_input(
                 dependency_manifest, dependency=dependency,
             )
-            dep = Compiler(dependency_image, code)
+            dep = Compiler(dependency_image, code, page_shift=page_shift)
             dep_roots = roots_for(dependency_image, None, (), True)
             if not dep_roots:
                 raise ValueError(f"dependency has no verified code starts: {name}")
@@ -526,9 +527,9 @@ def compile_manifest(manifest, output, seeds=(), whole=False, limit=None, fixtur
                 "sha256": code_digest,
             })
         report["dependency_coverage"] = dep_reports
-    files = render_pages(instructions, output, digest, image["load_address"], linear=linear)
+    files = render_pages(instructions, output, digest, image["load_address"], linear=linear, page_shift=page_shift)
     report.update({"guest_sha256": digest, "entry": entry, "whole_input": whole,
-                   "root_count": len(roots), "capstone": capstone.__version__,
+                   "root_count": len(roots), "capstone": capstone.__version__, "page_shift": page_shift,
                    "instruction_budget": limit, "generated_sources": files,
                    "dependency_images": dep_metadata, "abi": 2 if linear else 1,
                    "observed_seed_sha256": observed_digest, "exclusive_monitor": exclusive,
@@ -552,6 +553,8 @@ def main():
                         help="admit observed PC roots after checking the image and ISA mode")
     parser.add_argument("--exclusive", action="store_true",
                         help="compile exclusive operations for the native guest monitor")
+    parser.add_argument("--page-shift", choices=(9, 10, 11, 12), type=int, default=PAGE_SHIFT,
+                        help="guest address bits per native dispatch function")
     parser.add_argument("--linear", action="store_true",
                         help="emit ABI v2 straight-line paths within the runtime hook boundary")
     args = parser.parse_args()
@@ -563,7 +566,7 @@ def main():
         report = compile_manifest(
             args.input, args.output, args.seed, args.all_symbols, args.limit,
             dylibs=args.dylibs, linear=args.linear, observed_seeds=args.observed_seeds,
-            exclusive=args.exclusive,
+            exclusive=args.exclusive, page_shift=args.page_shift,
         )
         print(json.dumps({field: report[field] for field in
                           ("guest_sha256", "entry", "coverage", "unresolved", "pending_targets")}))

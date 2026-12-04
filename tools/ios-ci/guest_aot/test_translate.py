@@ -62,6 +62,11 @@ ASSEMBLY = """
     nop
     strd    r0, r0, [r3]
     bx      r5
+.org 1020
+.arm
+    mov r0, #17
+    mov r1, #23
+    bx  r5
 """
 
 READ = ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32,
@@ -122,6 +127,7 @@ def main():
     parser.add_argument("--abi-dir", type=Path, required=True)
     parser.add_argument("--linear", action="store_true")
     parser.add_argument("--exclusive", action="store_true")
+    parser.add_argument("--page-shift", type=int, choices=(10, 12), default=12)
     args = parser.parse_args()
 
     root = Path(__file__).resolve().parent
@@ -142,7 +148,7 @@ def main():
                       "load_address": 0x1000,
                       "executable_sections": [{"name": "__text", "vm_address": 0x1000,
                                                "file_offset": 0, "size": len(source)}],
-                      "function_starts": [0x1000, 0x1040, 0x1081, 0x1093, 0x1101, 0x1141, 0x1180, 0x11C1],
+                      "function_starts": [0x1000, 0x1040, 0x1081, 0x1093, 0x1101, 0x1141, 0x1180, 0x11C1, 0x13FC],
                       "isa_hints": [{"address": 0x1000, "modes": ["arm"]},
                                     {"address": 0x1040, "modes": ["arm"]},
                                     {"address": 0x1080, "modes": ["thumb"]},
@@ -150,12 +156,13 @@ def main():
                                     {"address": 0x1100, "modes": ["thumb"]},
                                     {"address": 0x1140, "modes": ["thumb"]},
                                     {"address": 0x1180, "modes": ["arm"]},
-                                    {"address": 0x11C0, "modes": ["thumb"]}]}
+                                    {"address": 0x11C0, "modes": ["thumb"]},
+                                    {"address": 0x13FC, "modes": ["arm"]}]}
         }))
         generated = work / "generated"
         report = compile_manifest(
             manifest, generated, whole=True, fixture=True, linear=args.linear,
-            exclusive=args.exclusive,
+            exclusive=args.exclusive, page_shift=args.page_shift,
         )
         common = [args.clang, "-O2", "-ffreestanding", "-ffp-contract=off", "-Werror", "-Wall",
                   "-I", root, "-I", args.abi_dir]
@@ -299,6 +306,18 @@ def main():
             assert frame.regs[15] == 0x1040 and frame.ticks_left == 4
             assert frame.regs[0] == 0xAB12CD34 and frame.cpsr == 0x80000000
             assert memory[64:72] == bytes.fromhex("34cd12ab34cd12ab")
+            if args.linear:
+                frame.regs[15] = 0x13FC
+                frame.cpsr = 0
+                frame.regs[1] = 0
+                frame.ticks_left = 8
+                assert step() == 0
+                if args.page_shift == 10:
+                    assert frame.regs[15] == 0x1400 and frame.ticks_left == 7
+                    assert frame.regs[1] == 0
+                    assert step() == 0
+                assert frame.regs[15] == 0x1040 and frame.ticks_left == 5
+                assert frame.regs[0] == 17 and frame.regs[1] == 23
             frame.regs[15] = 0x800000
             snapshot = bytes(frame)
             assert step() == 4 and bytes(frame) == snapshot
