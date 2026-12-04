@@ -329,6 +329,7 @@ pub(super) struct AotCpu {
     reservation: Option<(u32, u32)>,
     profile: Option<Box<AotProfile>>,
     direct_reads: bool,
+    cache_boundaries: bool,
 }
 
 impl AotCpu {
@@ -360,6 +361,8 @@ impl AotCpu {
                     ..AotProfile::default()
                 })
             }),
+            cache_boundaries: std::env::var("TOUCHHLE_DS_AOT_BOUNDARY_CACHE").as_deref()
+                == Ok("1"),
         }
     }
 
@@ -449,6 +452,8 @@ impl AotCpu {
             stop_before_pc: u32::MAX,
         };
 
+        let cache_boundaries = self.cache_boundaries && self.abi_version == BLOCK_ABI_VERSION;
+        let mut checked_guest_span: Option<(u32, u32)> = None;
         let result = loop {
             if frame.ticks_left == 0 {
                 break CpuState::Normal;
@@ -460,51 +465,62 @@ impl AotCpu {
                 break fault(pc, thumb, None, "misaligned entry address");
             }
             let key = pc | u32::from(thumb);
-            if let Some(thunk) = host_thunk(mem, key) {
-                let before = frame.ticks_left;
-                let state = run_host_thunk(&mut frame, mem, pc, thumb, thunk);
-                if COUNT {
-                    self.profile.as_mut().unwrap().counters.linker_ticks +=
-                        before - frame.ticks_left;
-                }
-                match state {
-                    CpuState::Normal => continue,
-                    exit => break exit,
-                }
-            }
-            if !thumb {
-                if let Some(&instruction) = self.arm_patches.get(&pc) {
-                    if read_word(mem, pc) != Some(instruction) {
-                        break fault(pc, false, read_word(mem, pc), "host ARM patch differs");
-                    }
-                    frame.regs[Cpu::PC] = pc.wrapping_add(4);
-                    frame.ticks_left -= 1;
+            if let Some((_, stop)) = checked_guest_span.filter(|&(start_key, stop)| {
+                pc < stop && (pc > (start_key & !1) || key == start_key)
+            }) {
+                frame.stop_before_pc = stop;
+            } else {
+                if let Some(thunk) = host_thunk(mem, key) {
+                    let before = frame.ticks_left;
+                    let state = run_host_thunk(&mut frame, mem, pc, thumb, thunk);
                     if COUNT {
-                        self.profile.as_mut().unwrap().counters.patch_ticks += 1;
+                        self.profile.as_mut().unwrap().counters.linker_ticks +=
+                            before - frame.ticks_left;
                     }
-                    if instruction == ARM_BKPT {
-                        break CpuState::Error(CpuError::Breakpoint);
+                    match state {
+                        CpuState::Normal => continue,
+                        exit => break exit,
                     }
-                    continue;
+                }
+                if !thumb {
+                    if let Some(&instruction) = self.arm_patches.get(&pc) {
+                        if read_word(mem, pc) != Some(instruction) {
+                            break fault(pc, false, read_word(mem, pc), "host ARM patch differs");
+                        }
+                        frame.regs[Cpu::PC] = pc.wrapping_add(4);
+                        frame.ticks_left -= 1;
+                        if COUNT {
+                            self.profile.as_mut().unwrap().counters.patch_ticks += 1;
+                        }
+                        if instruction == ARM_BKPT {
+                            break CpuState::Error(CpuError::Breakpoint);
+                        }
+                        continue;
+                    }
+                }
+                if self.abi_version == BLOCK_ABI_VERSION {
+                    // Only this exact key was checked at the lower address.
+                    // Both ISA modes are known clear strictly inside the span.
+                    // Dyld and patch registrations cannot change during this
+                    // invocation, which ends before guest HLE runs.
+                    let patch = self
+                        .arm_patches
+                        .range((Excluded(pc), Unbounded))
+                        .next()
+                        .map(|(&address, _)| address);
+                    frame.stop_before_pc = patch
+                        .into_iter()
+                        .chain(next_host_boundary(pc))
+                        .min()
+                        .unwrap_or(u32::MAX);
+                    if cache_boundaries {
+                        checked_guest_span = Some((key, frame.stop_before_pc));
+                    }
                 }
             }
             let before = frame.ticks_left;
             frame.svc_number = 0;
             frame.fault_encoding = 0;
-            if self.abi_version == BLOCK_ABI_VERSION {
-                // The next address is exclusive. Conservatively consider
-                // both ARM and Thumb boundaries when computing this limit.
-                let patch = self
-                    .arm_patches
-                    .range((Excluded(pc), Unbounded))
-                    .next()
-                    .map(|(&address, _)| address);
-                frame.stop_before_pc = patch
-                    .into_iter()
-                    .chain(next_host_boundary(pc))
-                    .min()
-                    .unwrap_or(u32::MAX);
-            }
             // A fresh pointer borrow covers only the synchronous native call.
             // The callbacks finish before the Rust dispatch loop reuses Mem.
             let bridge = MemoryBridge {
@@ -1435,6 +1451,7 @@ mod tests {
     fn block_dispatch_yields_at_registered_arm_patch() {
         let mut cpu = AotCpu::new(false);
         cpu.abi_version = BLOCK_ABI_VERSION;
+        cpu.cache_boundaries = true;
         let mut mem = Mem::new();
         cpu.context.regs[Cpu::PC] = 0x1000;
         cpu.note_host_arm_patch(0x1004, ARM_NOP);
@@ -1460,6 +1477,7 @@ mod tests {
     fn block_dispatch_yields_before_dyld_and_respects_single_step() {
         let mut cpu = AotCpu::new(false);
         cpu.abi_version = BLOCK_ABI_VERSION;
+        cpu.cache_boundaries = true;
         let mut mem = Mem::new();
         cpu.context.regs[Cpu::PC] = 0x1000;
         let thunk = |_: &Mem, key| (key == 0x1004).then_some(HostThunk::Service(17));
@@ -1531,6 +1549,77 @@ mod tests {
         assert_eq!(cpu.context.regs[0], 112);
         assert_eq!(cpu.context.regs[Cpu::PC], 0x1004);
         assert_eq!(budget, 0);
+    }
+
+    #[test]
+    fn checked_native_span_reuses_only_the_gap_until_the_next_invocation() {
+        use std::cell::Cell;
+        let mut cpu = AotCpu::new(false);
+        cpu.abi_version = BLOCK_ABI_VERSION;
+        cpu.cache_boundaries = true;
+        cpu.context.regs[Cpu::PC] = 0x1000;
+        let seen_pc = Cell::new(0);
+        let mut mem = Mem::new();
+        let mut budget = 5;
+        assert_eq!(
+            cpu.run_with::<false, false>(
+                &mut mem,
+                Some(&mut budget),
+                |_, _| {
+                    seen_pc.set(seen_pc.get() + 1);
+                    None
+                },
+                |_| Some(0x2000),
+                block_fixture
+            ),
+            CpuState::Normal
+        );
+        assert_eq!((seen_pc.get(), cpu.context.regs[0], budget), (1, 112, 0));
+        cpu.context.regs[Cpu::PC] = 0x1000;
+        // A new registration can appear between invocations, even at the
+        // same translated entry. Its byte validation must run on return.
+        assert!(matches!(
+            cpu.run_with::<false, false>(
+                &mut mem,
+                None,
+                |_, key| (key == 0x1000).then_some(HostThunk::Corrupt(Some(0))),
+                |_| Some(0x2000),
+                block_fixture
+            ),
+            CpuState::Error(CpuError::AotStrictFault {
+                pc: 0x1000,
+                reason: "registered linker thunk differs",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn checked_native_span_does_not_cover_other_mode_at_lower_entry() {
+        unsafe extern "C" fn exchange_mode(frame: *mut Frame, _: u32) -> u32 {
+            let frame = unsafe { &mut *frame };
+            frame.cpsr |= Cpu::CPSR_THUMB;
+            frame.ticks_left -= 1;
+            CONTINUE
+        }
+
+        let mut cpu = AotCpu::new(false);
+        cpu.abi_version = BLOCK_ABI_VERSION;
+        cpu.cache_boundaries = true;
+        cpu.context.regs[Cpu::PC] = 0x1000;
+        let mut mem = Mem::new();
+        let mut ticks = 3;
+        assert_eq!(
+            cpu.run_with::<false, false>(
+                &mut mem,
+                Some(&mut ticks),
+                |_, key| (key == 0x1001).then_some(HostThunk::Service(17)),
+                |_| Some(0x2000),
+                exchange_mode
+            ),
+            CpuState::Svc(17)
+        );
+        assert_eq!((cpu.context.regs[Cpu::PC], ticks), (0x1004, 1));
     }
 
     #[test]
