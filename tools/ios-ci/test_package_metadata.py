@@ -70,8 +70,8 @@ class HostSettingsTest(unittest.TestCase):
         specifier, = plistlib.loads((IOS_CI / SETTINGS_PLIST).read_bytes())['PreferenceSpecifiers']
         self.assertEqual(specifier['Type'], 'PSMultiValueSpecifier')
         self.assertEqual(specifier['Key'], 'DSHostFrameRateLimit')
-        self.assertEqual(specifier['DefaultValue'], 0)
-        self.assertEqual(specifier['Values'], [0, 30, 60, 70, -1])
+        self.assertEqual(specifier['DefaultValue'], -1)
+        self.assertEqual(specifier['Values'], [-1, 0, 30, 60, 70])
         self.assertEqual(len(specifier['Titles']), len(specifier['Values']))
 
     def test_package_copies_settings_into_both_app_families(self):

@@ -47,6 +47,8 @@ bool touchhle_ios_advanced_lighting_preference(void) {
 int32_t touchhle_ios_fps_limit_preference(void) {
     @autoreleasepool {
         id preference = [[NSUserDefaults standardUserDefaults] objectForKey:@"DSHostFrameRateLimit"];
+        if (preference == nil)
+            return -1;
         if (![preference isKindOfClass:[NSNumber class]])
             return 0;
         // Keep unexpected values from being truncated into a valid setting.
@@ -357,8 +359,8 @@ bool touchhle_ios_landing_set(SDL_Window *sdlWindow, const char *text, const cha
             [UIDeferredMenuElement elementWithUncachedProvider:^(void (^complete)(NSArray<UIMenuElement *> *)) {
                 NSMutableArray<UIMenuElement *> *items = [NSMutableArray arrayWithArray:@[
                     numberMenu(@"Frame Rate", @"DSHostFrameRateLimit",
-                        @[@"Game Default", @"30 FPS", @"60 FPS", @"70 FPS", @"Unlimited"],
-                        @[@0, @30, @60, @70, @(-1)], 0),
+                        @[@"Unlimited", @"Game Options", @"30 FPS", @"60 FPS", @"70 FPS"],
+                        @[@(-1), @0, @30, @60, @70], -1),
                     numberMenu(@"Advanced Lighting", nativeEffectsKey,
                         @[@"On (4S device profile)", @"Off (3GS device profile)"],
                         @[@1, @0], 1),
@@ -575,7 +577,7 @@ int32_t touchhle_ios_coordinate_folder(void *handle, bool writing, void *context
 
 void touchhle_ios_get_portable_preferences(TouchHLEPortablePreferences *out) {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    NSInteger fps = [defaults integerForKey:@"DSHostFrameRateLimit"];
+    NSInteger fps = touchhle_ios_fps_limit_preference();
     NSInteger tier = touchhle_ios_landing_tier();
     out->fps = (fps == -1 || fps == 30 || fps == 60 || fps == 70) ? (int32_t)fps : 0;
     out->tier = (tier == 0 || tier == 4 || tier == 6) ? (int32_t)tier : 2;
