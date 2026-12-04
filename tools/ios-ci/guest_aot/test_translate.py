@@ -39,6 +39,11 @@ ASSEMBLY = """
 .org 146
     ldr     r1, [r3]
     bx      r5
+.org 256
+    cmp     r2, #7
+    it      eq
+    moveq   r2, #42
+    bx      r5
 """
 
 READ = ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32,
@@ -88,11 +93,12 @@ def main():
                       "load_address": 0x1000,
                       "executable_sections": [{"name": "__text", "vm_address": 0x1000,
                                                "file_offset": 0, "size": len(source)}],
-                      "function_starts": [0x1000, 0x1040, 0x1081, 0x1093],
+                      "function_starts": [0x1000, 0x1040, 0x1081, 0x1093, 0x1101],
                       "isa_hints": [{"address": 0x1000, "modes": ["arm"]},
                                     {"address": 0x1040, "modes": ["arm"]},
                                     {"address": 0x1080, "modes": ["thumb"]},
-                                    {"address": 0x1092, "modes": ["thumb"]}]}
+                                    {"address": 0x1092, "modes": ["thumb"]},
+                                    {"address": 0x1100, "modes": ["thumb"]}]}
         }))
         generated = work / "generated"
         report = compile_manifest(manifest, generated, whole=True, fixture=True, linear=args.linear)
@@ -189,6 +195,14 @@ def main():
             frame.cpsr |= 32
             frame.regs[3] = len(memory)
             assert step() == 2 and frame.regs[15] == 0x1092
+            frame.regs[15] = 0x1100
+            frame.cpsr = 32
+            frame.regs[2] = 3
+            frame.ticks_left = 9
+            for _ in range(1 if args.linear else 4):
+                assert step() == 0
+            assert frame.regs[15] == 0x1040 and frame.regs[2] == 3
+            assert frame.ticks_left == 5 and not (frame.cpsr & 32)
             frame.regs[15] = 0x800000
             snapshot = bytes(frame)
             assert step() == 4 and bytes(frame) == snapshot

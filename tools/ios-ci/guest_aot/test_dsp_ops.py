@@ -18,6 +18,10 @@ from dsp_ops import lower
 # Destination aliases a product input, an accumulator, or a rotated source
 # in several fixtures. Each fixture runs independently on the same inputs.
 CASES = (
+    ("smulbb", (1, 0, 1), 0),
+    ("smulbt", (2, 0, 1), 0),
+    ("smultb", (0, 1, 0), 0),
+    ("smultt", (2, 2, 2), 0),
     ("smmul", (0, 0, 1), 0),
     ("smmulr", (1, 0, 1), 0),
     ("smmla", (2, 0, 1, 2), 0),
@@ -68,6 +72,11 @@ def signed(value, width):
 
 
 def reference(mnemonic, registers, rotation, values):
+    if mnemonic in {"smulbb", "smulbt", "smultb", "smultt"}:
+        left, right = registers[1:]
+        left_value = (values[left] >> (16 if mnemonic[-2] == "t" else 0)) & 0xFFFF
+        right_value = (values[right] >> (16 if mnemonic[-1] == "t" else 0)) & 0xFFFF
+        return (signed(left_value, 16) * signed(right_value, 16)) & MASK32
     if mnemonic.startswith(("smmul", "smmla", "smmls")):
         left, right, *accumulator = registers[1:]
         product = signed(values[left], 32) * signed(values[right], 32)

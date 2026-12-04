@@ -291,7 +291,10 @@ class Compiler:
                 if key in observed_keys:
                     self.covered["observed_roots_lowered"] += 1
 
-            condition = 14 if instruction.cc in {0, a.ARM_CC_AL} else instruction.cc - 1
+            # Capstone reports the predicate that IT writes, not a
+            # predicate governing whether the IT instruction itself executes.
+            unconditional = instruction.id == a.ARM_INS_IT or instruction.cc in {0, a.ARM_CC_AL}
+            condition = 14 if unconditional else instruction.cc - 1
             linear = (instruction.insn_name() not in BRANCHES | {"svc"}
                       and capstone.CS_GRP_JUMP not in instruction.groups
                       and a.ARM_REG_PC not in instruction.regs_access()[1])
