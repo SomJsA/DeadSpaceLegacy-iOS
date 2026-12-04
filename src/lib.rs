@@ -382,6 +382,14 @@ pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
 
     let app_id = bundle.bundle_identifier();
 
+    #[cfg(target_os = "ios")]
+    if app_id == "com.ea.deadspace.bv"
+        && bundle.bundle_version() == "1.3.34"
+        && std::env::var_os("TOUCHHLE_DS_ES2_FOG_FIX").is_none()
+    {
+        std::env::set_var("TOUCHHLE_DS_ES2_FOG_FIX", "1");
+    }
+
     // Android cannot rely on the desktop wrapper's environment. Apply the
     // validated Dead Space defaults here while leaving every value overridable
     // by the launcher.
@@ -646,6 +654,7 @@ pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
     for key in [
         "TOUCHHLE_DS_NATIVE_EFFECTS",
         "TOUCHHLE_DS_ES2_PROJ_FIX",
+        "TOUCHHLE_DS_ES2_FOG_FIX",
         "TOUCHHLE_DS_NATIVE_DEPTH24",
         "TOUCHHLE_DS_DEPTH_LEQUAL_HASH",
         "TOUCHHLE_DS_DEPTH_LEQUAL_NOWRITE",

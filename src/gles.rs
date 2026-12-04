@@ -77,6 +77,8 @@ pub mod gles3_on_gl3;
 mod gles_generic;
 pub mod present;
 pub(crate) mod ds_color_probe;
+#[cfg(any(target_os = "ios", test))]
+mod ds_native_fog;
 mod util;
 pub(crate) use util::{ds_ambient_dim_scale, ds_dim_ambient_rgba8, try_decode_pvrtc};
 use touchHLE_gl_bindings::gl21compat as gl21compat_raw;

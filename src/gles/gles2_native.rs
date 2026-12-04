@@ -405,6 +405,37 @@ pub struct GLES2Native<'gl_ctx> {
     texture_lod_ext_supported: bool,
 }
 
+const DEPTH_COMPONENT24_OES: GLenum = 0x81a6;
+
+fn ios_depth24_requested(target: GLenum, format: GLenum, width: GLsizei, height: GLsizei) -> bool {
+    cfg!(target_os = "ios")
+        && target == gles2::RENDERBUFFER
+        && format == gles2::DEPTH_COMPONENT16
+        && width > 0
+        && height > 0
+        && std::env::var("TOUCHHLE_DS_NATIVE_DEPTH24").as_deref() == Ok("1")
+        && unsafe {
+            let extensions = gles2::GetString(gles2::EXTENSIONS);
+            !extensions.is_null()
+                && CStr::from_ptr(extensions.cast())
+                    .to_bytes()
+                    .split(|byte| byte.is_ascii_whitespace())
+                    .any(|extension| extension == b"GL_OES_depth24")
+        }
+}
+
+unsafe fn ios_renderbuffer_has_depth24(target: GLenum, width: GLsizei, height: GLsizei) -> bool {
+    let mut bits = 0;
+    gles2::GetRenderbufferParameteriv(target, gles2::RENDERBUFFER_DEPTH_SIZE, &mut bits);
+    if bits >= 24 {
+        log_once!("[DSnativeDepth ES2] guest D16 promoted to D24: {width}x{height} actual_bits={bits}");
+        true
+    } else {
+        log_once!("[DSnativeDepth ES2] D24 unavailable (bits={bits}); retaining D16");
+        false
+    }
+}
+
 impl<'gl_ctx> GLES2Native<'gl_ctx> {
     /// Build a thin view of the currently-current native ES 2.0 context.
     ///
@@ -953,6 +984,12 @@ impl GLES for GLES2Native<'_> {
         width: GLsizei,
         height: GLsizei,
     ) {
+        if ios_depth24_requested(target, internalformat, width, height) {
+            gles2::RenderbufferStorage(target, DEPTH_COMPONENT24_OES, width, height);
+            if ios_renderbuffer_has_depth24(target, width, height) {
+                return;
+            }
+        }
         gles2::RenderbufferStorage(target, internalformat, width, height)
     }
     // GL_APPLE_framebuffer_multisample
@@ -976,6 +1013,18 @@ impl GLES for GLES2Native<'_> {
         height: GLsizei,
     ) {
         if gles2::RenderbufferStorageMultisampleAPPLE::is_loaded() {
+            if ios_depth24_requested(target, internalformat, width, height) {
+                gles2::RenderbufferStorageMultisampleAPPLE(
+                    target,
+                    samples,
+                    DEPTH_COMPONENT24_OES,
+                    width,
+                    height,
+                );
+                if ios_renderbuffer_has_depth24(target, width, height) {
+                    return;
+                }
+            }
             gles2::RenderbufferStorageMultisampleAPPLE(
                 target,
                 samples,
@@ -988,7 +1037,7 @@ impl GLES for GLES2Native<'_> {
                 "RenderbufferStorageMultisampleAPPLE: host ES 2.0 driver lacks \
                  GL_APPLE_framebuffer_multisample; using single-sample storage"
             );
-            gles2::RenderbufferStorage(target, internalformat, width, height)
+            self.RenderbufferStorage(target, internalformat, width, height)
         }
     }
     unsafe fn ResolveMultisampleFramebufferAPPLE(&mut self) {
@@ -1145,7 +1194,7 @@ impl GLES for GLES2Native<'_> {
         width: GLsizei,
         height: GLsizei,
     ) {
-        gles2::RenderbufferStorage(target, internalformat, width, height)
+        self.RenderbufferStorage(target, internalformat, width, height)
     }
     unsafe fn GetRenderbufferParameterivOES(
         &mut self,
@@ -1224,17 +1273,30 @@ impl GLES for GLES2Native<'_> {
             && (joined.contains("texture2DLodEXT")
                 || joined.contains("texture2DProjLodEXT")
                 || joined.contains("textureCubeLodEXT"));
+        #[cfg(target_os = "ios")]
+        let fog_patched = if shader_type as GLenum == gles2::FRAGMENT_SHADER
+            && std::env::var("TOUCHHLE_DS_ES2_FOG_FIX").as_deref() == Ok("1")
+        {
+            super::ds_native_fog::patch(&joined).map(|corrected| {
+                log_once!("[DSes2-fog] verified fragment shader: disabled zero fog range guarded");
+                corrected
+            })
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "ios"))]
+        let fog_patched: Option<String> = None;
         let needs_patch =
             joined.contains("#extension") || needs_lod_patch || needs_precision_inject;
 
-        if !needs_patch {
+        if !needs_patch && fog_patched.is_none() {
             // No patching needed — pass through directly.
             gles2::ShaderSource(shader, count, string, length);
             return;
         }
 
         let patched = patch_shader_for_native_es2(
-            &joined,
+            fog_patched.as_deref().unwrap_or(&joined),
             self.texture_lod_ext_supported,
             needs_precision_inject,
         );

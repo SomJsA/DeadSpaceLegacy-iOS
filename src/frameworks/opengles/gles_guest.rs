@@ -10259,6 +10259,10 @@ fn glProgramParameteri(env: &mut Environment, program: GLuint, pname: GLenum, va
 }
 
 unsafe fn clamp_fog_state_values(gles: &mut dyn GLES) -> Option<(f32, f32)> {
+    // Shader contexts have no fixed-function GL_FOG state.
+    if gles.is_es2() {
+        return None;
+    }
     let mut fog_enabled: GLboolean = 0;
     gles.GetBooleanv(gles11::FOG, &mut fog_enabled);
     if fog_enabled != 0 {
