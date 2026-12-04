@@ -41,6 +41,8 @@ mod ds_chapter_overlay;
 mod ds_game_clock;
 #[cfg(any(target_os = "ios", test))]
 mod ds_shader_projection;
+#[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+mod ds_drawable_topology;
 #[cfg(any(target_os = "android", all(target_os = "ios", feature = "ios-perf-3x")))]
 mod ds_skin_math;
 #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]

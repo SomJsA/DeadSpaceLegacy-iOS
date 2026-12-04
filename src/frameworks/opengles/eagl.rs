@@ -312,6 +312,8 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())dealloc {
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    crate::ds_drawable_topology::invalidate(this);
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     crate::frameworks::core_animation::ca_eagl_layer::clear_async_surface_context(env, this);
     let host_obj = env.objc.borrow_mut::<EAGLContextHostObject>(this);
     for &(guest_buf, _host_buf) in host_obj.mapped_buffers.values() {
@@ -328,6 +330,8 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (bool)renderbufferStorage:(NSUInteger)target
                fromDrawable:(id)drawable { // EAGLDrawable (always CAEAGLayer*)
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    crate::ds_drawable_topology::invalidate(this);
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     crate::frameworks::core_animation::ca_eagl_layer::clear_async_surface_context(env, this);
     log!("[EAGLContext renderbufferStorage:{:#x} fromDrawable:{:?}]", target, drawable);
@@ -821,6 +825,16 @@ pub const CLASSES: ClassExports = objc_classes! {
         release(env, old_drawable);
     }
 
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    {
+        let host = env.objc.borrow::<EAGLContextHostObject>(this);
+        if host.api == kEAGLRenderingAPIOpenGLES2 && startup_msaa_actual == 1 {
+            crate::ds_drawable_topology::start(
+                env, this, drawable, renderbuffer, host.drawable_fbo.unwrap_or(0), (width, height),
+            );
+        }
+    }
+
     true
 }
 
@@ -1172,6 +1186,12 @@ pub const CLASSES: ClassExports = objc_classes! {
         log_dbg!("Can't present a renderbuffer {:?} not bound to a drawable!", renderbuffer);
         return false;
     };
+
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    crate::ds_drawable_topology::present(
+        this, drawable, renderbuffer,
+        crate::window::DS_FRAME_COUNTER.load(std::sync::atomic::Ordering::Relaxed),
+    );
 
     // Optional debug dump of the drawable renderbuffer that is being
     // presented. Set TOUCHHLE_DUMP_FRAMES=<dir> and every 120th presented

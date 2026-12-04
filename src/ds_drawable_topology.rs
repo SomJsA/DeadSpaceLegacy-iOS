@@ -1,0 +1,483 @@
+/* This Source Code Form is subject to the Mozilla Public License, v. 2.0. */
+
+//! Observation only. A frame classification describes calls seen by the
+//! pinned guest's GL wrappers, without reading or clearing the GL error queue.
+
+use std::collections::{HashMap, HashSet};
+
+const FRAMEBUFFER: u32 = 0x8d40;
+const DRAW_FRAMEBUFFER: u32 = 0x8ca9;
+const READ_FRAMEBUFFER: u32 = 0x8ca8;
+const RENDERBUFFER: u32 = 0x8d41;
+const TEXTURE: u32 = 0x1702;
+const COLOR_ATTACHMENT0: u32 = 0x8ce0;
+const QUERY_LIMIT: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum FirstColorOp {
+    None,
+    FullClear,
+    PartialClear,
+    Draw,
+    Resolve,
+    Unknown,
+}
+
+#[derive(Default)]
+struct Topology {
+    generation: u64,
+    context: u32,
+    drawable: u32,
+    drawable_rb: u32,
+    unverified_host_alias: Option<u32>,
+    draw: Option<u32>,
+    read: Option<u32>,
+    verified_binds: HashMap<(u32, u32), u32>,
+    // FBO -> (requested type/name, observed type/name).
+    attachments: HashMap<u32, ((u32, u32), (u32, u32))>,
+    bind_queries: usize,
+    attachment_queries: usize,
+    separate_read_supported: Option<bool>,
+    observed_reads: HashSet<(&'static str, Option<u32>, Option<u32>)>,
+    transitions: HashSet<(FirstColorOp, FirstColorOp)>,
+    first: Option<FirstColorOp>,
+    previous: Option<FirstColorOp>,
+    scissor: Option<bool>,
+    color_mask: Option<bool>,
+    frames: u64,
+    first_counts: [u64; 6],
+}
+
+impl Topology {
+    fn reset(&mut self, context: u32, drawable: u32, drawable_rb: u32, alias: u32) {
+        let generation = self.generation + 1;
+        *self = Self {
+            generation,
+            context,
+            drawable,
+            drawable_rb,
+            unverified_host_alias: (alias != 0).then_some(alias),
+            ..Self::default()
+        };
+        if alias != 0 {
+            self.attachments.insert(
+                alias,
+                ((RENDERBUFFER, drawable_rb), (RENDERBUFFER, drawable_rb)),
+            );
+        }
+    }
+
+    fn update_bind(&mut self, target: u32, mapped: u32, actual: Option<u32>) {
+        if let Some(actual) = actual {
+            if actual == mapped {
+                self.verified_binds.insert((target, mapped), actual);
+            }
+        }
+        let observed = actual.or_else(|| self.verified_binds.get(&(target, mapped)).copied());
+        if target == FRAMEBUFFER || target == DRAW_FRAMEBUFFER {
+            self.draw = observed;
+        }
+        if target == FRAMEBUFFER || target == READ_FRAMEBUFFER {
+            self.read = observed;
+        }
+    }
+
+    fn is_drawable(&self, fbo: Option<u32>) -> Option<bool> {
+        let (_, (kind, name)) = self.attachments.get(&fbo?)?;
+        Some(*kind == RENDERBUFFER && *name == self.drawable_rb)
+    }
+
+    fn note_color(&mut self, op: FirstColorOp) {
+        if self.first.is_some() {
+            return;
+        }
+        match self.is_drawable(self.draw) {
+            Some(true) => self.first = Some(op),
+            Some(false) => {}
+            None => self.first = Some(FirstColorOp::Unknown),
+        }
+    }
+
+    fn clear_op(&self) -> FirstColorOp {
+        match (self.scissor, self.color_mask) {
+            (Some(false), Some(true)) => FirstColorOp::FullClear,
+            (Some(true), _) | (_, Some(false)) => FirstColorOp::PartialClear,
+            _ => FirstColorOp::Unknown,
+        }
+    }
+
+    fn present(&mut self) -> (FirstColorOp, bool) {
+        let first = self.first.take().unwrap_or(FirstColorOp::None);
+        let transition = self.previous.replace(first).unwrap_or(FirstColorOp::None);
+        let changed = self.frames == 0
+            || (transition != first && self.transitions.insert((transition, first)));
+        self.frames += 1;
+        self.first_counts[first as usize] += 1;
+        (first, changed)
+    }
+}
+
+#[cfg(target_os = "ios")]
+mod ios {
+    use super::*;
+    use crate::gles::GLES;
+    use crate::{objc::id, Environment};
+    use std::cell::RefCell;
+    use std::sync::OnceLock;
+
+    thread_local! {
+        static ACTIVE: RefCell<Topology> = RefCell::new(Topology::default());
+    }
+
+    pub(crate) fn enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED
+            .get_or_init(|| std::env::var("TOUCHHLE_IOS_DRAWABLE_TOPOLOGY").as_deref() == Ok("1"))
+    }
+
+    pub(crate) fn invalidate(context: id) {
+        if enabled() {
+            with_context(Some(context.to_bits()), |state| {
+                state.context = 0;
+                state.first = None;
+            });
+        }
+    }
+
+    pub(crate) fn start(
+        env: &Environment,
+        context: id,
+        drawable: id,
+        rb: u32,
+        alias: u32,
+        dimensions: (u32, u32),
+    ) {
+        if !enabled()
+            || env.bundle.bundle_identifier() != "com.ea.deadspace.bv"
+            || env.bundle.bundle_version() != "1.3.34"
+            || std::env::var_os("TOUCHHLE_POTATO_NATIVE_GLES2_PC_STATE").is_some()
+        {
+            return;
+        }
+        ACTIVE.with(|active| {
+            let mut state = active.borrow_mut();
+            state.reset(context.to_bits(), drawable.to_bits(), rb, alias);
+            log!(
+                "[IODrawable] start gen={} context={:#x} drawable={:#x} rb={} host_alias_setup={} \
+                 size={}x{} api=GLES2 msaa=1",
+                state.generation,
+                state.context,
+                state.drawable,
+                rb,
+                alias,
+                dimensions.0,
+                dimensions.1,
+            );
+        });
+    }
+
+    pub(crate) fn guest_context(effective: id) -> Option<u32> {
+        ACTIVE.with(|active| {
+            let context = effective.to_bits();
+            (context != 0 && active.borrow().context == context).then_some(context)
+        })
+    }
+
+    fn with_context(context: Option<u32>, inspect: impl FnOnce(&mut Topology)) {
+        if let Some(context) = context {
+            ACTIVE.with(|active| {
+                let mut state = active.borrow_mut();
+                if state.context == context {
+                    inspect(&mut state);
+                }
+            });
+        }
+    }
+
+    pub(crate) fn bind(
+        context: Option<u32>,
+        gles: &mut dyn GLES,
+        target: u32,
+        guest: u32,
+        mapped: u32,
+    ) {
+        let mut verify_host_alias = None;
+        with_context(context, |state| {
+            let known = state.verified_binds.contains_key(&(target, mapped));
+            let binding = match target {
+                FRAMEBUFFER | DRAW_FRAMEBUFFER => Some(0x8ca6),
+                READ_FRAMEBUFFER => {
+                    let supported = *state.separate_read_supported.get_or_insert_with(|| {
+                        let extensions = unsafe { gles.GetString(0x1f03) };
+                        !extensions.is_null()
+                            && unsafe {
+                                std::ffi::CStr::from_ptr(extensions.cast())
+                                    .to_bytes()
+                                    .split(|&x| x == b' ')
+                                    .any(|extension| {
+                                        extension == b"GL_APPLE_framebuffer_multisample"
+                                    })
+                            }
+                    });
+                    supported.then_some(0x8caa)
+                }
+                _ => None,
+            };
+            let mut actual = None;
+            if !known && state.bind_queries < QUERY_LIMIT {
+                if let Some(binding) = binding {
+                    state.bind_queries += 1;
+                    let mut value: i32 = 0;
+                    unsafe { gles.GetIntegerv(binding, &mut value) };
+                    actual = Some(value as u32);
+                    log!("[IODrawable] bind gen={} target={target:#x} guest={guest} mapped={mapped} actual={value}", state.generation);
+                }
+            }
+            state.update_bind(target, mapped, actual);
+            if (target == FRAMEBUFFER || target == DRAW_FRAMEBUFFER)
+                && state.draw.is_some()
+                && state.draw == state.unverified_host_alias
+            {
+                let alias = state.unverified_host_alias.take().unwrap();
+                state.attachments.remove(&alias);
+                verify_host_alias = Some((alias, state.drawable_rb));
+            }
+        });
+        if let Some((alias, rb)) = verify_host_alias {
+            renderbuffer(context, gles, alias, FRAMEBUFFER, COLOR_ATTACHMENT0, rb);
+        }
+    }
+
+    fn attachment(
+        context: Option<u32>,
+        gles: &mut dyn GLES,
+        actual_fbo: Option<u32>,
+        target: u32,
+        attachment: u32,
+        requested: (u32, u32),
+    ) {
+        if attachment != COLOR_ATTACHMENT0 || target != FRAMEBUFFER {
+            return;
+        }
+        with_context(context, |state| {
+            if let Some(actual) = actual_fbo {
+                state.draw = Some(actual);
+            }
+            if state
+                .draw
+                .and_then(|fbo| state.attachments.get(&fbo))
+                .is_some_and(|&(prior, actual)| {
+                    prior == requested
+                        && (actual == requested || (requested.1 == 0 && actual.0 == 0))
+                })
+            {
+                return;
+            }
+            if state.attachment_queries >= QUERY_LIMIT {
+                if let Some(fbo) = state.draw {
+                    state.attachments.remove(&fbo);
+                }
+                return;
+            }
+            state.attachment_queries += 1;
+            // glFramebufferRenderbuffer already queried its active FBO. For
+            // a texture change, confirm the actual binding before naming it.
+            if actual_fbo.is_none() {
+                let mut binding = 0;
+                unsafe { gles.GetIntegerv(0x8ca6, &mut binding) };
+                state.draw = Some(binding as u32);
+            }
+            let Some(fbo) = state.draw.filter(|&fbo| fbo != 0) else {
+                return;
+            };
+            let mut kind = 0;
+            let mut name = 0;
+            unsafe {
+                gles.GetFramebufferAttachmentParameterivOES(target, attachment, 0x8cd0, &mut kind);
+                if kind as u32 == RENDERBUFFER || kind as u32 == TEXTURE {
+                    gles.GetFramebufferAttachmentParameterivOES(
+                        target, attachment, 0x8cd1, &mut name,
+                    );
+                }
+            }
+            state
+                .attachments
+                .insert(fbo, (requested, (kind as u32, name as u32)));
+            let aliases = state.is_drawable(Some(fbo));
+            log!("[IODrawable] color gen={} fbo={fbo} request={requested:?} kind={kind:#x} name={name} aliases={aliases:?}", state.generation);
+        });
+    }
+
+    pub(crate) fn renderbuffer(
+        context: Option<u32>,
+        gles: &mut dyn GLES,
+        fbo: u32,
+        target: u32,
+        color: u32,
+        name: u32,
+    ) {
+        attachment(
+            context,
+            gles,
+            Some(fbo),
+            target,
+            color,
+            (RENDERBUFFER, name),
+        );
+    }
+
+    pub(crate) fn texture(
+        context: Option<u32>,
+        gles: &mut dyn GLES,
+        target: u32,
+        color: u32,
+        name: u32,
+    ) {
+        attachment(context, gles, None, target, color, (TEXTURE, name));
+    }
+
+    pub(crate) fn scissor(context: Option<u32>, value: bool) {
+        with_context(context, |state| state.scissor = Some(value));
+    }
+
+    pub(crate) fn color_mask(context: Option<u32>, all: bool) {
+        with_context(context, |state| state.color_mask = Some(all));
+    }
+
+    pub(crate) fn clear(context: Option<u32>, gles: &mut dyn GLES) {
+        with_context(context, |state| {
+            if state.first.is_none() && state.is_drawable(state.draw) == Some(true) {
+                if state.scissor.is_none() || state.color_mask.is_none() {
+                    let mut mask = [0; 4];
+                    unsafe {
+                        state.scissor = Some(gles.IsEnabled(0x0c11) != 0);
+                        gles.GetBooleanv(0x0c23, mask.as_mut_ptr());
+                    }
+                    state.color_mask = Some(mask.into_iter().all(|v| v != 0));
+                }
+            }
+            state.note_color(state.clear_op());
+        });
+    }
+
+    pub(crate) fn draw(context: Option<u32>) {
+        with_context(context, |state| state.note_color(FirstColorOp::Draw));
+    }
+
+    pub(crate) fn read(context: Option<u32>, operation: &'static str, resolves: bool) {
+        with_context(context, |state| {
+            if state.observed_reads.len() < QUERY_LIMIT
+                && state
+                    .observed_reads
+                    .insert((operation, state.read, state.draw))
+            {
+                log!("[IODrawable] read gen={} op={operation} read_fbo={:?} draw_fbo={:?} read_alias={:?} draw_alias={:?}",
+                    state.generation, state.read, state.draw, state.is_drawable(state.read), state.is_drawable(state.draw));
+            }
+            if resolves {
+                state.note_color(FirstColorOp::Resolve);
+            }
+        });
+    }
+
+    pub(crate) fn delete_fbos(context: Option<u32>, fbos: &[u32]) {
+        with_context(context, |state| {
+            for &fbo in fbos {
+                state.attachments.remove(&fbo);
+                state
+                    .verified_binds
+                    .retain(|&(_, requested), &mut actual| requested != fbo && actual != fbo);
+                if state.draw == Some(fbo) {
+                    state.draw = None;
+                }
+                if state.read == Some(fbo) {
+                    state.read = None;
+                }
+            }
+        });
+    }
+
+    pub(crate) fn forget_rb(context: Option<u32>, rbs: &[u32]) {
+        with_context(context, |state| {
+            state.attachments.retain(|_, &mut (requested, actual)| {
+                ![requested, actual]
+                    .iter()
+                    .any(|(kind, name)| *kind == RENDERBUFFER && rbs.contains(name))
+            });
+        });
+    }
+
+    pub(crate) fn present(context: id, drawable: id, rb: u32, frame: u64) {
+        if enabled() {
+            with_context(Some(context.to_bits()), |state| {
+                if state.drawable != drawable.to_bits() || state.drawable_rb != rb {
+                    log!(
+                        "[IODrawable] present-mismatch gen={} frame={frame} drawable={:#x} rb={rb}",
+                        state.generation,
+                        drawable.to_bits()
+                    );
+                    state.context = 0;
+                    return;
+                }
+                let (first, changed) = state.present();
+                if changed || state.frames % 120 == 0 {
+                    log!("[IODrawable] present gen={} frame={frame} rb={rb} read_fbo={:?} draw_fbo={:?} first={first:?} frames={} first_counts_none_full_partial_draw_resolve_unknown={:?}",
+                        state.generation, state.read, state.draw, state.frames, state.first_counts);
+                }
+            });
+        }
+    }
+}
+
+#[cfg(target_os = "ios")]
+pub(crate) use ios::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_clear_is_only_full_on_the_tracked_drawable() {
+        let mut state = Topology::default();
+        state.reset(1, 2, 7, 10);
+        state.attachments.insert(12, ((TEXTURE, 9), (TEXTURE, 9)));
+        state.update_bind(FRAMEBUFFER, 12, Some(12));
+        state.note_color(FirstColorOp::Draw);
+        state.update_bind(FRAMEBUFFER, 10, Some(10));
+        state.scissor = Some(false);
+        state.color_mask = Some(true);
+        state.note_color(state.clear_op());
+        state.note_color(FirstColorOp::Draw);
+        assert_eq!(state.present(), (FirstColorOp::FullClear, true));
+        state.scissor = Some(true);
+        state.note_color(state.clear_op());
+        assert_eq!(state.present(), (FirstColorOp::PartialClear, true));
+    }
+
+    #[test]
+    fn unknown_attachment_cannot_be_reported_as_a_full_clear() {
+        let mut state = Topology::default();
+        state.reset(1, 2, 7, 10);
+        state.update_bind(FRAMEBUFFER, 12, Some(12));
+        state.note_color(FirstColorOp::FullClear);
+        assert_eq!(state.present(), (FirstColorOp::Unknown, true));
+        state.reset(1, 2, 8, 11);
+        assert!(state.attachments.get(&10).is_none());
+        assert_eq!(state.generation, 2);
+    }
+
+    #[test]
+    fn split_read_targets_do_not_replace_the_drawable_draw_binding() {
+        let mut state = Topology::default();
+        state.reset(1, 2, 7, 10);
+        state.update_bind(FRAMEBUFFER, 10, Some(10));
+        state.update_bind(READ_FRAMEBUFFER, 12, Some(12));
+        assert_eq!(state.draw, Some(10));
+        assert_eq!(state.read, Some(12));
+        state.note_color(FirstColorOp::Resolve);
+        assert_eq!(state.present(), (FirstColorOp::Resolve, true));
+        state.update_bind(FRAMEBUFFER, 4, Some(10));
+        assert_eq!(state.draw, Some(10));
+        assert!(!state.verified_binds.contains_key(&(FRAMEBUFFER, 4)));
+    }
+}

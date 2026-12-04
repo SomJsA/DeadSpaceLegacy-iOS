@@ -1513,14 +1513,37 @@ fn glGetError(env: &mut Environment) -> GLenum {
         err
     })
 }
+#[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+fn drawable_topology_context(env: &mut Environment) -> Option<u32> {
+    if !crate::ds_drawable_topology::enabled() {
+        return None;
+    }
+    let thread = env.current_thread;
+    let state = &mut env.framework_state.opengles;
+    let context = (*state.current_ctx_for_thread(thread)).or(*state.current_ctx_for_thread(0))?;
+    crate::ds_drawable_topology::guest_context(context)
+}
+
 fn glEnable(env: &mut Environment, cap: GLenum) {
-    with_ctx_and_mem(env, |gles, _mem| unsafe { gles.Enable(cap) });
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    let topology = (cap == gles11::SCISSOR_TEST).then(|| drawable_topology_context(env)).flatten();
+    with_ctx_and_mem(env, |gles, _mem| unsafe {
+        gles.Enable(cap);
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        crate::ds_drawable_topology::scissor(topology, true);
+    });
 }
 fn glIsEnabled(env: &mut Environment, cap: GLenum) -> GLboolean {
     with_ctx_and_mem(env, |gles, _mem| unsafe { gles.IsEnabled(cap) })
 }
 fn glDisable(env: &mut Environment, cap: GLenum) {
-    with_ctx_and_mem(env, |gles, _mem| unsafe { gles.Disable(cap) });
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    let topology = (cap == gles11::SCISSOR_TEST).then(|| drawable_topology_context(env)).flatten();
+    with_ctx_and_mem(env, |gles, _mem| unsafe {
+        gles.Disable(cap);
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        crate::ds_drawable_topology::scissor(topology, false);
+    });
 }
 fn glClientActiveTexture(env: &mut Environment, texture: GLenum) {
     with_ctx_and_mem(env, |gles, _mem| unsafe {
@@ -1763,8 +1786,15 @@ fn glColorMask(
     blue: GLboolean,
     alpha: GLboolean,
 ) {
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    let topology = drawable_topology_context(env);
     with_ctx_and_mem(env, |gles, _mem| unsafe {
-        gles.ColorMask(red, green, blue, alpha)
+        gles.ColorMask(red, green, blue, alpha);
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        crate::ds_drawable_topology::color_mask(
+            topology,
+            [red, green, blue, alpha].into_iter().all(|value| value != 0),
+        );
     })
 }
 fn glClipPlanef(env: &mut Environment, plane: GLenum, equation: ConstPtr<GLfloat>) {
@@ -2527,6 +2557,8 @@ fn glRenderbufferStorageMultisampleAPPLE(
     })
 }
 fn glResolveMultisampleFramebufferAPPLE(env: &mut Environment) {
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    crate::ds_drawable_topology::read(drawable_topology_context(env), "resolve-apple", true);
     // Apple's MSAA pattern: the app binds the sample (multisample) framebuffer
     // to GL_READ_FRAMEBUFFER_APPLE and the resolve (single-sample) framebuffer
     // (whose color renderbuffer is the CAEAGLLayer drawable) to
@@ -2543,6 +2575,8 @@ fn glDiscardFramebufferEXT(
     _numAttachments: GLsizei,
     _attachments: ConstPtr<GLenum>,
 ) {
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    crate::ds_drawable_topology::read(drawable_topology_context(env), "discard-hint", false);
     with_ctx_and_mem(env, |_gles, _mem| {
         // GL_EXT_discard_framebuffer is a hint; safe to ignore.
     })
@@ -2727,6 +2761,8 @@ unsafe fn guard_client_vertex_arrays(gles: &mut dyn GLES, mem: &Mem) -> Vec<GLui
 }
 
 fn glDrawArrays(env: &mut Environment, mode: GLenum, first: GLint, count: GLsizei) {
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    let topology = if count > 0 { drawable_topology_context(env) } else { None };
     {
         use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
         static SEEN: AtomicBool = AtomicBool::new(false);
@@ -2770,6 +2806,8 @@ fn glDrawArrays(env: &mut Environment, mode: GLenum, first: GLint, count: GLsize
         }
 
         gles.DrawArrays(mode, first, count);
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        crate::ds_drawable_topology::draw(topology);
         restore_fog_state_values(gles, fog_state_backup);
         for index in disabled_arrays {
             gles.EnableVertexAttribArray(index);
@@ -2783,6 +2821,8 @@ fn glDrawElements(
     type_: GLenum,
     indices: ConstVoidPtr,
 ) {
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    let topology = if count > 0 { drawable_topology_context(env) } else { None };
     {
         use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
         static SEEN: AtomicBool = AtomicBool::new(false);
@@ -2833,6 +2873,8 @@ fn glDrawElements(
             gles11::ELEMENT_ARRAY_BUFFER_BINDING,
         );
         gles.DrawElements(mode, count, type_, indices);
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        crate::ds_drawable_topology::draw(topology);
         restore_fog_state_values(gles, fog_state_backup);
         for index in disabled_arrays {
             gles.EnableVertexAttribArray(index);
@@ -5209,7 +5251,13 @@ fn glClear(env: &mut Environment, mask: GLbitfield) {
             }
         }
     }
-    with_ctx_and_mem(env, |gles, _mem| unsafe { gles.Clear(mask) });
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    let topology = if mask & gles11::COLOR_BUFFER_BIT != 0 { drawable_topology_context(env) } else { None };
+    with_ctx_and_mem(env, |gles, _mem| unsafe {
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        crate::ds_drawable_topology::clear(topology, gles);
+        gles.Clear(mask)
+    });
 }
 fn glClearColor(
     env: &mut Environment,
@@ -5448,6 +5496,8 @@ fn glReadPixels(
     type_: GLenum,
     pixels: MutVoidPtr,
 ) {
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    crate::ds_drawable_topology::read(drawable_topology_context(env), "read-pixels", false);
     with_ctx_and_mem(env, |gles, mem| {
         let pixels = {
             let pixel_count: GuestUSize = width.checked_mul(height).unwrap().try_into().unwrap();
@@ -7028,6 +7078,8 @@ fn glCopyTexImage2D(
     height: GLsizei,
     border: GLint,
 ) {
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    crate::ds_drawable_topology::read(drawable_topology_context(env), "copy-tex-image", false);
     with_ctx_and_mem(env, |gles, _mem| unsafe {
         gles.CopyTexImage2D(target, level, internalformat, x, y, width, height, border);
         record_copytex_key(gles, target, x, y, level, width, height, TAG_COPYTEX_IMAGE);
@@ -7044,6 +7096,8 @@ fn glCopyTexSubImage2D(
     width: GLsizei,
     height: GLsizei,
 ) {
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    crate::ds_drawable_topology::read(drawable_topology_context(env), "copy-tex-sub-image", false);
     with_ctx_and_mem(env, |gles, _mem| unsafe {
         gles.CopyTexSubImage2D(target, level, xoffset, yoffset, x, y, width, height);
         record_copytex_key(
@@ -7211,6 +7265,8 @@ fn scale_hack_for_current_framebuffer(env: &mut Environment) -> GLsizei {
 }
 
 fn glBindFramebufferOES(env: &mut Environment, target: GLenum, framebuffer: GLuint) {
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    let topology = drawable_topology_context(env);
     // On iOS guest framebuffer 0 is the EAGL drawable (the window-system
     // framebuffer). touchHLE otherwise maps it to the host SDL window, which
     // means an app that draws its final frame directly into framebuffer 0
@@ -7281,7 +7337,9 @@ fn glBindFramebufferOES(env: &mut Environment, target: GLenum, framebuffer: GLui
                 }
             }
         }
-        gles.BindFramebufferOES(target, framebuffer)
+        gles.BindFramebufferOES(target, framebuffer);
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        crate::ds_drawable_topology::bind(topology, gles, target, requested, framebuffer);
     })
 }
 fn glBindRenderbufferOES(env: &mut Environment, target: GLenum, renderbuffer: GLuint) {
@@ -7311,6 +7369,8 @@ fn glFramebufferRenderbufferOES(
     renderbuffertarget: GLenum,
     renderbuffer: GLuint,
 ) {
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    let topology = drawable_topology_context(env);
     let active_drawable = drawable_fbo_of_current_ctx(env);
     let drawable_only = std::env::var_os("TOUCHHLE_DS_MSAA_DRAWABLE_ONLY").is_some();
     let per_fbo_depth = std::env::var_os("TOUCHHLE_DS_MSAA_FBO_DEPTH").is_some();
@@ -7425,6 +7485,8 @@ fn glFramebufferRenderbufferOES(
             }
         }
         gles.FramebufferRenderbufferOES(target, attachment, renderbuffertarget, renderbuffer);
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        crate::ds_drawable_topology::renderbuffer(topology, gles, current_fbo, target, attachment, original_renderbuffer);
         if color_uses_msaa {
             let depth = if per_fbo_depth {
                 cached_fbo_depth.or(msaa_depth)
@@ -7624,8 +7686,12 @@ fn glFramebufferTexture2DOES(
     texture: GLuint,
     level: i32,
 ) {
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    let topology = drawable_topology_context(env);
     with_ctx_and_mem(env, |gles, _mem| unsafe {
-        gles.FramebufferTexture2DOES(target, attachment, textarget, texture, level)
+        gles.FramebufferTexture2DOES(target, attachment, textarget, texture, level);
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        crate::ds_drawable_topology::texture(topology, gles, target, attachment, texture);
     })
 }
 fn glGetFramebufferAttachmentParameterivOES(
@@ -7657,6 +7723,8 @@ fn glCheckFramebufferStatusOES(env: &mut Environment, target: GLenum) -> GLenum 
     })
 }
 fn glDeleteFramebuffersOES(env: &mut Environment, n: GLsizei, framebuffers: ConstPtr<GLuint>) {
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    let topology = drawable_topology_context(env);
     let tid = env.current_thread;
     let ctx = {
         let state = &mut env.framework_state.opengles;
@@ -7677,6 +7745,10 @@ fn glDeleteFramebuffersOES(env: &mut Environment, n: GLsizei, framebuffers: Cons
     with_ctx_and_mem(env, |gles, mem| {
         let n_usize: GuestUSize = n.try_into().unwrap();
         let framebuffers = mem.ptr_at(framebuffers, n_usize);
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        if topology.is_some() && n_usize > 0 {
+            crate::ds_drawable_topology::delete_fbos(topology, unsafe { std::slice::from_raw_parts(framebuffers, n_usize as usize) });
+        }
         unsafe {
             gles.DeleteFramebuffersOES(n, framebuffers);
             for depth in deleted_depths {
@@ -7686,9 +7758,15 @@ fn glDeleteFramebuffersOES(env: &mut Environment, n: GLsizei, framebuffers: Cons
     });
 }
 fn glDeleteRenderbuffersOES(env: &mut Environment, n: GLsizei, renderbuffers: ConstPtr<GLuint>) {
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    let topology = drawable_topology_context(env);
     with_ctx_and_mem(env, |gles, mem| {
         let n_usize: GuestUSize = n.try_into().unwrap();
         let renderbuffers = mem.ptr_at(renderbuffers, n_usize);
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        if topology.is_some() && n_usize > 0 {
+            crate::ds_drawable_topology::forget_rb(topology, unsafe { std::slice::from_raw_parts(renderbuffers, n_usize as usize) });
+        }
         unsafe { gles.DeleteRenderbuffersOES(n, renderbuffers) }
     })
 }
@@ -9231,6 +9309,8 @@ fn glBlitFramebuffer(
     mask: GLbitfield,
     filter: GLenum,
 ) {
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    crate::ds_drawable_topology::read(drawable_topology_context(env), "blit-call", false);
     with_ctx_and_mem(env, |gles, _mem| unsafe {
         gles.BlitFramebuffer(
             src_x0, src_y0, src_x1, src_y1, dst_x0, dst_y0, dst_x1, dst_y1, mask, filter,
