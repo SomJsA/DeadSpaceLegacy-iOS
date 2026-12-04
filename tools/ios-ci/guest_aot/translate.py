@@ -86,7 +86,7 @@ class Compiler:
         self.hints = {entry["address"]: set(entry["modes"]) for entry in image["isa_hints"]}
         self.starts = {int(start) for start in image["function_starts"]}
         self.data_ranges = sorted(
-            (item["file_offset"], item["file_offset"] + item["length"])
+            (item["file_offset"], item["file_offset"] + item["size"])
             for item in image.get("data_in_code", [])
         )
         self.data_starts = [item[0] for item in self.data_ranges]
