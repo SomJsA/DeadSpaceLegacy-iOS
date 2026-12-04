@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # This Source Code Form is subject to the Mozilla Public License, v. 2.0.
 """Compile reachable ARMv7/Thumb instructions to C for the static iOS ABI."""
+from __future__ import annotations
 import argparse
 from bisect import bisect_right
 from collections import Counter, defaultdict, deque
@@ -13,14 +14,10 @@ import sys
 import capstone
 from capstone import arm as a
 
+import dsp_ops
+import float_ops
 import integer_ops
 from control_tables import recover_jump_table
-try:
-    import float_ops
-except ModuleNotFoundError as error:
-    if error.name != "float_ops":
-        raise
-    float_ops = None
 
 PAGE_SHIFT = 12
 PAGES_PER_SOURCE = 16
@@ -232,6 +229,7 @@ class Compiler:
     def recover(self, seeds, limit=None, observed=()):
         queue = deque(seeds)
         queue.extend(observed)
+        observed_keys = set(observed)
         seen = set()
         decoded = set()
         alternate_entries = set(seeds)
@@ -270,8 +268,10 @@ class Compiler:
             if thumb and instruction.size == 4:
                 raw = ((raw & 0xffff) << 16) | (raw >> 16)
             status = integer_ops.lower(instruction, thumb)
-            if status is None and float_ops is not None:
+            if status is None:
                 status = float_ops.lower(instruction, thumb)
+            if status is None:
+                status = dsp_ops.lower(instruction, thumb)
             if instruction.insn_name() == "it" and thumb:
                 status = [f"aot_set_itstate(s, {raw & 255});"]
             if instruction.insn_name() == "svc" and len(instruction.operands) == 1:
@@ -288,6 +288,8 @@ class Compiler:
                     })
             else:
                 self.covered[mode_name + "_lowered"] += 1
+                if key in observed_keys:
+                    self.covered["observed_roots_lowered"] += 1
 
             condition = 14 if instruction.cc in {0, a.ARM_CC_AL} else instruction.cc - 1
             linear = (instruction.insn_name() not in BRANCHES | {"svc"}
@@ -304,6 +306,8 @@ class Compiler:
                 queue.append(target)
 
         return {"addresses_seen": len(seen), "pending_targets": len(queue),
+                "observed_roots": len(observed_keys),
+                "observed_roots_decoded": len(decoded.intersection(observed_keys)),
                 "coverage": dict(self.covered), "unresolved": dict(self.unresolved),
                 "jump_tables": dict(self.control), "pending_jump_tables": len(candidates),
                 "unsupported_counts": dict(self.unsupported.most_common()),
@@ -364,6 +368,11 @@ def render_case(instruction, label=False, successor=None):
     return lines
 
 
+def write_source(path, text):
+    with path.open("w", encoding="utf-8", newline="\n") as output:
+        output.write(text)
+
+
 def render_pages(instructions, output, digest, base, linear=False):
     output.mkdir(parents=True, exist_ok=True)
     numbers = sorted(instructions)
@@ -371,8 +380,8 @@ def render_pages(instructions, output, digest, base, linear=False):
     for first in range(0, len(numbers), PAGES_PER_SOURCE):
         pages = numbers[first:first + PAGES_PER_SOURCE]
         lines = ['#include "native.h"', ""]
-        if float_ops is not None:
-            lines += [float_ops.C_HELPERS.replace("static inline ", "static inline __attribute__((unused)) "), ""]
+        # Helpers live in each independent compilation unit.
+        lines += [float_ops.C_HELPERS.replace("static inline ", "static inline __attribute__((unused)) "), ""]
         for number in pages:
             page_instructions = sorted(instructions[number], key=lambda item: item.key)
             linked = {}
@@ -394,7 +403,7 @@ def render_pages(instructions, output, digest, base, linear=False):
                 ))
             lines += ["    default: return DS_AOT_MISSING_PC;", "    }", "}", ""]
         name = f"page-{pages[0]:04x}.c"
-        (output / name).write_text("\n".join(lines), encoding="utf-8", newline="\n")
+        write_source(output / name, "\n".join(lines))
         page_files.append(name)
 
     hash_bytes = ", ".join(f"0x{byte:02x}" for byte in bytes.fromhex(digest))
@@ -413,7 +422,7 @@ def render_pages(instructions, output, digest, base, linear=False):
               f"    switch (address >> {PAGE_SHIFT}) {{"]
     lines += [f"    case {i}: return ds_aot_page_{i}(s, address);" for i in numbers]
     lines += ["    default: return DS_AOT_MISSING_PC;", "    }", "}", ""]
-    (output / "dispatch.c").write_text("\n".join(lines), encoding="utf-8", newline="\n")
+    write_source(output / "dispatch.c", "\n".join(lines))
     return ["dispatch.c", *page_files]
 
 
@@ -515,9 +524,7 @@ def compile_manifest(manifest, output, seeds=(), whole=False, limit=None, fixtur
                    "dependency_images": dep_metadata, "abi": 2 if linear else 1,
                    "observed_seed_sha256": observed_digest,
                    "unmatched_observed_roots": {name: len(items) for name, items in observed.items()}})
-    (output / "coverage.json").write_text(
-        json.dumps(report, indent=2) + "\n", encoding="utf-8", newline="\n",
-    )
+    write_source(output / "coverage.json", json.dumps(report, indent=2) + "\n")
     return report
 
 

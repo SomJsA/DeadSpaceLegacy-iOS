@@ -1,5 +1,6 @@
 # This Source Code Form is subject to the Mozilla Public License, v. 2.0.
 """Find bounded PC-relative guest jump tables for the offline CFG pass."""
+from __future__ import annotations
 
 from dataclasses import dataclass
 
