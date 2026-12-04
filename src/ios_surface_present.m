@@ -391,3 +391,178 @@ uint32_t touchhle_ios_surface_texture(void *ptr, bool producer, int32_t *status_
         return texture;
     }
 }
+
+enum {
+    PROBE_OK = 1,
+    PROBE_CONTEXT,
+    PROBE_TEXTURE,
+    PROBE_DEPTH,
+    PROBE_FRAMEBUFFER,
+    PROBE_COLOR,
+    PROBE_NO_OES_FBO,
+    PROBE_WRONG_SOURCE_CONTEXT,
+};
+
+typedef struct {
+    uint32_t status;
+    uint32_t framebuffer_status;
+    uint32_t gl_error;
+    int32_t texture_status;
+    uint8_t rgba[4];
+} RenderabilityPhase;
+
+typedef struct {
+    RenderabilityPhase producer;
+    RenderabilityPhase consumer;
+    int32_t depth_bits;
+    int32_t depth_width;
+    int32_t depth_height;
+    uint32_t restore_status;
+    uint32_t prior_context_verified;
+} RenderabilityProof;
+
+typedef struct {
+    void (*gen)(GLsizei, GLuint *);
+    void (*bind)(GLenum, GLuint);
+    void (*attach)(GLenum, GLenum, GLenum, GLuint, GLint);
+    GLenum (*status)(GLenum);
+    void (*remove)(GLsizei, const GLuint *);
+} FramebufferFunctions;
+
+// GLES1 entry points use OES suffixes. Both private contexts use the same
+// numeric framebuffer constants, and neither samples a game texture.
+static FramebufferFunctions renderability_fbo_functions(bool producer) {
+    if (producer) {
+        return (FramebufferFunctions){
+            glGenFramebuffers, glBindFramebuffer, glFramebufferTexture2D,
+            glCheckFramebufferStatus, glDeleteFramebuffers,
+        };
+    }
+    return (FramebufferFunctions){
+        dlsym(RTLD_DEFAULT, "glGenFramebuffersOES"),
+        dlsym(RTLD_DEFAULT, "glBindFramebufferOES"),
+        dlsym(RTLD_DEFAULT, "glFramebufferTexture2DOES"),
+        dlsym(RTLD_DEFAULT, "glCheckFramebufferStatusOES"),
+        dlsym(RTLD_DEFAULT, "glDeleteFramebuffersOES"),
+    };
+}
+
+static const uint8_t renderability_color[4] = {19, 103, 213, 255};
+
+static bool renderability_color_matches(const uint8_t rgba[4]) {
+    for (unsigned i = 0; i < 4; i++)
+        if (abs((int)rgba[i] - renderability_color[i]) > 1)
+            return false;
+    return true;
+}
+
+static void renderability_readback(PresentSurface *surface, bool producer, GLsizei width,
+                                   GLsizei height, RenderabilityProof *proof) {
+    RenderabilityPhase *result = producer ? &proof->producer : &proof->consumer;
+    FramebufferFunctions fbo = renderability_fbo_functions(producer);
+    if (!fbo.gen || !fbo.bind || !fbo.attach || !fbo.status || !fbo.remove) {
+        result->status = PROBE_NO_OES_FBO;
+        return;
+    }
+
+    GLuint texture = touchhle_ios_surface_texture(surface, producer, &result->texture_status);
+    if (!texture) {
+        result->status = PROBE_TEXTURE;
+        result->gl_error = glGetError();
+        return;
+    }
+    GLuint framebuffer = 0, depth = 0;
+    fbo.gen(1, &framebuffer);
+    if (framebuffer) {
+        fbo.bind(GL_FRAMEBUFFER, framebuffer);
+        fbo.attach(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+        if (producer) {
+            glGenRenderbuffers(1, &depth);
+            glBindRenderbuffer(GL_RENDERBUFFER, depth);
+            // GL_DEPTH_COMPONENT24_OES.
+            glRenderbufferStorage(GL_RENDERBUFFER, 0x81a6, width, height);
+            glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_DEPTH_SIZE, &proof->depth_bits);
+            glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_WIDTH, &proof->depth_width);
+            glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_HEIGHT, &proof->depth_height);
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth);
+        }
+        result->framebuffer_status = fbo.status(GL_FRAMEBUFFER);
+    }
+    result->gl_error = glGetError();
+    if (producer && (proof->depth_bits != 24 || proof->depth_width != width ||
+                     proof->depth_height != height)) {
+        result->status = PROBE_DEPTH;
+    } else if (result->framebuffer_status != GL_FRAMEBUFFER_COMPLETE ||
+               result->gl_error != GL_NO_ERROR) {
+        result->status = PROBE_FRAMEBUFFER;
+    } else {
+        if (producer) {
+            glDisable(GL_SCISSOR_TEST);
+            glDisable(GL_DITHER);
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            glClearColor(renderability_color[0] / 255.0f, renderability_color[1] / 255.0f,
+                         renderability_color[2] / 255.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+            // One-off diagnostic sync before a different sharegroup reads.
+            glFinish();
+        }
+        glReadPixels(width / 2, height / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, result->rgba);
+        result->gl_error = glGetError();
+        bool color_ok = renderability_color_matches(result->rgba) &&
+            (producer || memcmp(result->rgba, proof->producer.rgba, 4) == 0);
+        result->status = color_ok && result->gl_error == GL_NO_ERROR ? PROBE_OK : PROBE_COLOR;
+    }
+    if (framebuffer)
+        fbo.remove(1, &framebuffer);
+    if (depth)
+        glDeleteRenderbuffers(1, &depth);
+    release_view(producer ? &surface->producer : &surface->consumer);
+}
+
+static bool prior_context_matches(EAGLContext *context, SDL_Window *window) {
+    return EAGLContext.currentContext == context && SDL_GL_GetCurrentContext() == (void *)context &&
+        SDL_GL_GetCurrentWindow() == window && !gl_context_untrusted;
+}
+
+static void renderability_phase(PresentSurface *surface, bool producer, GLsizei width,
+                                GLsizei height, RenderabilityProof *proof) {
+    RenderabilityPhase *result = producer ? &proof->producer : &proof->consumer;
+    EAGLContext *temporary = [[EAGLContext alloc] initWithAPI:surface_api(producer)];
+    EAGLContext *previous = nil;
+    if (!temporary || !enter_context(temporary, &previous)) {
+        result->status = PROBE_CONTEXT;
+    } else {
+        renderability_readback(surface, producer, width, height, proof);
+        uint32_t restore = leave_context(temporary, previous);
+        if (restore)
+            proof->restore_status = restore;
+    }
+    [temporary release];
+}
+
+void touchhle_ios_surface_renderability_probe(GLsizei width, GLsizei height, RenderabilityProof *proof) {
+    *proof = (RenderabilityProof){0};
+    EAGLContext *prior = EAGLContext.currentContext;
+    SDL_Window *window = SDL_GL_GetCurrentWindow();
+    if (!touchhle_ios_surface_async_foreground() || !prior || prior.API != kEAGLRenderingAPIOpenGLES2 ||
+        !window || !prior_context_matches(prior, window)) {
+        proof->producer.status = PROBE_WRONG_SOURCE_CONTEXT;
+        return;
+    }
+    [prior retain];
+    PresentSurface *surface = touchhle_ios_surface_create(width, height);
+    if (!surface) {
+        proof->producer.status = PROBE_TEXTURE;
+    } else {
+        renderability_phase(surface, true, width, height, proof);
+        if (proof->producer.status == PROBE_OK && prior_context_matches(prior, window))
+            renderability_phase(surface, false, width, height, proof);
+        touchhle_ios_surface_release(surface);
+    }
+    proof->prior_context_verified = prior_context_matches(prior, window);
+    if (!proof->prior_context_verified) {
+        gl_context_untrusted = true;
+        proof->restore_status = DS_CONTEXT_UNTRUSTED;
+    }
+    [prior release];
+}

@@ -43,6 +43,33 @@ extern "C" {
     fn touchhle_ios_surface_current_context() -> usize;
     fn touchhle_ios_surface_async_foreground() -> bool;
     fn touchhle_ios_surface_context_trusted() -> bool;
+    fn touchhle_ios_surface_renderability_probe(
+        width: i32,
+        height: i32,
+        proof: *mut RenderabilityProof,
+    );
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct RenderabilityPhase {
+    status: u32,
+    framebuffer_status: u32,
+    gl_error: u32,
+    texture_status: i32,
+    rgba: [u8; 4],
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct RenderabilityProof {
+    producer: RenderabilityPhase,
+    consumer: RenderabilityPhase,
+    depth_bits: i32,
+    depth_width: i32,
+    depth_height: i32,
+    restore_status: u32,
+    prior_context_verified: u32,
 }
 
 static GL_CONTEXT_UNTRUSTED: AtomicBool = AtomicBool::new(false);
@@ -55,6 +82,46 @@ fn mark_context_untrusted() {
 /// rely on SDL's cached selection once restoring the actual context failed.
 pub(crate) fn gl_context_trusted() -> bool {
     !GL_CONTEXT_UNTRUSTED.load(Ordering::Relaxed)
+}
+
+static FBO_PROBED: Once = Once::new();
+
+pub(crate) fn fbo_renderability_probe_pending() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("TOUCHHLE_IOS_SURFACE_FBO_PROBE").as_deref() == Ok("1"))
+        && !FBO_PROBED.is_completed()
+        && async_foreground()
+}
+
+/// The caller checks the pinned game's GLES2 single-sample drawable. Only a
+/// failed restoration of the actual game context disables subsequent GL work.
+pub(crate) fn probe_fbo_renderability(dimensions: (i32, i32)) -> bool {
+    FBO_PROBED.call_once(|| {
+        let (width, height) = dimensions;
+        if dimensions != (960, 1440) {
+            log!("[IOSPerf] IOSurface renderability probe skipped size={width}x{height}");
+            return;
+        }
+        let mut proof = RenderabilityProof::default();
+        unsafe { touchhle_ios_surface_renderability_probe(width, height, &mut proof) };
+        if !unsafe { touchhle_ios_surface_context_trusted() } {
+            mark_context_untrusted();
+        }
+        let producer = proof.producer;
+        let consumer = proof.consumer;
+        log!(
+            "[IOSPerf] IOSurface renderability probe size={width}x{height} \
+             producer_status={} producer_fbo={:#x} producer_gl_error={:#x} \
+             producer_cv_status={} producer_rgba={:?} depth_bits={} depth_size={}x{} \
+             consumer_status={} consumer_fbo={:#x} consumer_gl_error={:#x} \
+             consumer_cv_status={} consumer_rgba={:?} restore_status={:#x} prior_context_verified={}",
+            producer.status, producer.framebuffer_status, producer.gl_error,
+            producer.texture_status, producer.rgba, proof.depth_bits, proof.depth_width, proof.depth_height,
+            consumer.status, consumer.framebuffer_status, consumer.gl_error,
+            consumer.texture_status, consumer.rgba, proof.restore_status, proof.prior_context_verified,
+        );
+    });
+    gl_context_trusted()
 }
 
 /// Reports native capability once per role, with the expected context current.

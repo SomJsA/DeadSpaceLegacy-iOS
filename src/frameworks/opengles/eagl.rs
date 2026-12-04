@@ -1193,6 +1193,29 @@ pub const CLASSES: ClassExports = objc_classes! {
         crate::window::DS_FRAME_COUNTER.load(std::sync::atomic::Ordering::Relaxed),
     );
 
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    if crate::ios_surface_present::fbo_renderability_probe_pending()
+        && env.bundle.bundle_identifier() == "com.ea.deadspace.bv"
+        && env.bundle.bundle_version() == "1.3.34"
+    {
+        let host = env.objc.borrow::<EAGLContextHostObject>(this);
+        if host.api == kEAGLRenderingAPIOpenGLES2 && host.msaa_samples <= 1 {
+            let Some(mut gles) = super::sync_context(
+                &mut env.framework_state.opengles,
+                &mut env.objc,
+                env.window.as_mut().unwrap(),
+                env.current_thread,
+            ) else {
+                return false;
+            };
+            let dimensions = unsafe { get_renderbuffer_size(gles.as_mut(), renderbuffer) };
+            drop(gles);
+            if !crate::ios_surface_present::probe_fbo_renderability(dimensions) {
+                return false;
+            }
+        }
+    }
+
     // Optional debug dump of the drawable renderbuffer that is being
     // presented. Set TOUCHHLE_DUMP_FRAMES=<dir> and every 120th presented
     // frame is written out as a PPM so the rendered content can be inspected
