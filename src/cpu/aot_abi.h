@@ -57,6 +57,16 @@ uint32_t ds_aot_guest_image_base(void);
 /* Writes the count and returns static storage; zero may return NULL. */
 const DSAotImage *ds_aot_dependency_images(uint32_t *count);
 uint32_t ds_aot_dispatch(DSAotFrame *frame, uint32_t pc_and_mode);
+
+/* Exclusive monitor helpers are host symbols, and do not change the ABI 2
+   frame layout. Pass only the active frame's opaque memory pointer. */
+void ds_aot_exclusive_set(void *memory, uint32_t address, uint32_t size);
+uint32_t ds_aot_exclusive_test_clear(void *memory, uint32_t address, uint32_t size);
+void ds_aot_exclusive_clear(void *memory);
+/* A32 rejects null-region and unaligned exclusive accesses and clears the
+   monitor when it rejects them. T32 applies its instruction-specific checks
+   in the generated code instead. */
+uint32_t ds_aot_exclusive_validate_arm(void *memory, uint32_t address, uint32_t size);
 #ifdef __cplusplus
 }
 #endif

@@ -221,6 +221,9 @@ impl Cpu {
         match &mut self.backend {
             #[cfg(feature = "cpu-aot-strict")]
             Backend::Aot(cpu) => {
+                // Match the interpreter: an exclusive reservation never
+                // survives switching the current guest context.
+                cpu.clear_exclusive_monitor();
                 std::mem::swap(&mut cpu.context.regs, &mut context.regs);
                 std::mem::swap(&mut cpu.context.extregs, &mut context.extregs);
                 std::mem::swap(&mut cpu.context.cpsr, &mut context.cpsr);

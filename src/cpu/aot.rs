@@ -170,6 +170,8 @@ pub(super) struct AotCpu {
     /// Static dispatch never consults unregistered guest instructions.
     arm_patches: BTreeMap<u32, u32>,
     reported_translation: bool,
+    /// Local single-CPU reservation, never part of a swapped guest context.
+    reservation: Option<(u32, u32)>,
 }
 
 impl AotCpu {
@@ -179,7 +181,12 @@ impl AotCpu {
             abi_version: linked_abi_version(),
             arm_patches: BTreeMap::new(),
             reported_translation: false,
+            reservation: None,
         }
+    }
+
+    pub fn clear_exclusive_monitor(&mut self) {
+        self.reservation = None;
     }
 
     pub fn note_host_arm_patch(&mut self, address: u32, instruction: u32) {
@@ -282,7 +289,11 @@ impl AotCpu {
             }
             // A fresh pointer borrow covers only the synchronous native call.
             // The callbacks finish before the Rust dispatch loop reuses Mem.
-            frame.memory = std::ptr::from_mut(mem).cast();
+            let mut bridge = MemoryBridge {
+                mem,
+                reservation: &mut self.reservation,
+            };
+            frame.memory = std::ptr::from_mut(&mut bridge).cast();
             let status = unsafe { dispatch(&mut frame, key) };
             frame.memory = std::ptr::null_mut();
             if frame.ticks_left > before {
@@ -445,6 +456,61 @@ fn branch(frame: &mut Frame, target: u32) {
     frame.regs[Cpu::PC] = if thumb { target & !1 } else { target & !3 };
 }
 
+// The pointer is opaque to generated code and valid only while its block runs.
+struct MemoryBridge<'a> {
+    mem: &'a mut Mem,
+    reservation: &'a mut Option<(u32, u32)>,
+}
+
+fn valid_exclusive_width(size: u32) -> bool {
+    matches!(size, 1 | 2 | 4 | 8)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ds_aot_exclusive_set(memory: *mut c_void, address: u32, size: u32) {
+    if let Some(bridge) = unsafe { memory.cast::<MemoryBridge<'_>>().as_mut() } {
+        *bridge.reservation = valid_exclusive_width(size).then_some((address, size));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ds_aot_exclusive_test_clear(
+    memory: *mut c_void,
+    address: u32,
+    size: u32,
+) -> u32 {
+    let Some(bridge) = (unsafe { memory.cast::<MemoryBridge<'_>>().as_mut() }) else {
+        return 0;
+    };
+    u32::from(bridge.reservation.take() == Some((address, size)))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ds_aot_exclusive_clear(memory: *mut c_void) {
+    if let Some(bridge) = unsafe { memory.cast::<MemoryBridge<'_>>().as_mut() } {
+        *bridge.reservation = None;
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ds_aot_exclusive_validate_arm(
+    memory: *mut c_void,
+    address: u32,
+    size: u32,
+) -> u32 {
+    let Some(bridge) = (unsafe { memory.cast::<MemoryBridge<'_>>().as_mut() }) else {
+        return 0;
+    };
+    if !valid_exclusive_width(size)
+        || address < bridge.mem.null_segment_size()
+        || address & (size - 1) != 0
+    {
+        *bridge.reservation = None;
+        return 0;
+    }
+    1
+}
+
 // The generator supplies local native buffers, never pointers into guest memory.
 unsafe extern "C" fn read_memory(
     memory: *mut c_void,
@@ -458,7 +524,8 @@ unsafe extern "C" fn read_memory(
     if memory.is_null() || dst.is_null() {
         return 0;
     }
-    let mem = unsafe { &*memory.cast::<Mem>() };
+    let bridge = unsafe { &*memory.cast::<MemoryBridge<'_>>() };
+    let mem = &*bridge.mem;
     let Some(bytes) = mem.get_bytes_fallible(ConstVoidPtr::from_bits(address), size) else {
         return 0;
     };
@@ -481,7 +548,8 @@ unsafe extern "C" fn write_memory(
     if memory.is_null() || src.is_null() {
         return 0;
     }
-    let mem = unsafe { &mut *memory.cast::<Mem>() };
+    let bridge = unsafe { &mut *memory.cast::<MemoryBridge<'_>>() };
+    let mem = &mut *bridge.mem;
     let dst = if address < mem.null_segment_size() {
         // Preserve the established HLE data-write sink while rejecting
         // requests that would cross the backing page.
@@ -522,6 +590,32 @@ unsafe extern "C" fn test_dispatch(frame: *mut Frame, key: u32) -> u32 {
             SVC
         }
         0x100c => CONTINUE,
+        0x6000 => {
+            let mut bytes = [0_u8; 4];
+            let address = frame.regs[1];
+            if unsafe { (frame.read)(frame.memory, address, bytes.as_mut_ptr(), 4) } == 0 {
+                return MEMORY_FAULT;
+            }
+            frame.regs[0] = u32::from_le_bytes(bytes);
+            unsafe { ds_aot_exclusive_set(frame.memory, address, 4) };
+            frame.regs[Cpu::PC] = 0x6004;
+            frame.ticks_left -= 1;
+            CONTINUE
+        }
+        0x6004 => {
+            let address = frame.regs[1];
+            let matches = unsafe { ds_aot_exclusive_test_clear(frame.memory, address, 4) };
+            if matches != 0 {
+                let bytes = frame.regs[2].to_le_bytes();
+                if unsafe { (frame.write)(frame.memory, address, bytes.as_ptr(), 4) } == 0 {
+                    return MEMORY_FAULT;
+                }
+            }
+            frame.regs[0] = 1 - matches;
+            frame.regs[Cpu::PC] = 0x6008;
+            frame.ticks_left -= 1;
+            CONTINUE
+        }
         _ => MISSING_PC,
     }
 }
@@ -529,6 +623,110 @@ unsafe extern "C" fn test_dispatch(frame: *mut Frame, key: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exclusive_pair_matches_by_address_and_size_and_is_consumed() {
+        let mut memory = Mem::new();
+        let mut reserve = None;
+        let mut bridge = MemoryBridge {
+            mem: &mut memory,
+            reservation: &mut reserve,
+        };
+        let pointer = std::ptr::from_mut(&mut bridge).cast();
+        unsafe {
+            for width in [1, 2, 4, 8] {
+                ds_aot_exclusive_set(pointer, 0x4000, width);
+                assert_eq!(ds_aot_exclusive_test_clear(pointer, 0x4000, width), 1);
+                assert_eq!(ds_aot_exclusive_test_clear(pointer, 0x4000, width), 0);
+            }
+            ds_aot_exclusive_set(pointer, 0x4000, 4);
+            assert_eq!(ds_aot_exclusive_test_clear(pointer, 0x4000, 2), 0);
+            assert_eq!(ds_aot_exclusive_test_clear(pointer, 0x4000, 4), 0);
+            ds_aot_exclusive_set(pointer, 0x4000, 4);
+            assert_eq!(ds_aot_exclusive_test_clear(pointer, 0x4004, 4), 0);
+            assert_eq!(ds_aot_exclusive_test_clear(pointer, 0x4000, 4), 0);
+            ds_aot_exclusive_set(pointer, 0x4000, 4);
+            ds_aot_exclusive_clear(pointer);
+            assert_eq!(ds_aot_exclusive_test_clear(pointer, 0x4000, 4), 0);
+        }
+    }
+
+    #[test]
+    fn a32_rejected_exclusive_address_clears_reservation() {
+        let mut memory = Mem::new();
+        memory.set_null_segment_size(0x1000);
+        let mut reserve = None;
+        let mut bridge = MemoryBridge {
+            mem: &mut memory,
+            reservation: &mut reserve,
+        };
+        let pointer = std::ptr::from_mut(&mut bridge).cast();
+        unsafe {
+            ds_aot_exclusive_set(pointer, 0x4000, 4);
+            assert_eq!(ds_aot_exclusive_validate_arm(pointer, 0x4000, 4), 1);
+            assert_eq!(ds_aot_exclusive_test_clear(pointer, 0x4000, 4), 1);
+            for rejected in [0x10, 0x4001] {
+                ds_aot_exclusive_set(pointer, 0x4000, 4);
+                assert_eq!(ds_aot_exclusive_validate_arm(pointer, rejected, 4), 0);
+                assert_eq!(ds_aot_exclusive_test_clear(pointer, 0x4000, 4), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn bridge_keeps_null_sink_and_partial_range_checks() {
+        let mut memory = Mem::new();
+        memory.set_null_segment_size(0x1000);
+        let mut reserve = None;
+        let mut bridge = MemoryBridge {
+            mem: &mut memory,
+            reservation: &mut reserve,
+        };
+        let pointer = std::ptr::from_mut(&mut bridge).cast();
+        let payload = [0xc0, 0xde, 0x12, 0x34];
+        let mut out = [0xff_u8; 4];
+        unsafe {
+            assert_eq!(write_memory(pointer, 3, payload.as_ptr(), 4), 1);
+            assert_eq!(read_memory(pointer, 3, out.as_mut_ptr(), 4), 1);
+            assert_eq!(
+                out, [0; 4],
+                "NULL-region writes must not alter the read stub"
+            );
+            ds_aot_exclusive_set(pointer, 0x0fff, 4);
+            assert_eq!(ds_aot_exclusive_test_clear(pointer, 0x0fff, 4), 1);
+            assert_eq!(write_memory(pointer, 0x0fff, payload.as_ptr(), 4), 0);
+            assert_eq!(ds_aot_exclusive_test_clear(pointer, 0x0fff, 4), 0);
+            out.fill(0xa5);
+            assert_eq!(read_memory(pointer, 0x0fff, out.as_mut_ptr(), 4), 0);
+            assert_eq!(out, [0xa5; 4]);
+        }
+    }
+
+    #[test]
+    fn translated_exclusive_pair_does_not_survive_context_switch() {
+        let mut cpu = Cpu::new(None);
+        let mut memory = Mem::new();
+        memory
+            .bytes_at_mut(Ptr::from_bits(0x3000), 4)
+            .copy_from_slice(&0x1234_5678_u32.to_le_bytes());
+        cpu.regs_mut()[Cpu::PC] = 0x6000;
+        cpu.regs_mut()[1] = 0x3000;
+        cpu.regs_mut()[2] = 0xaabb_ccdd;
+        assert_eq!(cpu.run_or_step(&mut memory, None), CpuState::Normal);
+        assert_eq!(cpu.regs()[0], 0x1234_5678);
+        assert_eq!(cpu.run_or_step(&mut memory, None), CpuState::Normal);
+        assert_eq!(cpu.regs()[0], 0);
+        assert_eq!(read_word(&memory, 0x3000), Some(0xaabb_ccdd));
+        cpu.regs_mut()[Cpu::PC] = 0x6000;
+        cpu.regs_mut()[2] = 0x0102_0304;
+        assert_eq!(cpu.run_or_step(&mut memory, None), CpuState::Normal);
+        let mut second = super::super::CpuContext::new();
+        cpu.swap_context(&mut second);
+        cpu.swap_context(&mut second);
+        assert_eq!(cpu.run_or_step(&mut memory, None), CpuState::Normal);
+        assert_eq!(cpu.regs()[0], 1);
+        assert_eq!(read_word(&memory, 0x3000), Some(0xaabb_ccdd));
+    }
 
     #[test]
     fn frame_layout_matches_native_header() {
