@@ -272,11 +272,7 @@ pub(super) fn copy_es2_surface_to_layer(
     match result {
         Ok(frame) => {
             present_surface(env, drawable, frame);
-            log_once!(
-                "[IOSPerf] IOSurface GLES2 to GLES1 compositor active: {}x{}",
-                dimensions.0,
-                dimensions.1,
-            );
+            log_once!("[IOSPerf] IOSurface GLES2 to GLES1 compositor active");
             true
         }
         Err(error) => {
