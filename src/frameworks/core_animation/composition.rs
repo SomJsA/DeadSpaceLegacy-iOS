@@ -31,6 +31,8 @@ use std::time::{Duration, Instant};
 pub(super) struct State {
     texture_framebuffer: Option<(GLuint, GLuint)>,
     recomposite_next: Option<Instant>,
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    recent_game_frame_until: Option<Instant>,
     fps_counter: Option<FpsCounter>,
     misc_gl_objects: Option<MiscGlObjects>,
 }
@@ -69,6 +71,27 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
     // absent window further down.
     if env.window.is_none() {
         return None;
+    }
+
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    {
+        static PRESENT_DRIVEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *PRESENT_DRIVEN.get_or_init(|| {
+            env.bundle.bundle_identifier() == "com.ea.deadspace.bv"
+                && env.bundle.bundle_version() == "1.3.34"
+                && std::env::var("TOUCHHLE_IOS_PRESENT_DRIVEN_COMPOSITE").as_deref() == Ok("1")
+        }) {
+            let now = Instant::now();
+            let state = &mut env.framework_state.core_animation.composition;
+            if force {
+                // EAGL submitted a new game frame. Defer redundant NSRunLoop
+                // redraws briefly and keep the normal timer for UIKit-only UI.
+                state.recent_game_frame_until = now.checked_add(Duration::from_millis(200));
+                log_once!("[IOSPerf] present-driven composition active (200 ms UIKit timer fallback)");
+            } else if let Some(due) = state.recent_game_frame_until.filter(|due| *due > now) {
+                return Some(due);
+            }
+        }
     }
 
     let mut animation_state = animation::State::default();
