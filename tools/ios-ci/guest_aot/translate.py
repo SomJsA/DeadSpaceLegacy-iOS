@@ -42,6 +42,7 @@ class Instruction:
     size: int
     mnemonic: str
     condition: int
+    linear: bool
     statements: tuple[str, ...] | None
 
     @property
@@ -185,8 +186,11 @@ class Compiler:
                 self.covered[mode_name + "_lowered"] += 1
 
             condition = 14 if instruction.cc in {0, a.ARM_CC_AL} else instruction.cc - 1
+            linear = (instruction.insn_name() not in BRANCHES | {"svc"}
+                      and capstone.CS_GRP_JUMP not in instruction.groups
+                      and a.ARM_REG_PC not in instruction.regs_access()[1])
             self.instructions[pc >> PAGE_SHIFT].append(Instruction(
-                key, raw, instruction.size, instruction.mnemonic, condition,
+                key, raw, instruction.size, instruction.mnemonic, condition, linear,
                 None if status is None else tuple(status),
             ))
             queue.extend(self.next_paths(instruction, thumb))
@@ -197,12 +201,27 @@ class Compiler:
                 "unsupported_examples": dict(self.problem_samples)}
 
 
-def render_case(instruction):
+def render_case(instruction, label=False, successor=None):
     key, pc = instruction.key, instruction.pc
     raw = f"UINT32_C(0x{instruction.encoding:08x})"
     next_pc = f"UINT32_C(0x{pc + instruction.size:08x})"
     lines = [f"    case 0x{key:08x}: {{"]
+    if label:
+        lines += [f"      guest_{key:08x}:;"]
     check_it = key & 1 and not instruction.mnemonic.startswith("it")
+
+    def finish(indent, check_state=False):
+        lead = " " * indent
+        out = []
+        if successor is not None:
+            pc_literal = f"UINT32_C(0x{successor & ~1:08x})"
+            # The compiler knows the sequential PC and mode for most
+            # instructions. Confirm both for the few with an implicit write.
+            state = (f" && s->regs[15] == {pc_literal} && ((s->cpsr >> 5) & 1) == {key & 1}"
+                     if check_state else "")
+            out += [f"{lead}if (s->ticks_left && --span_left && {pc_literal} < s->stop_before_pc{state})",
+                    f"{lead}    goto guest_{successor:08x};"]
+        return out + [f"{lead}return DS_AOT_CONTINUE;"]
 
     if check_it:
         lines += ["        uint32_t itstate = aot_itstate(s);",
@@ -211,15 +230,14 @@ def render_case(instruction):
                   "            --s->ticks_left;",
                   f"            s->regs[15] = {next_pc};",
                   "            aot_advance_it(s, itstate);",
-                  "            return DS_AOT_CONTINUE;",
-                  "        }"]
+                  *finish(12), "        }"]
     if instruction.condition != 14:
         lines += [f"        if (!aot_condition(s, {instruction.condition})) {{",
                   "            --s->ticks_left;",
                   f"            s->regs[15] = {next_pc};"]
         if check_it:
             lines += ["            if (in_it) aot_advance_it(s, itstate);"]
-        lines += ["            return DS_AOT_CONTINUE;", "        }"]
+        lines += [*finish(12), "        }"]
 
     if instruction.statements is None:
         lines += [f"        s->fault_encoding = {raw};",
@@ -233,11 +251,11 @@ def render_case(instruction):
         lines.append("        " + statement.replace("return DS_AOT_MEMORY_FAULT;", fault))
     if check_it:
         lines += ["        if (in_it) aot_advance_it(s, itstate);"]
-    lines += ["        return DS_AOT_CONTINUE;", "    }"]
+    lines += [*finish(8, check_state=True), "    }"]
     return lines
 
 
-def render_pages(instructions, output, digest, base):
+def render_pages(instructions, output, digest, base, linear=False):
     output.mkdir(parents=True, exist_ok=True)
     numbers = sorted(instructions)
     page_files = []
@@ -247,18 +265,33 @@ def render_pages(instructions, output, digest, base):
         if float_ops is not None:
             lines += [float_ops.C_HELPERS.replace("static inline ", "static inline __attribute__((unused)) "), ""]
         for number in pages:
+            page_instructions = sorted(instructions[number], key=lambda item: item.key)
+            linked = {}
+            if linear:
+                starts = {item.key for item in page_instructions}
+                for insn in page_instructions:
+                    successor = insn.key + insn.size
+                    if successor in starts and insn.linear and insn.statements is not None:
+                        linked[insn.key] = successor
+            targets = set(linked.values())
             lines += [f"uint32_t ds_aot_page_{number}(DSAotFrame *s, uint32_t address) {{",
-                      "    DSAotFrame *b = s;", "    (void)b;", "    switch (address) {"]
-            for instruction in sorted(instructions[number], key=lambda item: item.key):
-                lines.extend(render_case(instruction))
+                      "    DSAotFrame *b = s;", "    (void)b;"]
+            if linked:
+                lines += ["    uint32_t span_left = 32;"]
+            lines += ["    switch (address) {"]
+            for instruction in page_instructions:
+                lines.extend(render_case(
+                    instruction, instruction.key in targets, linked.get(instruction.key),
+                ))
             lines += ["    default: return DS_AOT_MISSING_PC;", "    }", "}", ""]
         name = f"page-{pages[0]:04x}.c"
         (output / name).write_text("\n".join(lines), encoding="utf-8", newline="\n")
         page_files.append(name)
 
     hash_bytes = ", ".join(f"0x{byte:02x}" for byte in bytes.fromhex(digest))
+    abi_define = "DS_AOT_BLOCK_ABI_VERSION" if linear else "DS_AOT_ABI_VERSION"
     lines = ['#include "aot_abi.h"', "",
-             "uint32_t ds_aot_abi_version(void) { return DS_AOT_ABI_VERSION; }",
+             "uint32_t ds_aot_abi_version(void) { return " + ("2" if linear else "1") + "; }",
              f"uint32_t ds_aot_guest_image_base(void) {{ return 0x{base:08x}; }}",
              "const uint8_t *ds_aot_guest_sha256(void) {",
              f"    static const uint8_t digest[32] = {{{hash_bytes}}};",
@@ -298,7 +331,8 @@ def append_instructions(aggregate, compiler):
         aggregate[page].extend(members)
 
 
-def compile_manifest(manifest, output, seeds=(), whole=False, limit=None, fixture=False, dylibs=None):
+def compile_manifest(manifest, output, seeds=(), whole=False, limit=None, fixture=False,
+                     dylibs=None, linear=False):
     image, binary, digest = load_input(manifest, fixture=fixture)
     entry = image["entry"]["address"] | int(image["entry"]["isa"] == "thumb")
     roots = roots_for(image, entry, seeds, whole)
@@ -334,11 +368,11 @@ def compile_manifest(manifest, output, seeds=(), whole=False, limit=None, fixtur
                 "sha256": code_digest,
             })
         report["dependency_coverage"] = dep_reports
-    files = render_pages(instructions, output, digest, image["load_address"])
+    files = render_pages(instructions, output, digest, image["load_address"], linear=linear)
     report.update({"guest_sha256": digest, "entry": entry, "whole_input": whole,
                    "root_count": len(roots), "capstone": capstone.__version__,
                    "instruction_budget": limit, "generated_sources": files,
-                   "dependency_images": dep_metadata})
+                   "dependency_images": dep_metadata, "abi": 2 if linear else 1})
     (output / "coverage.json").write_text(
         json.dumps(report, indent=2) + "\n", encoding="utf-8", newline="\n",
     )
@@ -356,6 +390,8 @@ def main():
                         help="extra known entry VA, bit zero selects Thumb")
     parser.add_argument("--limit", type=int, help="bound the exploratory address sweep per image")
     parser.add_argument("--dylibs", type=Path, help="verified dependency registry dylibs.json")
+    parser.add_argument("--linear", action="store_true",
+                        help="emit ABI v2 straight-line paths within the runtime hook boundary")
     args = parser.parse_args()
     try:
         if args.limit is not None and args.limit <= 0:
@@ -363,7 +399,8 @@ def main():
         if (args.output / "coverage.json").exists():
             raise ValueError("use a fresh output directory so old generated files can't be linked")
         report = compile_manifest(
-            args.input, args.output, args.seed, args.all_symbols, args.limit, dylibs=args.dylibs,
+            args.input, args.output, args.seed, args.all_symbols, args.limit,
+            dylibs=args.dylibs, linear=args.linear,
         )
         print(json.dumps({field: report[field] for field in
                           ("guest_sha256", "entry", "coverage", "unresolved", "pending_targets")}))

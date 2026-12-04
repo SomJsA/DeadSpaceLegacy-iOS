@@ -54,6 +54,7 @@ class Frame(ctypes.Structure):
         ("memory", ctypes.c_void_p), ("read", READ), ("write", WRITE),
         ("ticks_left", ctypes.c_uint64), ("svc_number", ctypes.c_uint32),
         ("fault_encoding", ctypes.c_uint32),
+        ("stop_before_pc", ctypes.c_uint32),
     ]
 
 
@@ -66,6 +67,7 @@ def main():
     parser.add_argument("--clang", type=Path, required=True)
     parser.add_argument("--objcopy", type=Path, required=True)
     parser.add_argument("--abi-dir", type=Path, required=True)
+    parser.add_argument("--linear", action="store_true")
     args = parser.parse_args()
 
     root = Path(__file__).resolve().parent
@@ -93,8 +95,8 @@ def main():
                                     {"address": 0x1092, "modes": ["thumb"]}]}
         }))
         generated = work / "generated"
-        report = compile_manifest(manifest, generated, whole=True, fixture=True)
-        common = [args.clang, "-O2", "-ffreestanding", "-Werror", "-Wall",
+        report = compile_manifest(manifest, generated, whole=True, fixture=True, linear=args.linear)
+        common = [args.clang, "-O2", "-ffreestanding", "-ffp-contract=off", "-Werror", "-Wall",
                   "-I", root, "-I", args.abi_dir]
         paths = [generated / name for name in report["generated_sources"]]
         for path in paths:
@@ -115,70 +117,93 @@ def main():
             linker = ["-shared", "-fPIC", "-nostdlib"]
         run(*common, *linker, *paths, "-o", library)
         handle = ctypes.CDLL(str(library))
-        dispatch = handle.ds_aot_dispatch
-        dispatch.argtypes = [ctypes.POINTER(Frame), ctypes.c_uint32]
-        dispatch.restype = ctypes.c_uint32
-        assert handle.ds_aot_abi_version() == 1
-        assert handle.ds_aot_guest_image_base() == 0x1000
+        try:
+            dispatch = handle.ds_aot_dispatch
+            dispatch.argtypes = [ctypes.POINTER(Frame), ctypes.c_uint32]
+            dispatch.restype = ctypes.c_uint32
+            assert handle.ds_aot_abi_version() == (2 if args.linear else 1)
+            assert handle.ds_aot_guest_image_base() == 0x1000
 
-        memory = bytearray(128)
-        memory[32] = 0x22
+            memory = bytearray(128)
+            memory[32] = 0x22
 
-        @READ
-        def read(_, address, dest, size):
-            if address + size > len(memory):
-                return 0
-            for idx in range(size):
-                dest[idx] = memory[address + idx]
-            return 1
+            @READ
+            def read(_, address, dest, size):
+                if address + size > len(memory):
+                    return 0
+                for idx in range(size):
+                    dest[idx] = memory[address + idx]
+                return 1
 
-        @WRITE
-        def write(_, address, src, size):
-            if address + size > len(memory):
-                return 0
-            for idx in range(size):
-                memory[address + idx] = src[idx]
-            return 1
+            @WRITE
+            def write(_, address, src, size):
+                if address + size > len(memory):
+                    return 0
+                for idx in range(size):
+                    memory[address + idx] = src[idx]
+                return 1
 
-        frame = Frame()
-        frame.read = read
-        frame.write = write
-        frame.regs[3] = 32
-        frame.regs[4] = 0x1081
-        frame.regs[5] = 0x1040
-        frame.regs[15] = 0x1000
-        frame.ticks_left = 37
+            frame = Frame()
+            frame.read = read
+            frame.write = write
+            frame.regs[3] = 32
+            frame.regs[4] = 0x1081
+            frame.regs[5] = 0x1040
+            frame.regs[15] = 0x1000
+            frame.ticks_left = 37
 
-        def step():
-            return dispatch(ctypes.byref(frame), frame.regs[15] | ((frame.cpsr >> 5) & 1))
+            def step():
+                return dispatch(ctypes.byref(frame), frame.regs[15] | ((frame.cpsr >> 5) & 1))
 
-        for idx in range(14):
-            assert step() == 0, f"unexpected result at step {idx}, PC 0x{frame.regs[15]:x}"
-        assert frame.regs[15] == 0x1040
-        assert frame.regs[0] == 0
-        assert frame.regs[1] == 0x22 + 36 * 2
-        assert frame.regs[2] == 8
-        assert frame.regs[3] == 36 and memory[36] == 0x22
-        assert frame.cpsr >> 28 == 6
-        assert frame.ticks_left == 23 and not (frame.cpsr & 32)
-        assert step() == 1 and frame.svc_number == 31 and frame.regs[15] == 0x1044
-        assert step() == 3 and frame.fault_encoding != 0 and frame.regs[15] == 0x1044
-        frame.regs[15] = 0x1092
-        frame.cpsr |= 32
-        frame.regs[3] = len(memory)
-        assert step() == 2 and frame.regs[15] == 0x1092
-        frame.regs[15] = 0x800000
-        snapshot = bytes(frame)
-        assert step() == 4 and bytes(frame) == snapshot
-        frame.ticks_left = 0
-        snapshot = bytes(frame)
-        assert step() == 0 and bytes(frame) == snapshot
+            if args.linear:
+                frame.stop_before_pc = 0xFFFFFFFF
+                frame.ticks_left = 2
+                assert step() == 0
+                assert frame.regs[15] == 0x1008 and frame.ticks_left == 0
+                assert frame.regs[1] == 0 and frame.regs[3] == 32
+                frame.regs[15] = 0x1000
+                frame.ticks_left = 37
+                frame.cpsr = 0
+                frame.stop_before_pc = 0x100C
+                assert step() == 0
+                assert frame.regs[15] == 0x100C and frame.ticks_left == 34
+                # The stopped-before load must not have already changed r1/r3.
+                assert frame.regs[1] == 0 and frame.regs[3] == 32
+                frame.stop_before_pc = 0xFFFFFFFF
+                assert step() == 0
+                assert frame.regs[15] == 0x1080 and frame.ticks_left == 29
+                assert step() == 0
+            else:
+                for idx in range(14):
+                    assert step() == 0, f"unexpected result at step {idx}, PC 0x{frame.regs[15]:x}"
+            assert frame.regs[15] == 0x1040
+            assert frame.regs[0] == 0
+            assert frame.regs[1] == 0x22 + 36 * 2
+            assert frame.regs[2] == 8
+            assert frame.regs[3] == 36 and memory[36] == 0x22
+            assert frame.cpsr >> 28 == 6
+            assert frame.ticks_left == 23 and not (frame.cpsr & 32)
+            assert step() == 1 and frame.svc_number == 31 and frame.regs[15] == 0x1044
+            assert step() == 3 and frame.fault_encoding != 0 and frame.regs[15] == 0x1044
+            frame.regs[15] = 0x1092
+            frame.cpsr |= 32
+            frame.regs[3] = len(memory)
+            assert step() == 2 and frame.regs[15] == 0x1092
+            frame.regs[15] = 0x800000
+            snapshot = bytes(frame)
+            assert step() == 4 and bytes(frame) == snapshot
+            frame.ticks_left = 0
+            snapshot = bytes(frame)
+            assert step() == 0 and bytes(frame) == snapshot
 
-        # Free the library before the Windows temporary directory removes it.
-        if sys.platform == "win32":
-            import _ctypes
-            _ctypes.FreeLibrary(handle._handle)
-        print("ARM/Thumb state, interworking, IT, memory, SVC, missing PC, budgets and native iOS objects verified.")
+        finally:
+            # Free the DLL before Windows removes the temporary directory.
+            if sys.platform == "win32":
+                import _ctypes
+                _ctypes.FreeLibrary(handle._handle)
+    print("ARM/Thumb state, interworking, IT, memory, SVC, missing PC, budgets and native iOS objects verified.")
+    if args.linear:
+        print("ABI v2 visits the Rust stop-before boundary without executing that instruction.")
 
 
 if __name__ == "__main__":
