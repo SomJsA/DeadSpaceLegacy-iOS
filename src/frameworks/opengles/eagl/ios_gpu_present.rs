@@ -14,7 +14,9 @@ use crate::gles::{GLESContext, GLESImplementation};
 use crate::ios_surface_present::{Frame, Surface};
 use crate::objc::id;
 use crate::Environment;
-use std::sync::OnceLock;
+use std::cell::RefCell;
+use std::sync::{atomic::Ordering, OnceLock};
+use std::time::{Duration, Instant};
 
 extern "C" {
     fn touchhle_ios_eagl_sharegroup() -> usize;
@@ -150,6 +152,66 @@ pub(super) fn copy_to_layer(
     copied
 }
 
+#[derive(Default)]
+struct SurfaceCopyTiming {
+    consumer_sync: Duration,
+    copy_submit: Duration,
+    producer_sync: Duration,
+}
+
+#[derive(Default)]
+struct SurfaceCopyWindow {
+    started: Option<Instant>,
+    first_frame: Option<u64>,
+    reused: u64,
+    allocated: u64,
+    timing: SurfaceCopyTiming,
+}
+
+impl SurfaceCopyWindow {
+    fn record(&mut self, frame: u64, reused: bool, timing: SurfaceCopyTiming, now: Instant) {
+        let first_frame = *self.first_frame.get_or_insert(frame);
+        if reused {
+            self.reused += 1;
+        } else {
+            self.allocated += 1;
+        }
+        self.timing.consumer_sync += timing.consumer_sync;
+        self.timing.copy_submit += timing.copy_submit;
+        self.timing.producer_sync += timing.producer_sync;
+        let elapsed = now.saturating_duration_since(*self.started.get_or_insert(now));
+        if elapsed >= Duration::from_secs(2) {
+            log!(
+                "[IOSPerf] IOSurface stages first_frame={first_frame} last_frame={frame} window_ms={:.3} frames={} surface_allocations={} surface_reuses={} consumer_sync_calls={} consumer_sync_ms={:.3} copy_submit_ms={:.3} producer_sync_ms={:.3}",
+                elapsed.as_secs_f64() * 1000.0,
+                self.allocated + self.reused,
+                self.allocated,
+                self.reused,
+                self.reused,
+                self.timing.consumer_sync.as_secs_f64() * 1000.0,
+                self.timing.copy_submit.as_secs_f64() * 1000.0,
+                self.timing.producer_sync.as_secs_f64() * 1000.0,
+            );
+            *self = Self {
+                started: Some(now),
+                ..Self::default()
+            };
+        }
+    }
+}
+
+thread_local! {
+    // Separate from the general profiler's top-symbol rows, where a short
+    // submission or sync can be omitted when larger calls fill the window.
+    static SURFACE_COPY_WINDOW: RefCell<SurfaceCopyWindow> = RefCell::new(SurfaceCopyWindow::default());
+}
+
+fn time_surface_operation(profile: bool, operation: impl FnOnce()) -> Duration {
+    let started = profile.then(Instant::now);
+    operation();
+    started.map_or(Duration::ZERO, |start| start.elapsed())
+}
+
 /// Copy the resolved GLES2 renderbuffer into storage sampled by the GLES1
 /// compositor, keeping the normal CALayer tree and all overlay passes.
 pub(super) fn copy_es2_surface_to_layer(
@@ -190,6 +252,9 @@ pub(super) fn copy_es2_surface_to_layer(
         (width as u32, height as u32)
     };
     let previous = previous.filter(|frame| frame.dimensions == dimensions);
+    let reused = previous.is_some();
+    let profile = crate::ds_execution_profile::enabled();
+    let mut timing = SurfaceCopyTiming::default();
     let result = (|| {
         let surface = match &previous {
             Some(frame) => frame.surface.clone(),
@@ -197,9 +262,10 @@ pub(super) fn copy_es2_surface_to_layer(
         };
         let texture = {
             let mut compositor = env.window.as_mut().unwrap().make_internal_gl_ctx_current();
-            if previous.is_some() {
+            if reused {
                 // The last composite may still be sampling the surface.
-                unsafe { compositor.Finish() };
+                timing.consumer_sync =
+                    time_surface_operation(profile, || unsafe { compositor.Finish() });
             }
             surface
                 .texture(false)
@@ -236,16 +302,20 @@ pub(super) fn copy_es2_surface_to_layer(
             let status = gles.CheckFramebufferStatusOES(gl::FRAMEBUFFER_OES);
             if status == gl::FRAMEBUFFER_COMPLETE_OES {
                 gles.BindTexture(gl::TEXTURE_2D, producer_texture.get());
-                gles.CopyTexSubImage2D(
-                    gl::TEXTURE_2D,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    dimensions.0 as _,
-                    dimensions.1 as _,
-                );
+                // This is the wall time to return from the submission call.
+                // The driver can do part of the wait before this call returns.
+                timing.copy_submit = time_surface_operation(profile, || {
+                    gles.CopyTexSubImage2D(
+                        gl::TEXTURE_2D,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        dimensions.0 as _,
+                        dimensions.1 as _,
+                    );
+                });
             }
             gles.BindFramebufferOES(gl::FRAMEBUFFER_OES, previous_fbo as _);
             gles.BindTexture(gl::TEXTURE_2D, previous_binding as _);
@@ -257,7 +327,7 @@ pub(super) fn copy_es2_surface_to_layer(
             }
             // Distinct EAGL sharegroups have no common GL fence. Complete the
             // write before exposing storage to the compositor.
-            gles.Finish();
+            timing.producer_sync = time_surface_operation(profile, || gles.Finish());
         }
         Ok(Frame {
             surface,
@@ -272,6 +342,14 @@ pub(super) fn copy_es2_surface_to_layer(
     match result {
         Ok(frame) => {
             present_surface(env, drawable, frame);
+            if profile {
+                let frame = crate::window::DS_FRAME_COUNTER.load(Ordering::Relaxed);
+                SURFACE_COPY_WINDOW.with(|window| {
+                    window
+                        .borrow_mut()
+                        .record(frame, reused, timing, Instant::now())
+                });
+            }
             log_once!("[IOSPerf] IOSurface GLES2 to GLES1 compositor active");
             true
         }
