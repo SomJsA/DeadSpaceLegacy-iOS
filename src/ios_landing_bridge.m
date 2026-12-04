@@ -50,6 +50,9 @@ int32_t touchhle_ios_fps_limit_preference(void) {
 @end
 
 static BOOL launcherSettingsDirty;
+static bool includedGamePresent;
+static bool localGamePresent;
+static int32_t gameSourceRequest;
 static int32_t saveSlotRequest = -1;
 
 typedef struct {
@@ -317,14 +320,22 @@ bool touchhle_ios_landing_set(SDL_Window *sdlWindow, const char *text, const cha
         options.showsMenuAsPrimaryAction = YES;
         options.menu = [UIMenu menuWithChildren:@[
             [UIDeferredMenuElement elementWithUncachedProvider:^(void (^complete)(NSArray<UIMenuElement *> *)) {
-                complete(@[
+                NSMutableArray<UIMenuElement *> *items = [NSMutableArray arrayWithArray:@[
                     numberMenu(@"Frame Rate", @"DSHostFrameRateLimit",
                         @[@"Game Default", @"30 FPS", @"60 FPS", @"70 FPS", @"Unlimited"],
                         @[@0, @30, @60, @70, @(-1)], 0),
                     textLayerMenu(),
                     numberMenu(@"Texture Tier on Import", textureTierKey,
                         @[@"Original", @"2×", @"4×", @"6×"], @[@0, @2, @4, @6], 2),
-                ]);
+                ]];
+                if (includedGamePresent && localGamePresent) {
+                    UIAction *included = [UIAction actionWithTitle:@"Use Included Game" image:nil identifier:nil
+                        handler:^(UIAction *action) { (void)action; gameSourceRequest = 1; }];
+                    UIAction *local = [UIAction actionWithTitle:@"Use Local Game" image:nil identifier:nil
+                        handler:^(UIAction *action) { (void)action; gameSourceRequest = 2; }];
+                    [items addObject:[UIMenu menuWithTitle:@"Game Data" children:@[included, local]]];
+                }
+                complete(items);
             }]
         ]];
         UIStackView *actions = [[UIStackView alloc]
@@ -388,6 +399,17 @@ bool touchhle_ios_landing_take_play(SDL_Window *window) {
     BOOL requested = overlay.playRequested;
     overlay.playRequested = NO;
     return requested;
+}
+
+void touchhle_ios_landing_sources(bool included, bool local) {
+    includedGamePresent = included;
+    localGamePresent = local;
+}
+
+int32_t touchhle_ios_landing_take_source(void) {
+    int32_t request = gameSourceRequest;
+    gameSourceRequest = 0;
+    return request;
 }
 
 bool touchhle_ios_landing_take_settings(void) {

@@ -161,7 +161,7 @@ def package(root, binary, simulator=False, *, device_family='ipad'):
               'provisioning_profile':False,'entitlements':{},'jit':False,'wx_segments':False,
               'embedded_native_frameworks':[],'embedded_native_dylibs':[],
               'hle_support_libraries':'ARM32 guest support data in host-resources.zip, never native executable code',
-              'cpu_features':['cpu-interpreter'],'game_ipa_bundled':False,
+              'cpu_features':['cpu-interpreter'],'game_ipa_bundled':False,'bundled_game_schema':1,
               'macho':macho,'runtime_validation':'pending','known_limitations':[
               'Physical-device game execution remains pending',
               'Simulator mobile setup smoke is not full-game or real-device acceptance',

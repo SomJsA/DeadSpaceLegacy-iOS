@@ -29,6 +29,8 @@ extern "C" {
     fn touchhle_ios_landing_take_play(window: *mut sdl2_sys::SDL_Window) -> bool;
     fn touchhle_ios_landing_tier() -> i32;
     fn touchhle_ios_landing_take_settings() -> bool;
+    fn touchhle_ios_landing_sources(included: bool, local: bool);
+    fn touchhle_ios_landing_take_source() -> i32;
     fn touchhle_ios_landing_take_save_slot() -> i32;
     fn touchhle_ios_take_folder(action: *mut i32, handle: *mut *mut c_void) -> bool;
     fn touchhle_ios_coordinate_folder(
@@ -183,11 +185,20 @@ fn refresh(
     resource: Option<&LaunchResource>,
     notice: &str,
     importing: bool,
+    included: Option<&LaunchResource>,
+    asset_root: &Path,
 ) -> Result<(), String> {
     let asset = match resource {
-        Some(resource) if resource.textures.is_some() => "1.3.34 + HD textures",
-        Some(_) => "Dead Space 1.3.34",
-        None => "Import an original 1.3.34 IPA or vandal.marker.",
+        Some(resource) => {
+            let from_app = included.is_some_and(|included| included.ipa == resource.ipa);
+            match (&resource.textures, from_app) {
+                (Some(textures), true) => format!("Included 1.3.34 · HD {}×", textures.tier),
+                (None, true) => "Included 1.3.34 · DATA".to_owned(),
+                (Some(textures), false) => format!("Local 1.3.34 · HD {}×", textures.tier),
+                (None, false) => "Local Dead Space 1.3.34".to_owned(),
+            }
+        }
+        None => "Import an original 1.3.34 IPA or vandal.marker.".to_owned(),
     };
     let message = format!("Dead Space No-JIT Host 0.4.2\n\n{asset}\n{notice}");
     let message = CString::new(message.replace('\0', " ")).map_err(|e| e.to_string())?;
@@ -198,6 +209,10 @@ fn refresh(
             return Err("Could not attach the mobile launcher".into());
         }
         touchhle_ios_landing_controls(window.raw(), resource.is_some(), importing);
+        touchhle_ios_landing_sources(
+            included.is_some(),
+            storage::selected(asset_root).is_ok_and(|resource| resource.is_some()),
+        );
     }
     eprintln!("[IOSHost] setup frame-rate preference: {}", setting.subtitle);
     Ok(())
@@ -223,11 +238,20 @@ pub fn show(documents: &Path) -> Result<Option<PreparedLaunch>, String> {
     if let Err(error) = apply_pending_preferences(documents, &mut state) {
         notice = error;
     }
-    let mut resource = match storage::selected(&state.assets) {
+    let executable = std::env::current_exe().map_err(|e| e.to_string())?;
+    let bundle = executable.parent().ok_or("App bundle is missing")?;
+    let included = match storage::bundled(bundle) {
         Ok(resource) => resource,
         Err(error) => {
             notice = error.to_string();
             None
+        }
+    };
+    let mut resource = match storage::selected_for_host(&state.assets, included.as_ref()) {
+        Ok(resource) => resource,
+        Err(error) => {
+            notice = error.to_string();
+            included.clone()
         }
     };
     // The controlled simulator game workflow has no human to press Play.
@@ -254,7 +278,7 @@ pub fn show(documents: &Path) -> Result<Option<PreparedLaunch>, String> {
     let context = window.gl_create_context()?;
     window.gl_make_current(&context)?;
     gl::load_with(|name| video.gl_get_proc_address(name).cast());
-    refresh(&window, resource.as_ref(), &notice, false)?;
+    refresh(&window, resource.as_ref(), &notice, false, included.as_ref(), &state.assets)?;
     #[cfg(target_abi = "sim")]
     if std::env::var_os("TOUCHHLE_IOS_VALIDATE_LANDING_OVERLAY").is_some() {
         let message = c"Dead Space No-JIT Host 0.4.2";
@@ -264,7 +288,7 @@ pub fn show(documents: &Path) -> Result<Option<PreparedLaunch>, String> {
         } {
             return Err("Simulator UIKit host overlay validation failed".into());
         }
-        refresh(&window, resource.as_ref(), &notice, false)?;
+        refresh(&window, resource.as_ref(), &notice, false, included.as_ref(), &state.assets)?;
         eprintln!("[IOSHost] setup overlay passed safe area, hit testing and SDL drawable restoration");
     }
     eprintln!("[IOSHost] mobile-landing-ready");
@@ -287,15 +311,15 @@ pub fn show(documents: &Path) -> Result<Option<PreparedLaunch>, String> {
                 sdl2::event::Event::Window { .. } => dirty = true,
                 sdl2::event::Event::AppDidEnterForeground { .. } => {
                     if import.is_none() && folder.is_none() {
-                        match storage::selected(&state.assets) {
+                        match storage::selected_for_host(&state.assets, included.as_ref()) {
                             Ok(found) => resource = found,
                             Err(error) => {
-                                resource = None;
+                                resource = included.clone();
                                 notice = error.to_string();
                             }
                         }
                     }
-                    refresh(&window, resource.as_ref(), &notice, import.is_some() || folder.is_some())?;
+                    refresh(&window, resource.as_ref(), &notice, import.is_some() || folder.is_some(), included.as_ref(), &state.assets)?;
                     dirty = true;
                 }
                 _ => (),
@@ -303,14 +327,25 @@ pub fn show(documents: &Path) -> Result<Option<PreparedLaunch>, String> {
         }
 
         if import.is_none() && folder.is_none() {
+            let source = unsafe { touchhle_ios_landing_take_source() };
+            if source != 0 {
+                notice = match storage::choose_source(&state.assets, included.as_ref(), source == 1) {
+                    Ok(chosen) => {
+                        resource = Some(chosen);
+                        String::new()
+                    }
+                    Err(error) => error.to_string(),
+                };
+                refresh(&window, resource.as_ref(), &notice, false, included.as_ref(), &state.assets)?;
+            }
             if let Some(message) = save_event(&window, documents, &state.saves) {
                 notice = message;
-                refresh(&window, resource.as_ref(), &notice, false)?;
+                refresh(&window, resource.as_ref(), &notice, false, included.as_ref(), &state.assets)?;
             }
             if let Some(job) = begin_folder(documents, &state, resource.as_ref()) {
                 folder = Some(job);
                 notice = "Working with the Files folder…".to_owned();
-                refresh(&window, resource.as_ref(), &notice, true)?;
+                refresh(&window, resource.as_ref(), &notice, true, included.as_ref(), &state.assets)?;
             } else if let Some(path) = picked_path(&window) {
                 let root = state.assets.clone();
                 let tier = match unsafe { touchhle_ios_landing_tier() } {
@@ -323,14 +358,14 @@ pub fn show(documents: &Path) -> Result<Option<PreparedLaunch>, String> {
                     storage::import_selected(&path, &root, tier).map_err(|e| e.to_string())
                 }));
                 notice = "Importing game resources…".to_owned();
-                refresh(&window, resource.as_ref(), &notice, true)?;
+                refresh(&window, resource.as_ref(), &notice, true, included.as_ref(), &state.assets)?;
             } else if unsafe { touchhle_ios_landing_take_play(window.raw()) } {
                 if let Some(game) = resource.as_ref() {
                     match storage::inspect_ipa(&game.ipa) {
                         Ok(()) => return Ok(resource.map(|resource| PreparedLaunch { resource, data_root: state.saves })),
                         Err(error) => {
                             notice = error.to_string();
-                            refresh(&window, resource.as_ref(), &notice, false)?;
+                            refresh(&window, resource.as_ref(), &notice, false, included.as_ref(), &state.assets)?;
                         }
                     }
                 }
@@ -345,7 +380,7 @@ pub fn show(documents: &Path) -> Result<Option<PreparedLaunch>, String> {
                 Ok(Err(error)) => notice = error,
                 Err(_) => notice = "The resource import failed.".to_owned(),
             }
-            refresh(&window, resource.as_ref(), &notice, false)?;
+            refresh(&window, resource.as_ref(), &notice, false, included.as_ref(), &state.assets)?;
         }
 
         if folder.as_ref().is_some_and(JoinHandle::is_finished) {
@@ -354,13 +389,13 @@ pub fn show(documents: &Path) -> Result<Option<PreparedLaunch>, String> {
                 Ok(Ok(FolderOutcome::Restored(next))) => {
                     state = next;
                     let status = apply_pending_preferences(documents, &mut state);
-                    match storage::selected(&state.assets) {
+                    match storage::selected_for_host(&state.assets, included.as_ref()) {
                         Ok(found) => {
                             resource = found;
                             status.err().unwrap_or_else(|| "Data folder restored. The previous data is retained.".to_owned())
                         }
                         Err(error) => {
-                            resource = None;
+                            resource = included.clone();
                             error.to_string()
                         }
                     }
@@ -368,10 +403,10 @@ pub fn show(documents: &Path) -> Result<Option<PreparedLaunch>, String> {
                 Ok(Err(error)) => error,
                 Err(_) => "The data folder operation failed.".to_owned(),
             };
-            refresh(&window, resource.as_ref(), &notice, false)?;
+            refresh(&window, resource.as_ref(), &notice, false, included.as_ref(), &state.assets)?;
         }
         if unsafe { touchhle_ios_landing_take_settings() } {
-            refresh(&window, resource.as_ref(), &notice, import.is_some() || folder.is_some())?;
+            refresh(&window, resource.as_ref(), &notice, import.is_some() || folder.is_some(), included.as_ref(), &state.assets)?;
         }
         if dirty {
             let (width, height) = window.drawable_size();

@@ -286,12 +286,9 @@ pub(crate) fn export(
         if let Some(source) = resource {
             resources::inspect_ipa(&source.ipa)?;
             record_file(&source.ipa, &temporary, "Game/DeadSpace.ipa", &mut entries)?;
-            if let Some(textures) = source.textures.as_deref().filter(|_| include_textures) {
-                let tier = textures.parent().and_then(Path::file_name).and_then(|part| part.to_str())
-                    .and_then(|name| name.rsplit_once('-')).map(|(_, tier)| tier)
-                    .filter(|tier| matches!(*tier, "2" | "4" | "6")).ok_or("Invalid installed texture tier")?;
-                record_tree(textures, &temporary, "Textures", &mut entries)?;
-                texture_tier = Some(tier);
+            if let Some(textures) = source.textures.as_ref().filter(|_| include_textures) {
+                record_tree(&textures.path, &temporary, "Textures", &mut entries)?;
+                texture_tier = Some(textures.tier);
             }
         }
         entries.sort_by(|left, right| left["path"].as_str().cmp(&right["path"].as_str()));
@@ -385,7 +382,7 @@ pub(crate) fn restore(root: &Path, backup: &Path, previous: &ActiveData) -> Resu
             if has_textures {
                 fs::rename(stage.join("Textures"), content.join("textures"))?;
             }
-            resources::write_settings(&stage, &json!({"resource": key}))?;
+            resources::write_settings(&stage, &json!({"resource": key, "resource_mode": "local"}))?;
         }
         fs::rename(&stage, &restored)?;
         let next = ActiveData {

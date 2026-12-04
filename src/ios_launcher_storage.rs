@@ -314,25 +314,102 @@ impl Drop for Staging<'_> {
 
 
 #[derive(Clone, Debug)]
+pub struct TexturePack {
+    pub path: PathBuf,
+    pub tier: &'static str,
+}
+
+#[derive(Clone, Debug)]
 pub struct LaunchResource {
     pub ipa: PathBuf,
-    pub textures: Option<PathBuf>,
+    pub textures: Option<TexturePack>,
+}
+
+fn texture_tier(value: &str) -> Option<&'static str> {
+    TIERS.into_iter().find(|tier| *tier == value)
+}
+
+pub(crate) fn bundled(app: &Path) -> Result<Option<LaunchResource>> {
+    let base = app.join("BundledGame");
+    let metadata = match fs::metadata(base.join("manifest.json")) {
+        Ok(metadata) if metadata.is_file() && metadata.len() <= MANIFEST_LIMIT => metadata,
+        Ok(_) => return Err("Invalid bundled game manifest".into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let file = File::open(base.join("manifest.json"))?;
+    let manifest: Value = serde_json::from_reader(file.take(metadata.len()))?;
+    if manifest["schema"].as_u64() != Some(1) {
+        return Err("Unsupported bundled game manifest".into());
+    }
+
+    let ipa = base.join("DeadSpace.ipa");
+    let bytes = fs::metadata(&ipa)?;
+    if !bytes.is_file() || bytes.len() == 0 || manifest["ipa"]["size"].as_u64() != Some(bytes.len()) {
+        return Err("The included 1.3.34 IPA is incomplete".into());
+    }
+    let textures = match manifest["edition"].as_str() {
+        Some("DATA") if manifest["texture_tier"].is_null() => None,
+        Some("HD") => {
+            let tier = manifest["texture_tier"].as_str().and_then(texture_tier)
+                .ok_or("Invalid included texture tier")?;
+            let path = base.join("textures");
+            if !has_textures(&path) {
+                return Err("The included HD textures are incomplete".into());
+            }
+            Some(TexturePack { path, tier })
+        }
+        _ => return Err("Unknown bundled game edition".into()),
+    };
+    Ok(Some(LaunchResource { ipa, textures }))
 }
 
 /// Read the explicitly selected import, or retain compatibility with a
 /// pristine IPA already placed in the app's Documents directory.
 pub fn selected(root: &Path) -> Result<Option<LaunchResource>> {
-    let settings = read_settings(root)?;
+    local_resource(root, &read_settings(root)?)
+}
+
+fn local_resource(root: &Path, settings: &Value) -> Result<Option<LaunchResource>> {
+    if let Some(id) = settings["resource"].as_str() {
+        let location = installed(root, settings)?;
+        let textures = id.split_once('-').and_then(|(_, tier)| texture_tier(tier))
+            .and_then(|tier| {
+                let path = location.join("textures");
+                has_textures(&path).then_some(TexturePack { path, tier })
+            });
+        return Ok(Some(LaunchResource { ipa: location.join("DeadSpace.ipa"), textures }));
+    }
     if settings.get("resource").is_some() {
-        let location = installed(root, &settings)?;
-        let textures = location.join("textures");
-        return Ok(Some(LaunchResource {
-            ipa: location.join("DeadSpace.ipa"),
-            textures: has_textures(&textures).then_some(textures),
-        }));
+        return Err("Invalid installed resource record".into());
     }
     let ipa = root.join("DeadSpace.ipa");
     Ok(ipa.is_file().then_some(LaunchResource { ipa, textures: None }))
+}
+
+pub(crate) fn selected_for_host(root: &Path, included: Option<&LaunchResource>) -> Result<Option<LaunchResource>> {
+    let settings = read_settings(root)?;
+    let choose_local = match settings["resource_mode"].as_str() {
+        Some("local") => true,
+        Some("included") => false,
+        _ => settings.get("resource").is_some(),
+    };
+    if let Some(included) = included.filter(|_| !choose_local) {
+        return Ok(Some(included.clone()));
+    }
+    Ok(local_resource(root, &settings)?.or_else(|| included.cloned()))
+}
+
+pub(crate) fn choose_source(root: &Path, included: Option<&LaunchResource>, use_included: bool) -> Result<LaunchResource> {
+    let mut settings = read_settings(root)?;
+    let resource = if use_included {
+        included.cloned().ok_or("This App does not contain a bundled game")?
+    } else {
+        local_resource(root, &settings)?.ok_or("Import game resources first")?
+    };
+    settings["resource_mode"] = json!(if use_included { "included" } else { "local" });
+    write_settings(root, &settings)?;
+    Ok(resource)
 }
 
 pub fn import_selected(path: &Path, root: &Path, preferred: &str) -> Result<LaunchResource> {
@@ -346,6 +423,6 @@ pub fn import_selected(path: &Path, root: &Path, preferred: &str) -> Result<Laun
         "original"
     };
     let resource = import(path, root, tier)?;
-    write_settings(root, &json!({"resource": resource}))?;
+    write_settings(root, &json!({"resource": resource, "resource_mode": "local"}))?;
     selected(root)?.ok_or_else(|| "The newly imported resource is missing".into())
 }
