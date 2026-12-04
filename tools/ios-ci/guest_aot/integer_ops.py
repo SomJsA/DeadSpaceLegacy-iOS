@@ -301,7 +301,9 @@ def emit_table_branch(insn, thumb, mnemonic):
     if not thumb:
         raise Unsupported("table branch requires Thumb")
     size = 1 if mnemonic == "tbb" else 2
-    _, base, offset = memory_address(insn, thumb, 0)
+    base_register, base, offset = memory_address(insn, thumb, 0)
+    if base_register == 15:
+        base = hex32(insn.address + 4)
     return ["uint32_t index;",
             f"if (!aot_read(b, {base} + {offset}, {size}, &index)) return DS_AOT_MEMORY_FAULT;",
             f"s->regs[15] = {hex32(insn.address + 4)} + index * UINT32_C(2);"]

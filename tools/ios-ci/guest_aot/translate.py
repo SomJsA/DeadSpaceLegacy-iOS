@@ -15,6 +15,7 @@ import capstone
 from capstone import arm as a
 
 import dsp_ops
+import exclusive_ops
 import float_ops
 import integer_ops
 from control_tables import recover_jump_table
@@ -226,7 +227,7 @@ class Compiler:
                 alternate_entries.add(dest)
                 queue.append(dest)
 
-    def recover(self, seeds, limit=None, observed=()):
+    def recover(self, seeds, limit=None, observed=(), exclusive=False):
         queue = deque(seeds)
         queue.extend(observed)
         observed_keys = set(observed)
@@ -272,6 +273,8 @@ class Compiler:
                 status = float_ops.lower(instruction, thumb)
             if status is None:
                 status = dsp_ops.lower(instruction, thumb)
+            if exclusive and status is None:
+                status = exclusive_ops.lower(instruction, thumb)
             if instruction.insn_name() == "it" and thumb:
                 status = [f"aot_set_itstate(s, {raw & 255});"]
             if instruction.insn_name() == "svc" and len(instruction.operands) == 1:
@@ -385,6 +388,9 @@ def render_pages(instructions, output, digest, base, linear=False):
         lines = ['#include "native.h"', ""]
         # Helpers live in each independent compilation unit.
         lines += [float_ops.C_HELPERS.replace("static inline ", "static inline __attribute__((unused)) "), ""]
+        if any("ds_aot_exclusive_" in statement for number in pages
+               for insn in instructions[number] for statement in (insn.statements or ())):
+            lines += [exclusive_ops.C_DECLARATIONS, ""]
         for number in pages:
             page_instructions = sorted(instructions[number], key=lambda item: item.key)
             linked = {}
@@ -481,14 +487,14 @@ def validate_observed_roots(compiler, roots, name):
 
 
 def compile_manifest(manifest, output, seeds=(), whole=False, limit=None, fixture=False,
-                     dylibs=None, linear=False, observed_seeds=None):
+                     dylibs=None, linear=False, observed_seeds=None, exclusive=False):
     image, binary, digest = load_input(manifest, fixture=fixture)
     entry = image["entry"]["address"] | int(image["entry"]["isa"] == "thumb")
     roots = roots_for(image, entry, seeds, whole)
     compiler = Compiler(image, binary)
     observed, observed_digest = read_observed_roots(observed_seeds)
     used = validate_observed_roots(compiler, observed.pop("Dead Space", ()), "Dead Space")
-    report = compiler.recover(roots, limit=limit, observed=used)
+    report = compiler.recover(roots, limit=limit, observed=used, exclusive=exclusive)
     instructions = compiler.instructions
     dep_metadata = []
     if dylibs is not None:
@@ -513,7 +519,7 @@ def compile_manifest(manifest, output, seeds=(), whole=False, limit=None, fixtur
             if not dep_roots:
                 raise ValueError(f"dependency has no verified code starts: {name}")
             used = validate_observed_roots(dep, observed.pop(name, ()), name)
-            dep_reports[name] = dep.recover(dep_roots, limit=limit, observed=used)
+            dep_reports[name] = dep.recover(dep_roots, limit=limit, observed=used, exclusive=exclusive)
             append_instructions(instructions, dep)
             dep_metadata.append({
                 "name": name, "image_base": dependency_image["load_address"],
@@ -525,7 +531,7 @@ def compile_manifest(manifest, output, seeds=(), whole=False, limit=None, fixtur
                    "root_count": len(roots), "capstone": capstone.__version__,
                    "instruction_budget": limit, "generated_sources": files,
                    "dependency_images": dep_metadata, "abi": 2 if linear else 1,
-                   "observed_seed_sha256": observed_digest,
+                   "observed_seed_sha256": observed_digest, "exclusive_monitor": exclusive,
                    "unmatched_observed_roots": {name: len(items) for name, items in observed.items()}})
     write_source(output / "coverage.json", json.dumps(report, indent=2) + "\n")
     return report
@@ -544,6 +550,8 @@ def main():
     parser.add_argument("--dylibs", type=Path, help="verified dependency registry dylibs.json")
     parser.add_argument("--observed-seeds", type=Path,
                         help="admit observed PC roots after checking the image and ISA mode")
+    parser.add_argument("--exclusive", action="store_true",
+                        help="compile exclusive operations for the native guest monitor")
     parser.add_argument("--linear", action="store_true",
                         help="emit ABI v2 straight-line paths within the runtime hook boundary")
     args = parser.parse_args()
@@ -555,6 +563,7 @@ def main():
         report = compile_manifest(
             args.input, args.output, args.seed, args.all_symbols, args.limit,
             dylibs=args.dylibs, linear=args.linear, observed_seeds=args.observed_seeds,
+            exclusive=args.exclusive,
         )
         print(json.dumps({field: report[field] for field in
                           ("guest_sha256", "entry", "coverage", "unresolved", "pending_targets")}))

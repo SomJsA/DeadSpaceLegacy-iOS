@@ -44,12 +44,54 @@ ASSEMBLY = """
     it      eq
     moveq   r2, #42
     bx      r5
+.org 320
+    ldrex   r1, [r3]
+    strex   r0, r2, [r3]
+    strex   r4, r2, [r3]
+    ldrex   r1, [r3]
+    clrex
+    strex   r6, r2, [r3]
+    bx      r5
+.org 384
+.arm
+    ldrex   r1, [r3]
+    bx      lr
 """
 
 READ = ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32,
                        ctypes.POINTER(ctypes.c_uint8), ctypes.c_uint32)
 WRITE = ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32,
                         ctypes.POINTER(ctypes.c_uint8), ctypes.c_uint32)
+
+
+MONITOR = """
+#include <stdint.h>
+
+void ds_aot_exclusive_set(void *state, uint32_t address, uint32_t size) {
+    uint32_t *words = state;
+    words[0] = address;
+    words[1] = size;
+}
+
+void ds_aot_exclusive_clear(void *state) {
+    uint32_t *words = state;
+    words[1] = 0;
+}
+
+uint32_t ds_aot_exclusive_test_clear(void *state, uint32_t address, uint32_t size) {
+    uint32_t *words = state;
+    uint32_t success = words[0] == address && words[1] == size;
+    ds_aot_exclusive_clear(state);
+    return success;
+}
+
+uint32_t ds_aot_exclusive_validate_arm(void *state, uint32_t address, uint32_t size) {
+    if (address >= 16 && (address & (size - 1)) == 0)
+        return 1;
+    ds_aot_exclusive_clear(state);
+    return 0;
+}
+"""
 
 
 class Frame(ctypes.Structure):
@@ -73,6 +115,7 @@ def main():
     parser.add_argument("--objcopy", type=Path, required=True)
     parser.add_argument("--abi-dir", type=Path, required=True)
     parser.add_argument("--linear", action="store_true")
+    parser.add_argument("--exclusive", action="store_true")
     args = parser.parse_args()
 
     root = Path(__file__).resolve().parent
@@ -93,15 +136,20 @@ def main():
                       "load_address": 0x1000,
                       "executable_sections": [{"name": "__text", "vm_address": 0x1000,
                                                "file_offset": 0, "size": len(source)}],
-                      "function_starts": [0x1000, 0x1040, 0x1081, 0x1093, 0x1101],
+                      "function_starts": [0x1000, 0x1040, 0x1081, 0x1093, 0x1101, 0x1141, 0x1180],
                       "isa_hints": [{"address": 0x1000, "modes": ["arm"]},
                                     {"address": 0x1040, "modes": ["arm"]},
                                     {"address": 0x1080, "modes": ["thumb"]},
                                     {"address": 0x1092, "modes": ["thumb"]},
-                                    {"address": 0x1100, "modes": ["thumb"]}]}
+                                    {"address": 0x1100, "modes": ["thumb"]},
+                                    {"address": 0x1140, "modes": ["thumb"]},
+                                    {"address": 0x1180, "modes": ["arm"]}]}
         }))
         generated = work / "generated"
-        report = compile_manifest(manifest, generated, whole=True, fixture=True, linear=args.linear)
+        report = compile_manifest(
+            manifest, generated, whole=True, fixture=True, linear=args.linear,
+            exclusive=args.exclusive,
+        )
         common = [args.clang, "-O2", "-ffreestanding", "-ffp-contract=off", "-Werror", "-Wall",
                   "-I", root, "-I", args.abi_dir]
         paths = [generated / name for name in report["generated_sources"]]
@@ -121,6 +169,10 @@ def main():
         else:
             library = work / "fixture.so"
             linker = ["-shared", "-fPIC", "-nostdlib"]
+        if args.exclusive:
+            monitor = work / "monitor.c"
+            monitor.write_text(MONITOR, encoding="utf-8")
+            paths.append(monitor)
         run(*common, *linker, *paths, "-o", library)
         handle = ctypes.CDLL(str(library))
         try:
@@ -203,6 +255,33 @@ def main():
                 assert step() == 0
             assert frame.regs[15] == 0x1040 and frame.regs[2] == 3
             assert frame.ticks_left == 5 and not (frame.cpsr & 32)
+            if args.exclusive:
+                reservation = (ctypes.c_uint32 * 2)()
+                frame.memory = ctypes.cast(reservation, ctypes.c_void_p)
+                frame.regs[15] = 0x1140
+                frame.cpsr = 32
+                frame.regs[2] = 0xA1B2C3D4
+                frame.regs[3] = 32
+                frame.ticks_left = 10
+                for _ in range(1 if args.linear else 7):
+                    assert step() == 0
+                assert frame.regs[15] == 0x1040 and frame.ticks_left == 3
+                assert frame.regs[0] == 0 and frame.regs[4] == 1 and frame.regs[6] == 1
+                assert frame.regs[1] == 0xA1B2C3D4 and memory[32:36] == bytes.fromhex("d4c3b2a1")
+                assert reservation[1] == 0
+                # A Thumb load fault leaves a prior reservation intact.
+                reservation[0], reservation[1] = 32, 4
+                frame.regs[3] = 128
+                frame.cpsr = 32
+                frame.regs[15] = 0x1140
+                assert step() == 2 and frame.regs[15] == 0x1140
+                assert list(reservation) == [32, 4]
+                # ARM rejects a misaligned or low protected address and clears.
+                frame.regs[3] = 31
+                frame.cpsr = 0
+                frame.regs[15] = 0x1180
+                assert step() == 2 and frame.regs[15] == 0x1180
+                assert reservation[1] == 0
             frame.regs[15] = 0x800000
             snapshot = bytes(frame)
             assert step() == 4 and bytes(frame) == snapshot
@@ -218,6 +297,8 @@ def main():
     print("ARM/Thumb state, interworking, IT, memory, SVC, missing PC, budgets and native iOS objects verified.")
     if args.linear:
         print("ABI v2 visits the Rust stop-before boundary without executing that instruction.")
+    if args.exclusive:
+        print("Exclusive success, consumption, cancellation and ISA-specific fault behavior verified.")
 
 
 if __name__ == "__main__":
