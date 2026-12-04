@@ -40,6 +40,7 @@ int32_t touchhle_ios_fps_limit_preference(void) {
 @property(nonatomic, retain) UIButton *play;
 @property(nonatomic, retain) UIButton *importGame;
 @property(nonatomic, retain) UIButton *saves;
+@property(nonatomic, retain) UILabel *messageLabel;
 @property(nonatomic, copy) NSString *pickedPath;
 @property(nonatomic) BOOL playRequested;
 - (void)chooseGame;
@@ -112,6 +113,7 @@ static UIButton *launcherButton(NSString *title, NSString *identifier) {
     [_play release];
     [_importGame release];
     [_saves release];
+    [_messageLabel release];
     [_pickedPath release];
     [super dealloc];
 }
@@ -185,6 +187,7 @@ bool touchhle_ios_landing_set(SDL_Window *sdlWindow, const char *text, const cha
     @autoreleasepool {
         TouchHLEHostOverlay *overlay = host_overlay(window);
         if (overlay) {
+            overlay.messageLabel.text = [NSString stringWithUTF8String:text];
             UIButton *button = settings_button(overlay);
             UIButtonConfiguration *configuration = button.configuration;
             configuration.subtitle = [NSString stringWithUTF8String:subtitle];
@@ -204,6 +207,7 @@ bool touchhle_ios_landing_set(SDL_Window *sdlWindow, const char *text, const cha
         label.backgroundColor = [UIColor clearColor];
         label.font = [UIFont systemFontOfSize:25 weight:UIFontWeightMedium];
         label.text = [NSString stringWithUTF8String:text];
+        overlay.messageLabel = label;
 
         TouchHLESettingsButton *button = [[TouchHLESettingsButton alloc] initWithFrame:CGRectZero];
         button.translatesAutoresizingMaskIntoConstraints = NO;
@@ -433,11 +437,19 @@ static bool overlay_matches_drawable(UIWindow *window, UIView *drawable,
                                      TouchHLEHostOverlay *overlay, UIButton *button) {
     if (window.rootViewController.view != drawable
         || host_overlay(window) != overlay || overlay.superview != drawable
-        || settings_button(overlay) != button || overlay.subviews.count != 2) {
+        || settings_button(overlay) != button) {
         fprintf(stderr, "[IOSHost] simulator overlay attachment or identity mismatch\n");
         return false;
     }
     [window layoutIfNeeded];
+    UIView *row = overlay.play.superview;
+    if (![row isKindOfClass:UIStackView.class] || row.superview != overlay
+        || ((UIStackView *)row).arrangedSubviews.count != 4
+        || overlay.importGame.superview != row || overlay.saves.superview != row
+        || overlay.play.enabled || !overlay.importGame.enabled || !overlay.saves.enabled) {
+        fprintf(stderr, "[IOSHost] simulator launcher controls or empty-resource gate mismatch\n");
+        return false;
+    }
     CGRect safe = drawable.safeAreaLayoutGuide.layoutFrame;
     if (CGRectIsEmpty(safe) || CGRectIsEmpty(overlay.frame)
         || !CGRectContainsRect(CGRectInset(safe, -0.5, -0.5), overlay.frame)
@@ -451,10 +463,26 @@ static bool overlay_matches_drawable(UIWindow *window, UIView *drawable,
     CGPoint center = [overlay convertPoint:button.center toView:drawable];
     CGPoint empty = [overlay convertPoint:CGPointMake(1, 1) toView:drawable];
     UIView *hit = [drawable hitTest:center withEvent:nil];
-    if ((hit == button || [hit isDescendantOfView:button])
-        && [drawable hitTest:empty withEvent:nil] == drawable) return true;
-    fprintf(stderr, "[IOSHost] simulator overlay button or pass-through hit mismatch\n");
-    return false;
+    if (!(hit == button || [hit isDescendantOfView:button])
+        || [drawable hitTest:empty withEvent:nil] != drawable) {
+        fprintf(stderr, "[IOSHost] simulator system settings or pass-through hit mismatch\n");
+        return false;
+    }
+    NSArray<NSString *> *ids = @[@"launcher-play", @"launcher-import", @"launcher-options", @"launcher-saves"];
+    for (NSUInteger i = 0; i < ids.count; i++) {
+        UIView *control = ((UIStackView *)row).arrangedSubviews[i];
+        if (![control isKindOfClass:UIButton.class]
+            || ![control.accessibilityIdentifier isEqualToString:ids[i]]) return false;
+        CGRect bounds = [control convertRect:control.bounds toView:overlay];
+        if (CGRectGetHeight(bounds) < 44 || CGRectGetWidth(bounds) < 44
+            || !CGRectContainsRect(CGRectInset(overlay.bounds, -0.5, -0.5), bounds)) return false;
+        CGPoint point = [control convertPoint:CGPointMake(CGRectGetMidX(control.bounds),
+            CGRectGetMidY(control.bounds)) toView:drawable];
+        UIView *selected = [drawable hitTest:point withEvent:nil];
+        if (((UIButton *)control).enabled && selected != control && ![selected isDescendantOfView:control])
+            return false;
+    }
+    return true;
 }
 
 // Simulator smoke test. Use two actual SDL contexts, with the same overlay

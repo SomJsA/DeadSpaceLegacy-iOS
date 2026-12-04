@@ -19,3 +19,28 @@ def assess(path):
             bands.append(sum(bright(p) for p in selected)/len(selected))
         accepted=background>0.85 and 0.005<bright_fraction<0.08 and all(n>0.01 for n in bands)
         return {'accepted':accepted,'contract':'portrait UIKit dark-blue setup with four white text blocks','background_fraction':background,'white_text_fraction':bright_fraction,'text_band_fractions':bands,'full_game_acceptance':False}
+
+
+def assess_launcher(path):
+    """Check independent title and button regions of the iOS launcher screenshot."""
+    with Image.open(path) as image:
+        if image.width >= image.height:
+            return {'accepted': False, 'reason': 'Expected the portrait simulator launcher fixture'}
+        pixels = image.convert('RGB').resize((240, 400))
+
+    def fraction(left, top, right, bottom, predicate):
+        region = pixels.crop((left, top, right, bottom))
+        return sum(predicate(color) for color in region.getdata()) / (region.width * region.height)
+
+    background = fraction(0, 40, 240, 378,
+                          lambda rgb: rgb[0] < 20 and 8 < rgb[1] < 35 and 18 < rgb[2] < 62)
+    title = fraction(10, 104, 230, 266, lambda rgb: min(rgb) > 145)
+    controls = fraction(8, 263, 232, 383,
+                        lambda rgb: rgb[2] > 110 and rgb[2] - rgb[0] > 24)
+    return {
+        'accepted': background > 0.75 and title > 0.002 and controls > 0.004,
+        'contract': 'portrait launcher with title text and distinct lower controls',
+        'background_fraction': background,
+        'title_text_fraction': title,
+        'control_color_fraction': controls,
+    }

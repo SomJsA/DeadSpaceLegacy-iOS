@@ -74,10 +74,10 @@ def smoke(root, app, *, device_family='ipad'):
             result['image_bright_fraction']=sum(max(p)>96 for p in samples)/count
             result['image_distinct_colors']=len(set(samples))
             result['image_chromatic_fraction']=sum(max(p)-min(p)>24 and max(p)>64 for p in samples)/count
-            from setup_image_qa import assess
-            result['image_contract']=assess(out/'simulator-mobile-setup.png')
+            from setup_image_qa import assess_launcher
+            result['image_contract']=assess_launcher(out/'simulator-mobile-setup.png')
             result['visible_ui']=result['image_contract']['accepted']
-        result['mobile_setup_ready']='mobile-landing-ready; Android baseline; desktop mappings disabled' in text
+        result['mobile_setup_ready']='[IOSHost] mobile-landing-ready' in text
         result['host_overlay_validated']=(
             'setup overlay passed safe area, hit testing and SDL drawable restoration' in text
         )
