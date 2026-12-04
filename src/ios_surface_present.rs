@@ -48,6 +48,7 @@ extern "C" {
         height: i32,
         proof: *mut RenderabilityProof,
     );
+    fn touchhle_ios_surface_copyback_probe(width: i32, height: i32, proof: *mut CopybackProof);
 }
 
 #[repr(C)]
@@ -72,6 +73,19 @@ struct RenderabilityProof {
     prior_context_verified: u32,
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct CopybackProof {
+    status: u32,
+    source_fbo: u32,
+    destination_fbo: u32,
+    gl_error: u32,
+    restore_status: u32,
+    prior_context_verified: u32,
+    lower_rgba: [u8; 4],
+    upper_rgba: [u8; 4],
+}
+
 static GL_CONTEXT_UNTRUSTED: AtomicBool = AtomicBool::new(false);
 
 fn mark_context_untrusted() {
@@ -86,11 +100,19 @@ pub(crate) fn gl_context_trusted() -> bool {
 
 static FBO_PROBED: Once = Once::new();
 
+fn fbo_probes() -> (bool, bool) {
+    static ENABLED: OnceLock<(bool, bool)> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        (
+            std::env::var("TOUCHHLE_IOS_SURFACE_FBO_PROBE").as_deref() == Ok("1"),
+            std::env::var("TOUCHHLE_IOS_SURFACE_COPYBACK_PROBE").as_deref() == Ok("1"),
+        )
+    })
+}
+
 pub(crate) fn fbo_renderability_probe_pending() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("TOUCHHLE_IOS_SURFACE_FBO_PROBE").as_deref() == Ok("1"))
-        && !FBO_PROBED.is_completed()
-        && async_foreground()
+    let (render, copyback) = fbo_probes();
+    (render || copyback) && !FBO_PROBED.is_completed() && async_foreground()
 }
 
 /// The caller checks the pinned game's GLES2 single-sample drawable. Only a
@@ -102,24 +124,41 @@ pub(crate) fn probe_fbo_renderability(dimensions: (i32, i32)) -> bool {
             log!("[IOSPerf] IOSurface renderability probe skipped size={width}x{height}");
             return;
         }
-        let mut proof = RenderabilityProof::default();
-        unsafe { touchhle_ios_surface_renderability_probe(width, height, &mut proof) };
-        if !unsafe { touchhle_ios_surface_context_trusted() } {
-            mark_context_untrusted();
+        let (render, copyback) = fbo_probes();
+        if render {
+            let mut proof = RenderabilityProof::default();
+            unsafe { touchhle_ios_surface_renderability_probe(width, height, &mut proof) };
+            if !unsafe { touchhle_ios_surface_context_trusted() } {
+                mark_context_untrusted();
+            }
+            let producer = proof.producer;
+            let consumer = proof.consumer;
+            log!(
+                "[IOSPerf] IOSurface renderability probe size={width}x{height} \
+                 producer_status={} producer_fbo={:#x} producer_gl_error={:#x} \
+                 producer_cv_status={} producer_rgba={:?} depth_bits={} depth_size={}x{} \
+                 consumer_status={} consumer_fbo={:#x} consumer_gl_error={:#x} \
+                 consumer_cv_status={} consumer_rgba={:?} restore_status={:#x} prior_context_verified={}",
+                producer.status, producer.framebuffer_status, producer.gl_error,
+                producer.texture_status, producer.rgba, proof.depth_bits, proof.depth_width, proof.depth_height,
+                consumer.status, consumer.framebuffer_status, consumer.gl_error,
+                consumer.texture_status, consumer.rgba, proof.restore_status, proof.prior_context_verified,
+            );
         }
-        let producer = proof.producer;
-        let consumer = proof.consumer;
-        log!(
-            "[IOSPerf] IOSurface renderability probe size={width}x{height} \
-             producer_status={} producer_fbo={:#x} producer_gl_error={:#x} \
-             producer_cv_status={} producer_rgba={:?} depth_bits={} depth_size={}x{} \
-             consumer_status={} consumer_fbo={:#x} consumer_gl_error={:#x} \
-             consumer_cv_status={} consumer_rgba={:?} restore_status={:#x} prior_context_verified={}",
-            producer.status, producer.framebuffer_status, producer.gl_error,
-            producer.texture_status, producer.rgba, proof.depth_bits, proof.depth_width, proof.depth_height,
-            consumer.status, consumer.framebuffer_status, consumer.gl_error,
-            consumer.texture_status, consumer.rgba, proof.restore_status, proof.prior_context_verified,
-        );
+        if copyback && gl_context_trusted() {
+            let mut proof = CopybackProof::default();
+            unsafe { touchhle_ios_surface_copyback_probe(width, height, &mut proof) };
+            if !unsafe { touchhle_ios_surface_context_trusted() } {
+                mark_context_untrusted();
+            }
+            log!(
+                "[IOSPerf] IOSurface copyback probe size={width}x{height} status={} \
+                 source_fbo={:#x} destination_fbo={:#x} gl_error={:#x} \
+                 lower_rgba={:?} upper_rgba={:?} restore_status={:#x} prior_context_verified={}",
+                proof.status, proof.source_fbo, proof.destination_fbo, proof.gl_error,
+                proof.lower_rgba, proof.upper_rgba, proof.restore_status, proof.prior_context_verified,
+            );
+        }
     });
     gl_context_trusted()
 }

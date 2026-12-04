@@ -566,3 +566,204 @@ void touchhle_ios_surface_renderability_probe(GLsizei width, GLsizei height, Ren
     }
     [prior release];
 }
+
+typedef struct {
+    uint32_t status;
+    uint32_t source_fbo;
+    uint32_t destination_fbo;
+    uint32_t gl_error;
+    uint32_t restore_status;
+    uint32_t prior_context_verified;
+    uint8_t lower_rgba[4];
+    uint8_t upper_rgba[4];
+} CopybackProof;
+
+// A separate context in the producer's sharegroup cannot overwrite guest
+// texture units, vertex attrib pointers, FBO bindings or the guest GL error
+// queue. The destination is the real RGBA8 renderbuffer, not a readback buffer.
+static GLuint copyback_compile(GLenum stage, const GLchar *source) {
+    GLuint shader = glCreateShader(stage);
+    if (!shader)
+        return 0;
+    glShaderSource(shader, 1, &source, NULL);
+    glCompileShader(shader);
+    GLint compiled = 0;
+    glGetShaderiv(shader, GL_COMPILE_STATUS, &compiled);
+    if (compiled)
+        return shader;
+    glDeleteShader(shader);
+    return 0;
+}
+
+static bool copyback_renderbuffer(GLuint source, GLuint destination,
+                                  GLsizei width, GLsizei height, CopybackProof *proof) {
+    const GLchar *vertex =
+        "attribute vec2 pos; varying highp vec2 uv;"
+        "void main(){ uv=pos*0.5+0.5; gl_Position=vec4(pos,0.0,1.0); }";
+    const GLchar *fragment =
+        "precision highp float; varying highp vec2 uv; uniform sampler2D color;"
+        "void main(){ gl_FragColor=texture2D(color,uv); }";
+    GLuint vs = copyback_compile(GL_VERTEX_SHADER, vertex);
+    GLuint fs = copyback_compile(GL_FRAGMENT_SHADER, fragment);
+    GLuint program = 0, vbo = 0, fbo = 0;
+    GLint linked = 0;
+    bool copied = false;
+    if (vs && fs) {
+        program = glCreateProgram();
+        if (program) {
+            glAttachShader(program, vs);
+            glAttachShader(program, fs);
+            glBindAttribLocation(program, 0, "pos");
+            glLinkProgram(program);
+            glGetProgramiv(program, GL_LINK_STATUS, &linked);
+        }
+    }
+    if (linked) {
+        glGenFramebuffers(1, &fbo);
+        glGenBuffers(1, &vbo);
+    }
+    if (fbo && vbo && glIsTexture(source) && glIsRenderbuffer(destination)) {
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                                  GL_RENDERBUFFER, destination);
+        proof->destination_fbo = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        if (proof->destination_fbo == GL_FRAMEBUFFER_COMPLETE) {
+            static const GLfloat positions[] = {-1.0f,-1.0f, 1.0f,-1.0f, -1.0f,1.0f, 1.0f,1.0f};
+            glViewport(0, 0, width, height);
+            glDisable(GL_DITHER);
+            glDisable(GL_BLEND);
+            glUseProgram(program);
+            glUniform1i(glGetUniformLocation(program, "color"), 0);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, source);
+            glBindBuffer(GL_ARRAY_BUFFER, vbo);
+            glBufferData(GL_ARRAY_BUFFER, sizeof(positions), positions, GL_STATIC_DRAW);
+            glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, NULL);
+            glEnableVertexAttribArray(0);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            // Consumers of the shared renderbuffer must not race pending writes.
+            glFinish();
+            copied = true;
+        }
+    }
+    proof->gl_error = glGetError();
+    if (vbo) glDeleteBuffers(1, &vbo);
+    if (fbo) glDeleteFramebuffers(1, &fbo);
+    if (program) glDeleteProgram(program);
+    if (vs) glDeleteShader(vs);
+    if (fs) glDeleteShader(fs);
+    return copied && proof->gl_error == GL_NO_ERROR;
+}
+
+static void copyback_restore_scope(EAGLContext *context, EAGLContext *previous,
+                                   CopybackProof *proof) {
+    uint32_t restore = leave_context(context, previous);
+    if (restore)
+        proof->restore_status = restore;
+}
+
+// A memory-independent fixture: first render an asymmetric pattern directly
+// into IOSurface with D24. Then restore through a separate GLES2 sharegroup
+// context and read the old renderbuffer from its original producer context.
+void touchhle_ios_surface_copyback_probe(GLsizei width, GLsizei height, CopybackProof *proof) {
+    *proof = (CopybackProof){0};
+    EAGLContext *prior = EAGLContext.currentContext;
+    SDL_Window *window = SDL_GL_GetCurrentWindow();
+    if (!touchhle_ios_surface_async_foreground() || !prior || prior.API != kEAGLRenderingAPIOpenGLES2 ||
+        !window || !prior_context_matches(prior, window)) {
+        proof->status = PROBE_WRONG_SOURCE_CONTEXT;
+        return;
+    }
+    [prior retain];
+    PresentSurface *surface = touchhle_ios_surface_create(width, height);
+    EAGLContext *producer = [[EAGLContext alloc] initWithAPI:kEAGLRenderingAPIOpenGLES2];
+    EAGLContext *previous = nil;
+    GLuint fbo = 0, destination = 0, depth = 0;
+    GLuint source = 0;
+    if (!surface || !producer || !enter_context(producer, &previous)) {
+        proof->status = surface ? PROBE_CONTEXT : PROBE_TEXTURE;
+    } else {
+        int32_t texture_status = 0;
+        source = touchhle_ios_surface_texture(surface, true, &texture_status);
+        glGenFramebuffers(1, &fbo);
+        glGenRenderbuffers(1, &destination);
+        glGenRenderbuffers(1, &depth);
+        if (source && fbo && destination && depth) {
+            glBindRenderbuffer(GL_RENDERBUFFER, destination);
+            glRenderbufferStorage(GL_RENDERBUFFER, 0x8058, width, height); // RGBA8_OES
+            glBindRenderbuffer(GL_RENDERBUFFER, depth);
+            glRenderbufferStorage(GL_RENDERBUFFER, 0x81a6, width, height); // DEPTH_COMPONENT24_OES
+            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, source, 0);
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth);
+            proof->source_fbo = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+            proof->gl_error = glGetError();
+            if (proof->source_fbo == GL_FRAMEBUFFER_COMPLETE && proof->gl_error == GL_NO_ERROR) {
+                glDisable(GL_DITHER);
+                glClearColor(19 / 255.0f, 103 / 255.0f, 213 / 255.0f, 1.0f);
+                glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+                glEnable(GL_SCISSOR_TEST);
+                glScissor(0, height / 2, width, height - height / 2);
+                glClearColor(191 / 255.0f, 31 / 255.0f, 59 / 255.0f, 127 / 255.0f);
+                glClear(GL_COLOR_BUFFER_BIT);
+                glDisable(GL_SCISSOR_TEST);
+                glFinish();
+                proof->gl_error = glGetError();
+            }
+        }
+        if (proof->source_fbo != GL_FRAMEBUFFER_COMPLETE || proof->gl_error != GL_NO_ERROR)
+            proof->status = PROBE_FRAMEBUFFER;
+        copyback_restore_scope(producer, previous, proof);
+    }
+
+    if (!proof->status && prior_context_matches(prior, window)) {
+        EAGLContext *restorer = [[EAGLContext alloc] initWithAPI:kEAGLRenderingAPIOpenGLES2
+                                                    sharegroup:producer.sharegroup];
+        if (!restorer || !enter_context(restorer, &previous)) {
+            proof->status = PROBE_CONTEXT;
+        } else {
+            if (!copyback_renderbuffer(source, destination, width, height, proof))
+                proof->status = PROBE_FRAMEBUFFER;
+            copyback_restore_scope(restorer, previous, proof);
+        }
+        [restorer release];
+    }
+
+    if (fbo && prior_context_matches(prior, window)) {
+        if (!enter_context(producer, &previous)) {
+            proof->status = PROBE_CONTEXT;
+        } else {
+            if (!proof->status) {
+                glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+                glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                                          GL_RENDERBUFFER, destination);
+                proof->destination_fbo = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+                static const uint8_t upper_expected[4] = {191,31,59,127};
+                if (proof->destination_fbo == GL_FRAMEBUFFER_COMPLETE) {
+                    glReadPixels(width / 2, height / 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE,
+                                 proof->lower_rgba);
+                    glReadPixels(width / 2, 3 * height / 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE,
+                                 proof->upper_rgba);
+                }
+                proof->gl_error = glGetError();
+                proof->status = proof->destination_fbo == GL_FRAMEBUFFER_COMPLETE &&
+                    proof->gl_error == GL_NO_ERROR &&
+                    memcmp(proof->lower_rgba, renderability_color, 4) == 0 &&
+                    memcmp(proof->upper_rgba, upper_expected, 4) == 0 ? PROBE_OK : PROBE_COLOR;
+            }
+            glDeleteFramebuffers(1, &fbo);
+            if (destination) glDeleteRenderbuffers(1, &destination);
+            if (depth) glDeleteRenderbuffers(1, &depth);
+            copyback_restore_scope(producer, previous, proof);
+        }
+    }
+    if (surface)
+        touchhle_ios_surface_release(surface);
+    [producer release];
+    proof->prior_context_verified = prior_context_matches(prior, window);
+    if (!proof->prior_context_verified) {
+        gl_context_untrusted = true;
+        proof->restore_status = DS_CONTEXT_UNTRUSTED;
+    }
+    [prior release];
+}
