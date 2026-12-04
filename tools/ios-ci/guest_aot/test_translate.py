@@ -56,6 +56,12 @@ ASSEMBLY = """
 .arm
     ldrex   r1, [r3]
     bx      lr
+.org 448
+.thumb
+    movs    r0, r2
+    nop
+    strd    r0, r0, [r3]
+    bx      r5
 """
 
 READ = ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32,
@@ -136,14 +142,15 @@ def main():
                       "load_address": 0x1000,
                       "executable_sections": [{"name": "__text", "vm_address": 0x1000,
                                                "file_offset": 0, "size": len(source)}],
-                      "function_starts": [0x1000, 0x1040, 0x1081, 0x1093, 0x1101, 0x1141, 0x1180],
+                      "function_starts": [0x1000, 0x1040, 0x1081, 0x1093, 0x1101, 0x1141, 0x1180, 0x11C1],
                       "isa_hints": [{"address": 0x1000, "modes": ["arm"]},
                                     {"address": 0x1040, "modes": ["arm"]},
                                     {"address": 0x1080, "modes": ["thumb"]},
                                     {"address": 0x1092, "modes": ["thumb"]},
                                     {"address": 0x1100, "modes": ["thumb"]},
                                     {"address": 0x1140, "modes": ["thumb"]},
-                                    {"address": 0x1180, "modes": ["arm"]}]}
+                                    {"address": 0x1180, "modes": ["arm"]},
+                                    {"address": 0x11C0, "modes": ["thumb"]}]}
         }))
         generated = work / "generated"
         report = compile_manifest(
@@ -282,6 +289,16 @@ def main():
                 frame.regs[15] = 0x1180
                 assert step() == 2 and frame.regs[15] == 0x1180
                 assert reservation[1] == 0
+            frame.regs[15] = 0x11C0
+            frame.cpsr = 32
+            frame.regs[2] = 0xAB12CD34
+            frame.regs[3] = 64
+            frame.ticks_left = 8
+            for _ in range(1 if args.linear else 4):
+                assert step() == 0
+            assert frame.regs[15] == 0x1040 and frame.ticks_left == 4
+            assert frame.regs[0] == 0xAB12CD34 and frame.cpsr == 0x80000000
+            assert memory[64:72] == bytes.fromhex("34cd12ab34cd12ab")
             frame.regs[15] = 0x800000
             snapshot = bytes(frame)
             assert step() == 4 and bytes(frame) == snapshot

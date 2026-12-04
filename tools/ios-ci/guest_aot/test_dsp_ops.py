@@ -22,6 +22,10 @@ CASES = (
     ("smulbt", (2, 0, 1), 0),
     ("smultb", (0, 1, 0), 0),
     ("smultt", (2, 2, 2), 0),
+    ("smlabb", (0, 0, 1, 2), 0),
+    ("smlabt", (1, 0, 1, 2), 0),
+    ("smlatb", (2, 0, 1, 2), 0),
+    ("smlatt", (2, 2, 2, 2), 0),
     ("smmul", (0, 0, 1), 0),
     ("smmulr", (1, 0, 1), 0),
     ("smmla", (2, 0, 1, 2), 0),
@@ -71,12 +75,17 @@ def signed(value, width):
     return value - (1 << width) if value & (1 << (width - 1)) else value
 
 
+def halfword_product(mnemonic, registers, values):
+    left, right, *accumulator = registers[1:]
+    left_value = (values[left] >> (16 if mnemonic[-2] == "t" else 0)) & 0xFFFF
+    right_value = (values[right] >> (16 if mnemonic[-1] == "t" else 0)) & 0xFFFF
+    accum = signed(values[accumulator[0]], 32) if accumulator else 0
+    return signed(left_value, 16) * signed(right_value, 16) + accum
+
+
 def reference(mnemonic, registers, rotation, values):
-    if mnemonic in {"smulbb", "smulbt", "smultb", "smultt"}:
-        left, right = registers[1:]
-        left_value = (values[left] >> (16 if mnemonic[-2] == "t" else 0)) & 0xFFFF
-        right_value = (values[right] >> (16 if mnemonic[-1] == "t" else 0)) & 0xFFFF
-        return (signed(left_value, 16) * signed(right_value, 16)) & MASK32
+    if mnemonic in {"smulbb", "smulbt", "smultb", "smultt", "smlabb", "smlabt", "smlatb", "smlatt"}:
+        return halfword_product(mnemonic, registers, values) & MASK32
     if mnemonic.startswith(("smmul", "smmla", "smmls")):
         left, right, *accumulator = registers[1:]
         product = signed(values[left], 32) * signed(values[right], 32)
@@ -182,12 +191,15 @@ typedef struct Frame {
                     execute.restype = None
                     for vector in vectors:
                         initial = vector + [0xA1B2C3D4 + j for j in range(13)]
-                        frame = Frame((ctypes.c_uint32 * 16)(*initial), 0x98000010, 0x2080001F)
+                        frame = Frame((ctypes.c_uint32 * 16)(*initial), 0x90000010, 0x2080001F)
                         execute(ctypes.byref(frame))
                         expected = initial.copy()
                         expected[registers[0]] = reference(mnemonic, registers, rotation, initial)
                         assert list(frame.regs) == expected, (mode, mnemonic, vector)
-                        assert frame.cpsr == 0x98000010 and frame.fpscr == 0x2080001F
+                        flags = 0x90000010
+                        if mnemonic.startswith("smla") and not -(1 << 31) <= halfword_product(mnemonic, registers, initial) < (1 << 31):
+                            flags |= 1 << 27
+                        assert frame.cpsr == flags and frame.fpscr == 0x2080001F
                         checked += 1
             print(f"Verified {checked} ARM/Thumb DSP states and ARM64 iPhoneOS Mach-O compilation")
         finally:

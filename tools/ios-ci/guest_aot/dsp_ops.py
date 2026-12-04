@@ -6,7 +6,9 @@ from capstone import arm
 from integer_ops import Unsupported, hex32, target_register
 
 
-HALFWORD_MULTIPLY = {"smulbb", "smulbt", "smultb", "smultt"}
+HALFWORD_MULTIPLY = {
+    "smulbb", "smulbt", "smultb", "smultt", "smlabb", "smlabt", "smlatb", "smlatt",
+}
 MULTIPLY_HIGH = {"smmul", "smmulr", "smmla", "smmlar", "smmls", "smmlsr"}
 EXTEND = {
     "sxtb", "sxtab", "sxtb16", "sxtab16", "sxth", "sxtah",
@@ -50,16 +52,27 @@ def _multiply_high(insn, mnemonic, thumb):
 
 def _multiply_halfword(insn, mnemonic, thumb):
     operands = insn.operands
-    dest, left, right = _registers(operands, 3, thumb)
+    accumulate = mnemonic.startswith("smla")
+    dest, left, right, *accumulator = _registers(operands, 4 if accumulate else 3, thumb)
     if any(operand.shift.type != arm.ARM_SFT_INVALID for operand in operands):
         raise Unsupported("unexpected halfword multiply shift")
     left_shift = 16 if mnemonic[-2] == "t" else 0
     right_shift = 16 if mnemonic[-1] == "t" else 0
-    return [
+    lines = [
         f"int32_t dsp_left = (int32_t)(((s->regs[{left}] >> {left_shift}) & UINT32_C(0xffff)) ^ UINT32_C(0x8000)) - INT32_C(0x8000);",
         f"int32_t dsp_right = (int32_t)(((s->regs[{right}] >> {right_shift}) & UINT32_C(0xffff)) ^ UINT32_C(0x8000)) - INT32_C(0x8000);",
-        f"s->regs[{dest}] = (uint32_t)(dsp_left * dsp_right);",
     ]
+    if accumulate:
+        reg = accumulator[0]
+        lines += [
+            f"int64_t dsp_acc = (int64_t)(s->regs[{reg}] ^ UINT32_C(0x80000000)) - INT64_C(0x80000000);",
+            "int64_t dsp_value = dsp_acc + (dsp_left * dsp_right);",
+            "if (dsp_value > INT32_MAX || dsp_value < INT32_MIN) s->cpsr |= UINT32_C(1) << 27;",
+            f"s->regs[{dest}] = (uint32_t)dsp_value;",
+        ]
+    else:
+        lines += [f"s->regs[{dest}] = (uint32_t)(dsp_left * dsp_right);"]
+    return lines
 
 
 def _extend_bits(expression, width, signed):

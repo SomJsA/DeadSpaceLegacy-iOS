@@ -268,7 +268,7 @@ def emit_memory(insn, thumb, mnemonic):
     dst = target_register(ops[0])
     secondary = target_register(ops[1]) if size == 8 else None
     base_n, base, offset = memory_address(insn, thumb, 2 if size == 8 else 1)
-    if size == 8 and (dst == 15 or secondary == 15 or dst == secondary):
+    if size == 8 and (dst == 15 or secondary == 15 or (load and dst == secondary)):
         raise Unsupported("unpredictable paired register transfer")
     if insn.writeback and (base_n == 15 or load and base_n in {dst, secondary}):
         raise Unsupported("unpredictable base writeback")
@@ -402,7 +402,7 @@ def lower(insn, thumb):
     try:
         if mnemonic in ARITH | LOGIC:
             return emit_arithmetic(insn, thumb, mnemonic)
-        if mnemonic in {"mov", "movt", "mvn"}:
+        if mnemonic in {"mov", "movs", "movt", "mvn"}:
             return emit_move(insn, thumb, mnemonic)
         if mnemonic in SHIFT:
             return emit_shift(insn, thumb, mnemonic)
@@ -428,7 +428,9 @@ def lower(insn, thumb):
         if mnemonic == "adr":
             addr = (insn.address + (4 if thumb else 8)) & ~3
             return [result(target_register(insn.operands[0]), hex32(addr + insn.operands[1].imm), thumb, insn)]
-        if mnemonic in {"nop", "yield", "wfe", "wfi", "sev", "pld", "pli", "dmb", "dsb", "isb"}:
+        if mnemonic in {"pld", "pli", "dmb", "dsb", "isb"} or insn.mnemonic in {
+            "nop", "yield", "wfe", "wfi", "sev",
+        }:
             return []
     except (Unsupported, KeyError, IndexError):
         return None
