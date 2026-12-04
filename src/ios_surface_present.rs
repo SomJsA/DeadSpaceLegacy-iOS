@@ -49,6 +49,13 @@ extern "C" {
         proof: *mut RenderabilityProof,
     );
     fn touchhle_ios_surface_copyback_probe(width: i32, height: i32, proof: *mut CopybackProof);
+    fn touchhle_ios_surface_attachment_probe(
+        framebuffer: u32,
+        color: u32,
+        width: i32,
+        height: i32,
+        proof: *mut AttachmentProof,
+    );
 }
 
 #[repr(C)]
@@ -86,6 +93,21 @@ struct CopybackProof {
     upper_rgba: [u8; 4],
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct AttachmentProof {
+    status: u32,
+    original_fbo_status: u32,
+    attached_fbo_status: u32,
+    restored_fbo_status: u32,
+    depth_renderbuffer: u32,
+    color_format: i32,
+    depth_bits: i32,
+    attachment_restored: u32,
+    bindings_restored: u32,
+    prior_context_verified: u32,
+}
+
 static GL_CONTEXT_UNTRUSTED: AtomicBool = AtomicBool::new(false);
 
 fn mark_context_untrusted() {
@@ -99,6 +121,9 @@ pub(crate) fn gl_context_trusted() -> bool {
 }
 
 static FBO_PROBED: Once = Once::new();
+static FBO_VERIFIED: AtomicBool = AtomicBool::new(false);
+static COPYBACK_VERIFIED: AtomicBool = AtomicBool::new(false);
+static ATTACHMENT_PROBED: Once = Once::new();
 
 fn fbo_probes() -> (bool, bool) {
     static ENABLED: OnceLock<(bool, bool)> = OnceLock::new();
@@ -133,6 +158,13 @@ pub(crate) fn probe_fbo_renderability(dimensions: (i32, i32)) -> bool {
             }
             let producer = proof.producer;
             let consumer = proof.consumer;
+            FBO_VERIFIED.store(
+                producer.status == 1
+                    && consumer.status == 1
+                    && proof.prior_context_verified != 0
+                    && gl_context_trusted(),
+                Ordering::Relaxed,
+            );
             log!(
                 "[IOSPerf] IOSurface renderability probe size={width}x{height} \
                  producer_status={} producer_fbo={:#x} producer_gl_error={:#x} \
@@ -151,6 +183,10 @@ pub(crate) fn probe_fbo_renderability(dimensions: (i32, i32)) -> bool {
             if !unsafe { touchhle_ios_surface_context_trusted() } {
                 mark_context_untrusted();
             }
+            COPYBACK_VERIFIED.store(
+                proof.status == 1 && proof.prior_context_verified != 0 && gl_context_trusted(),
+                Ordering::Relaxed,
+            );
             log!(
                 "[IOSPerf] IOSurface copyback probe size={width}x{height} status={} \
                  source_fbo={:#x} destination_fbo={:#x} gl_error={:#x} \
@@ -161,6 +197,45 @@ pub(crate) fn probe_fbo_renderability(dimensions: (i32, i32)) -> bool {
         }
     });
     gl_context_trusted()
+}
+
+pub(crate) fn direct_attachment_probe_pending() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("TOUCHHLE_IOS_SURFACE_DIRECT_ATTACHMENT_PROBE").as_deref() == Ok("1")
+    }) && !ATTACHMENT_PROBED.is_completed()
+        && FBO_VERIFIED.load(Ordering::Relaxed)
+        && COPYBACK_VERIFIED.load(Ordering::Relaxed)
+        && gl_context_trusted()
+        && async_foreground()
+}
+
+/// The caller has verified that the upcoming operation is the first full
+/// color clear. The attachment is always restored before returning to GL.
+pub(crate) fn probe_direct_attachment(framebuffer: u32, color: u32) {
+    ATTACHMENT_PROBED.call_once(|| {
+        let mut proof = AttachmentProof::default();
+        unsafe { touchhle_ios_surface_attachment_probe(framebuffer, color, 960, 1440, &mut proof) };
+        if !unsafe { touchhle_ios_surface_context_trusted() } {
+            mark_context_untrusted();
+        }
+        log!(
+            "[IOSPerf] IOSurface direct attachment probe fbo={framebuffer} color_rb={color} \
+             status={:#x} original={:#x} attached={:#x} restored={:#x} depth_rb={} \
+             color_format={:#x} depth_bits={} attachment_restored={} bindings_restored={} \
+             prior_context_verified={}",
+            proof.status,
+            proof.original_fbo_status,
+            proof.attached_fbo_status,
+            proof.restored_fbo_status,
+            proof.depth_renderbuffer,
+            proof.color_format,
+            proof.depth_bits,
+            proof.attachment_restored,
+            proof.bindings_restored,
+            proof.prior_context_verified,
+        );
+    });
 }
 
 /// Reports native capability once per role, with the expected context current.

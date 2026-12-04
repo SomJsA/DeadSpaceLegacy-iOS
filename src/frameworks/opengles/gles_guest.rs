@@ -5255,7 +5255,12 @@ fn glClear(env: &mut Environment, mask: GLbitfield) {
     let topology = if mask & gles11::COLOR_BUFFER_BIT != 0 { drawable_topology_context(env) } else { None };
     with_ctx_and_mem(env, |gles, _mem| unsafe {
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
-        crate::ds_drawable_topology::clear(topology, gles);
+        {
+            crate::ds_drawable_topology::clear(topology, gles);
+            if topology.is_some() && !crate::ios_surface_present::gl_context_trusted() {
+                return;
+            }
+        }
         gles.Clear(mask)
     });
 }

@@ -35,9 +35,8 @@ static EAGLRenderingAPI surface_api(bool producer) {
     return producer ? kEAGLRenderingAPIOpenGLES2 : kEAGLRenderingAPIOpenGLES1;
 }
 
-static bool has_apple_sync(const char *extensions) {
-    static const char name[] = "GL_APPLE_sync";
-    const size_t length = sizeof(name) - 1;
+static bool has_extension(const char *extensions, const char *name) {
+    const size_t length = strlen(name);
     if (!extensions)
         return false;
     for (const char *token = extensions; (token = strstr(token, name)); token += length) {
@@ -46,6 +45,10 @@ static bool has_apple_sync(const char *extensions) {
             return true;
     }
     return false;
+}
+
+static bool has_apple_sync(const char *extensions) {
+    return has_extension(extensions, "GL_APPLE_sync");
 }
 
 typedef struct {
@@ -766,4 +769,169 @@ void touchhle_ios_surface_copyback_probe(GLsizei width, GLsizei height, Copyback
         proof->restore_status = DS_CONTEXT_UNTRUSTED;
     }
     [prior release];
+}
+
+typedef struct {
+    GLint type;
+    GLint name;
+} AttachmentIdentity;
+
+typedef struct {
+    GLint framebuffer;
+    GLint read_framebuffer;
+    GLint renderbuffer;
+    GLint active_texture;
+    GLint texture;
+    bool separate_read;
+} DrawableBindings;
+
+typedef struct {
+    uint32_t status;
+    uint32_t original_fbo_status;
+    uint32_t attached_fbo_status;
+    uint32_t restored_fbo_status;
+    uint32_t depth_renderbuffer;
+    int32_t color_format;
+    int32_t depth_bits;
+    uint32_t attachment_restored;
+    uint32_t bindings_restored;
+    uint32_t prior_context_verified;
+} AttachmentProof;
+
+static AttachmentIdentity attachment_identity(GLenum attachment) {
+    AttachmentIdentity identity = {0};
+    glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, attachment,
+                                          GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &identity.type);
+    if (identity.type != GL_NONE) {
+        glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, attachment,
+                                              GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &identity.name);
+    }
+    return identity;
+}
+
+static bool attachment_matches(GLenum attachment, GLint type, GLuint name) {
+    AttachmentIdentity identity = attachment_identity(attachment);
+    return identity.type == type && identity.name == (GLint)name;
+}
+
+static DrawableBindings drawable_bindings(bool separate_read) {
+    DrawableBindings bindings = {.separate_read = separate_read};
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &bindings.framebuffer);
+    bindings.read_framebuffer = bindings.framebuffer;
+    if (separate_read)
+        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING_APPLE, &bindings.read_framebuffer);
+    glGetIntegerv(GL_RENDERBUFFER_BINDING, &bindings.renderbuffer);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &bindings.active_texture);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &bindings.texture);
+    return bindings;
+}
+
+static bool same_drawable_bindings(DrawableBindings old, DrawableBindings current) {
+    return old.framebuffer == current.framebuffer &&
+        old.read_framebuffer == current.read_framebuffer &&
+        old.renderbuffer == current.renderbuffer &&
+        old.active_texture == current.active_texture &&
+        old.texture == current.texture;
+}
+
+static bool renderbuffer_dimensions(GLsizei width, GLsizei height) {
+    GLint w = 0, h = 0;
+    glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_WIDTH, &w);
+    glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_HEIGHT, &h);
+    return w == width && h == height;
+}
+
+static bool direct_drawable_layout(GLuint color, GLsizei width, GLsizei height,
+                                   DrawableBindings bindings, AttachmentProof *proof) {
+    AttachmentIdentity depth = attachment_identity(GL_DEPTH_ATTACHMENT);
+    if (!attachment_matches(GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, color) ||
+        depth.type != GL_RENDERBUFFER || !depth.name)
+        return false;
+    GLboolean mask[4] = {0};
+    glGetBooleanv(GL_COLOR_WRITEMASK, mask);
+    if (!mask[0] || !mask[1] || !mask[2] || !mask[3] || glIsEnabled(GL_SCISSOR_TEST))
+        return false;
+
+    proof->depth_renderbuffer = (GLuint)depth.name;
+    glBindRenderbuffer(GL_RENDERBUFFER, color);
+    glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_INTERNAL_FORMAT, &proof->color_format);
+    bool color_size = renderbuffer_dimensions(width, height);
+    glBindRenderbuffer(GL_RENDERBUFFER, (GLuint)depth.name);
+    glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_DEPTH_SIZE, &proof->depth_bits);
+    bool depth_size = renderbuffer_dimensions(width, height);
+    glBindRenderbuffer(GL_RENDERBUFFER, (GLuint)bindings.renderbuffer);
+    return color_size && depth_size && proof->color_format == GL_RGBA8_OES && proof->depth_bits == 24;
+}
+
+// An idle attachment transaction. No guest draw or GPU copy is issued until
+// the original color is reattached, so ordinary rendering sees the same data.
+// A future live trial must preserve new pixels before this restoration step.
+void touchhle_ios_surface_attachment_probe(GLuint framebuffer, GLuint color,
+                                           GLsizei width, GLsizei height, AttachmentProof *proof) {
+    *proof = (AttachmentProof){.status = PROBE_WRONG_SOURCE_CONTEXT};
+    EAGLContext *context = EAGLContext.currentContext;
+    SDL_Window *window = SDL_GL_GetCurrentWindow();
+    if (!touchhle_ios_surface_async_foreground() || !context ||
+        context.API != kEAGLRenderingAPIOpenGLES2 || !window ||
+        !prior_context_matches(context, window) || !framebuffer || !color)
+        return;
+
+    proof->prior_context_verified = true;
+    const char *extensions = (const char *)glGetString(GL_EXTENSIONS);
+    DrawableBindings before = drawable_bindings(has_extension(extensions, "GL_APPLE_framebuffer_multisample"));
+    if (before.framebuffer != (GLint)framebuffer || before.read_framebuffer != (GLint)framebuffer)
+        return;
+    proof->original_fbo_status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (proof->original_fbo_status != GL_FRAMEBUFFER_COMPLETE)
+        return;
+    if (!direct_drawable_layout(color, width, height, before, proof)) {
+        proof->prior_context_verified = prior_context_matches(context, window);
+        proof->bindings_restored = proof->prior_context_verified &&
+            same_drawable_bindings(before, drawable_bindings(before.separate_read));
+        if (proof->bindings_restored) {
+            proof->status = PROBE_DEPTH;
+        } else {
+            gl_context_untrusted = true;
+            proof->status = DS_CONTEXT_UNTRUSTED;
+        }
+        return;
+    }
+
+    PresentSurface *surface = touchhle_ios_surface_create(width, height);
+    int32_t texture_status = 0;
+    GLuint texture = surface && prior_context_matches(context, window)
+        ? touchhle_ios_surface_texture(surface, true, &texture_status) : 0;
+    bool attached_complete = false;
+    bool install_safe = prior_context_matches(context, window) &&
+        same_drawable_bindings(before, drawable_bindings(before.separate_read));
+    if (install_safe && texture) {
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+        proof->attached_fbo_status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        attached_complete = proof->attached_fbo_status == GL_FRAMEBUFFER_COMPLETE &&
+            attachment_matches(GL_COLOR_ATTACHMENT0, GL_TEXTURE, texture) &&
+            attachment_matches(GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, proof->depth_renderbuffer);
+
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, color);
+        proof->restored_fbo_status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    }
+    if (surface)
+        touchhle_ios_surface_release(surface);
+
+    proof->prior_context_verified = prior_context_matches(context, window);
+    if (proof->prior_context_verified) {
+        proof->bindings_restored = same_drawable_bindings(before, drawable_bindings(before.separate_read));
+        if (proof->bindings_restored) {
+            proof->attachment_restored = attachment_matches(GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, color) &&
+                attachment_matches(GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, proof->depth_renderbuffer);
+        }
+    }
+    if (!proof->prior_context_verified || !proof->bindings_restored || !proof->attachment_restored ||
+        (install_safe && texture && proof->restored_fbo_status != GL_FRAMEBUFFER_COMPLETE)) {
+        gl_context_untrusted = true;
+        proof->status = DS_CONTEXT_UNTRUSTED;
+    } else if (!texture) {
+        proof->status = PROBE_TEXTURE;
+    } else {
+        proof->status = attached_complete ? PROBE_OK : PROBE_FRAMEBUFFER;
+    }
 }

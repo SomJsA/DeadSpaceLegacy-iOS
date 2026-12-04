@@ -200,6 +200,17 @@ impl Topology {
         }
     }
 
+    fn direct_attachment_target(&self) -> Option<u32> {
+        let fbo = self.draw?;
+        (self.first.is_none()
+            && self.direct_frame.blocker.is_none()
+            && self.clear_op() == FirstColorOp::FullClear
+            && self.read == Some(fbo)
+            && self.unverified_host_alias != Some(fbo)
+            && self.is_drawable(Some(fbo)) == Some(true))
+        .then_some(fbo)
+    }
+
     fn present(&mut self) -> (FirstColorOp, bool) {
         let first = self.first.take().unwrap_or(FirstColorOp::None);
         let transition = self.previous.replace(first).unwrap_or(FirstColorOp::None);
@@ -450,6 +461,11 @@ mod ios {
                         gles.GetBooleanv(0x0c23, mask.as_mut_ptr());
                     }
                     state.color_mask = Some(mask.into_iter().all(|v| v != 0));
+                }
+            }
+            if crate::ios_surface_present::direct_attachment_probe_pending() {
+                if let Some(fbo) = state.direct_attachment_target() {
+                    crate::ios_surface_present::probe_direct_attachment(fbo, state.drawable_rb);
                 }
             }
             state.note_color(state.clear_op());
@@ -719,5 +735,25 @@ mod tests {
         let mut state = verified_drawable();
         state.note_read(true);
         assert_eq!(state.direct_frame.evidence(), DirectEvidence::Resolve);
+    }
+
+    #[test]
+    fn direct_attachment_requires_first_full_clear_and_matching_read_binding() {
+        let mut state = verified_drawable();
+        state.scissor = Some(false);
+        assert_eq!(state.direct_attachment_target(), None);
+        state.color_mask = Some(true);
+        assert_eq!(state.direct_attachment_target(), Some(10));
+        state.update_bind(READ_FRAMEBUFFER, 12, Some(12));
+        assert_eq!(state.direct_attachment_target(), None);
+        state.update_bind(FRAMEBUFFER, 10, Some(10));
+        state.note_read(false);
+        assert_eq!(state.direct_attachment_target(), None);
+
+        let mut state = verified_drawable();
+        state.scissor = Some(false);
+        state.color_mask = Some(true);
+        state.note_color(FirstColorOp::Draw);
+        assert_eq!(state.direct_attachment_target(), None);
     }
 }
