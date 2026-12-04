@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+# This Source Code Form is subject to the Mozilla Public License, v. 2.0.
+"""Execute native fixture blocks; also check ARM64 iOS Mach-O code generation."""
+import argparse
+import ctypes
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+from translate import compile_manifest
+
+
+ASSEMBLY = """
+.syntax unified
+.text
+.arm
+    mov     r0, #1
+    adds    r0, r0, #-1
+    movne   r0, #12
+    ldr     r1, [r3], #4
+    str     r1, [r3]
+    cmp     r1, #0x22
+    addeq   r1, r1, r3, lsl #1
+    bx      r4
+.org 64
+    svc     #31
+    udf     #0
+.org 128
+.thumb
+    movs    r2, #2
+    adds    r2, #3
+    cmp     r2, #5
+    it      eq
+    moveq   r2, #8
+    bx      r5
+.org 146
+    ldr     r1, [r3]
+    bx      r5
+"""
+
+READ = ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32,
+                       ctypes.POINTER(ctypes.c_uint8), ctypes.c_uint32)
+WRITE = ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32,
+                        ctypes.POINTER(ctypes.c_uint8), ctypes.c_uint32)
+
+
+class Frame(ctypes.Structure):
+    _fields_ = [
+        ("regs", ctypes.c_uint32 * 16), ("extregs", ctypes.c_uint32 * 64),
+        ("cpsr", ctypes.c_uint32), ("fpscr", ctypes.c_uint32),
+        ("memory", ctypes.c_void_p), ("read", READ), ("write", WRITE),
+        ("ticks_left", ctypes.c_uint64), ("svc_number", ctypes.c_uint32),
+        ("fault_encoding", ctypes.c_uint32),
+    ]
+
+
+def run(*cmd):
+    subprocess.run([str(part) for part in cmd], check=True)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--clang", type=Path, required=True)
+    parser.add_argument("--objcopy", type=Path, required=True)
+    parser.add_argument("--abi-dir", type=Path, required=True)
+    args = parser.parse_args()
+
+    root = Path(__file__).resolve().parent
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        assembly = work / "fixture.s"
+        arm_object = work / "fixture.o"
+        arm_text = work / "fixture.bin"
+        assembly.write_text(ASSEMBLY, encoding="utf-8")
+        run(args.clang, "--target=armv7-none-eabi", "-c", assembly, "-o", arm_object)
+        run(args.objcopy, "-O", "binary", "--only-section=.text", arm_object, arm_text)
+        source = arm_text.read_bytes()
+        manifest = work / "input.json"
+        manifest.write_text(json.dumps({
+            "executable": {"path": arm_text.name, "size": len(source),
+                           "sha256": hashlib.sha256(source).hexdigest()},
+            "image": {"entry": {"address": 0x1000, "isa": "arm"},
+                      "load_address": 0x1000,
+                      "executable_sections": [{"name": "__text", "vm_address": 0x1000,
+                                               "file_offset": 0, "size": len(source)}],
+                      "function_starts": [0x1000, 0x1040, 0x1081, 0x1093],
+                      "isa_hints": [{"address": 0x1000, "modes": ["arm"]},
+                                    {"address": 0x1040, "modes": ["arm"]},
+                                    {"address": 0x1080, "modes": ["thumb"]},
+                                    {"address": 0x1092, "modes": ["thumb"]}]}
+        }))
+        generated = work / "generated"
+        report = compile_manifest(manifest, generated, whole=True, fixture=True)
+        common = [args.clang, "-O2", "-ffreestanding", "-Werror", "-Wall",
+                  "-I", root, "-I", args.abi_dir]
+        paths = [generated / name for name in report["generated_sources"]]
+        for path in paths:
+            apple = work / (path.stem + ".apple.o")
+            run(*common, "--target=arm64-apple-ios15.0", "-c", path, "-o", apple)
+            # MH_MAGIC_64 and CPU_TYPE_ARM64, little endian.
+            assert apple.read_bytes()[:8] == b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01"
+        if sys.platform == "win32":
+            library = work / "fixture.dll"
+            linker = ["-shared", "-nostdlib", "-fuse-ld=lld",
+                      "-Wl,/noentry,/export:ds_aot_dispatch,/export:ds_aot_guest_image_base,"
+                      "/export:ds_aot_abi_version"]
+        elif sys.platform == "darwin":
+            library = work / "fixture.dylib"
+            linker = ["-dynamiclib", "-nostdlib"]
+        else:
+            library = work / "fixture.so"
+            linker = ["-shared", "-fPIC", "-nostdlib"]
+        run(*common, *linker, *paths, "-o", library)
+        handle = ctypes.CDLL(str(library))
+        dispatch = handle.ds_aot_dispatch
+        dispatch.argtypes = [ctypes.POINTER(Frame), ctypes.c_uint32]
+        dispatch.restype = ctypes.c_uint32
+        assert handle.ds_aot_abi_version() == 1
+        assert handle.ds_aot_guest_image_base() == 0x1000
+
+        memory = bytearray(128)
+        memory[32] = 0x22
+
+        @READ
+        def read(_, address, dest, size):
+            if address + size > len(memory):
+                return 0
+            for idx in range(size):
+                dest[idx] = memory[address + idx]
+            return 1
+
+        @WRITE
+        def write(_, address, src, size):
+            if address + size > len(memory):
+                return 0
+            for idx in range(size):
+                memory[address + idx] = src[idx]
+            return 1
+
+        frame = Frame()
+        frame.read = read
+        frame.write = write
+        frame.regs[3] = 32
+        frame.regs[4] = 0x1081
+        frame.regs[5] = 0x1040
+        frame.regs[15] = 0x1000
+        frame.ticks_left = 37
+
+        def step():
+            return dispatch(ctypes.byref(frame), frame.regs[15] | ((frame.cpsr >> 5) & 1))
+
+        for idx in range(14):
+            assert step() == 0, f"unexpected result at step {idx}, PC 0x{frame.regs[15]:x}"
+        assert frame.regs[15] == 0x1040
+        assert frame.regs[0] == 0
+        assert frame.regs[1] == 0x22 + 36 * 2
+        assert frame.regs[2] == 8
+        assert frame.regs[3] == 36 and memory[36] == 0x22
+        assert frame.cpsr >> 28 == 6
+        assert frame.ticks_left == 23 and not (frame.cpsr & 32)
+        assert step() == 1 and frame.svc_number == 31 and frame.regs[15] == 0x1044
+        assert step() == 3 and frame.fault_encoding != 0 and frame.regs[15] == 0x1044
+        frame.regs[15] = 0x1092
+        frame.cpsr |= 32
+        frame.regs[3] = len(memory)
+        assert step() == 2 and frame.regs[15] == 0x1092
+        frame.regs[15] = 0x800000
+        snapshot = bytes(frame)
+        assert step() == 4 and bytes(frame) == snapshot
+        frame.ticks_left = 0
+        snapshot = bytes(frame)
+        assert step() == 0 and bytes(frame) == snapshot
+
+        # Free the library before the Windows temporary directory removes it.
+        if sys.platform == "win32":
+            import _ctypes
+            _ctypes.FreeLibrary(handle._handle)
+        print("ARM/Thumb state, interworking, IT, memory, SVC, missing PC, budgets and native iOS objects verified.")
+
+
+if __name__ == "__main__":
+    main()
