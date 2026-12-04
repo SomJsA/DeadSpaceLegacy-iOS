@@ -14,6 +14,7 @@ log = "0.4"
 default = []
 interp_debug = []
 interp_hb = []
+pc-sampling = []
 
 [lints.rust]
 unexpected_cfgs = { level = "allow" }

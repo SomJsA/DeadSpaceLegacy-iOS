@@ -59,8 +59,31 @@ impl Cpu {
         };
         let name = std::env::var("TOUCHHLE_CPU_BACKEND").unwrap_or_else(|_| default.to_owned());
         let cpu = Self::with_backend(direct_memory_access, &name);
+        #[cfg(all(feature = "ios-perf-capture", feature = "cpu-interpreter"))]
+        let cpu = cpu.with_guest_pc_trace();
         log!("CPU backend: {}", cpu.backend_name());
         cpu
+    }
+
+    #[cfg(all(feature = "ios-perf-capture", feature = "cpu-interpreter"))]
+    fn with_guest_pc_trace(mut self) -> Self {
+        if std::env::var_os("TOUCHHLE_DS_GUEST_PC_FILE").is_some() {
+            match &mut self.backend {
+                Backend::Interpreter(cpu) => cpu.enable_pc_sampling(),
+                #[cfg(feature = "cpu-dynarmic")]
+                Backend::Dynarmic(_) => {}
+            }
+        }
+        self
+    }
+
+    #[cfg(all(feature = "ios-perf-capture", feature = "cpu-interpreter"))]
+    pub fn take_guest_pc_samples(&mut self, write: impl FnOnce(&[u32], u32)) {
+        match &mut self.backend {
+            Backend::Interpreter(cpu) => cpu.take_pc_samples(write),
+            #[cfg(feature = "cpu-dynarmic")]
+            Backend::Dynarmic(_) => {}
+        }
     }
 
     /// Explicit selection also keeps tests independent of process environment.

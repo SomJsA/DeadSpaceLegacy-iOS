@@ -13,6 +13,8 @@ use crate::mem::{ConstVoidPtr, GuestMem, Ptr};
 use crate::{CpuError, CpuState};
 
 mod arm;
+#[cfg(feature = "pc-sampling")]
+mod pc_sampler;
 mod thumb16;
 mod thumb32;
 mod vfp;
@@ -61,6 +63,8 @@ pub struct InterpreterCpu {
     null_segment_size: u32,
     excl_addr: Option<(u32, u32)>,
     last_fault: Option<crate::FaultInfo>,
+    #[cfg(feature = "pc-sampling")]
+    pc_sampler: Option<Box<pc_sampler::PcSampler>>,
 }
 
 impl InterpreterCpu {
@@ -75,7 +79,22 @@ impl InterpreterCpu {
                 .expect("null segment overflow"),
             excl_addr: None,
             last_fault: None,
+            #[cfg(feature = "pc-sampling")]
+            pc_sampler: None,
         })
+    }
+
+    #[cfg(feature = "pc-sampling")]
+    pub fn enable_pc_sampling(&mut self) {
+        self.pc_sampler = Some(Box::new(pc_sampler::PcSampler::new()));
+    }
+
+    /// Each sample is the instruction address, with bit 0 set for Thumb.
+    #[cfg(feature = "pc-sampling")]
+    pub fn take_pc_samples(&mut self, write: impl FnOnce(&[u32], u32)) {
+        if let Some(sampler) = &mut self.pc_sampler {
+            sampler.take(write);
+        }
     }
 
     pub fn last_fault(&self) -> Option<crate::FaultInfo> {
@@ -464,10 +483,22 @@ impl InterpreterCpu {
             return CpuState::Normal;
         }
         self.last_fault = None;
+        #[cfg(feature = "pc-sampling")]
+        if self.pc_sampler.is_some() {
+            return self.run_batch::<true>(mem, ticks);
+        }
+        self.run_batch::<false>(mem, ticks)
+    }
+
+    fn run_batch<const SAMPLE: bool>(
+        &mut self,
+        mem: &mut impl GuestMem,
+        ticks: Option<&mut u64>,
+    ) -> CpuState {
         match ticks {
-            None => self.step_one(mem),
+            None => self.step_one::<SAMPLE>(mem),
             Some(budget) => loop {
-                let state = self.step_one(mem);
+                let state = self.step_one::<SAMPLE>(mem);
                 *budget = budget.saturating_sub(1);
                 match state {
                     CpuState::Normal if *budget > 0 => continue,
@@ -477,9 +508,17 @@ impl InterpreterCpu {
         }
     }
 
-    fn step_one(&mut self, mem: &mut impl GuestMem) -> CpuState {
+    fn step_one<const SAMPLE: bool>(&mut self, mem: &mut impl GuestMem) -> CpuState {
         let pc = self.regs[PC];
         let thumb = self.is_thumb();
+
+        #[cfg(feature = "pc-sampling")]
+        if SAMPLE {
+            self.pc_sampler
+                .as_mut()
+                .expect("PC sampling requires an active sampler")
+                .instruction(pc, thumb);
+        }
 
         // ---- instruction fetch (variable length) ----
         let (insn, len): (u32, u32) = if thumb {

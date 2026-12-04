@@ -90,6 +90,9 @@ pub use ios_landing::show as show_ios_launcher;
 #[cfg(target_os = "ios")]
 pub use ios_settings::current_ios_fps_limit_argument;
 
+#[cfg(all(feature = "ios-perf-capture", feature = "cpu-interpreter"))]
+mod ds_guest_pc_trace;
+
 #[cfg(all(target_os = "ios", feature = "ios-perf-capture"))]
 pub fn ios_performance_present_counts() -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;

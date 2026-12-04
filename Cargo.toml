@@ -29,7 +29,7 @@ path = "src/bin.rs"
 default = ["static", "cpu-dynarmic"]
 cpu-dynarmic = ["dep:touchHLE_dynarmic_wrapper"]
 cpu-interpreter = ["dep:touchHLE_arm_interpreter"]
-ios-perf-capture = []
+ios-perf-capture = ["touchHLE_arm_interpreter?/pc-sampling"]
 ios-perf-3x = ["ios-perf-capture"]
 static = [
     "sdl2/bundled",

@@ -817,6 +817,10 @@ pub const CLASSES: ClassExports = objc_classes! {
         crate::ds_startup_report::present(n);
         crate::window::ds_record_present_frame();
         crate::ds_execution_profile::present(n);
+        #[cfg(all(feature = "ios-perf-capture", feature = "cpu-interpreter"))]
+        if n == 1 || n % 120 == 0 {
+            crate::ds_guest_pc_trace::present(env, n);
+        }
         if matches!(n, 10 | 60 | 300 | 1800 | 3600 | 7200 | 18000 | 36000) {
             log!(
                 "[EAGLContext presentRenderbuffer:] frame {} reached (render loop is alive)",

@@ -100,6 +100,9 @@ pub fn start(documents: &Path) -> io::Result<Capture> {
     std::env::set_var("TOUCHHLE_DS_EXECUTION_PROFILE", "1");
     std::env::set_var("TOUCHHLE_DS_EXECUTION_PROFILE_SAMPLE_SHIFT", "6");
     std::env::set_var("TOUCHHLE_DS_TEXTURE_CAPS", "1");
+    if std::env::var("TOUCHHLE_DS_GUEST_PC_PROFILE").as_deref() == Ok("1") {
+        std::env::set_var("TOUCHHLE_DS_GUEST_PC_FILE", folder.join("guest-pcs.bin"));
+    }
     eprintln!("[IOSPerf] CAPTURE_BEGIN {}", folder.display());
 
     let stop = Arc::new(AtomicBool::new(false));
