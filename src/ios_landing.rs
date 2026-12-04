@@ -2,9 +2,11 @@
 //! The iOS launcher uses SDL's existing UIKit loop and a native document picker.
 use crate::gles::gles11_raw as gl;
 use crate::ios_launcher_storage::{self as storage, LaunchResource};
+use crate::ios_data_folder::{self as data, ActiveData, HostPreferences};
 use crate::ios_save_editor;
 use crate::ios_settings::current_fps_limit_setting;
-use std::ffi::{c_char, CStr, CString};
+use std::ffi::{c_char, c_void, CStr, CString, OsStr};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::thread::{self, JoinHandle};
 
@@ -28,6 +30,15 @@ extern "C" {
     fn touchhle_ios_landing_tier() -> i32;
     fn touchhle_ios_landing_take_settings() -> bool;
     fn touchhle_ios_landing_take_save_slot() -> i32;
+    fn touchhle_ios_take_folder(action: *mut i32, handle: *mut *mut c_void) -> bool;
+    fn touchhle_ios_coordinate_folder(
+        handle: *mut c_void,
+        writing: bool,
+        context: *mut c_void,
+        callback: unsafe extern "C" fn(*const c_char, *mut c_void) -> bool,
+    ) -> i32;
+    fn touchhle_ios_get_portable_preferences(values: *mut HostPreferences);
+    fn touchhle_ios_set_portable_preferences(values: *const HostPreferences) -> bool;
     fn touchhle_ios_landing_take_save_change(change: *mut SaveChange) -> bool;
     fn touchhle_ios_landing_show_save(
         window: *mut sdl2_sys::SDL_Window,
@@ -44,6 +55,82 @@ extern "C" {
 }
 
 type ImportJob = JoinHandle<Result<LaunchResource, String>>;
+type FolderJob = JoinHandle<Result<FolderOutcome, String>>;
+
+pub struct PreparedLaunch {
+    pub resource: LaunchResource,
+    pub data_root: PathBuf,
+}
+
+enum FolderOutcome {
+    Exported(PathBuf),
+    Restored(ActiveData),
+}
+
+struct FolderWork {
+    action: i32,
+    root: PathBuf,
+    current: ActiveData,
+    resource: Option<LaunchResource>,
+    preferences: HostPreferences,
+    outcome: Option<Result<FolderOutcome, String>>,
+}
+
+unsafe extern "C" fn perform_folder(path: *const c_char, context: *mut c_void) -> bool {
+    let work = unsafe { &mut *context.cast::<FolderWork>() };
+    let path = Path::new(OsStr::from_bytes(unsafe { CStr::from_ptr(path) }.to_bytes()));
+    work.outcome = Some(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        match work.action {
+            1..=2 => {
+                let resource = work.resource.as_ref().ok_or("Import the original game first or use Rescue Saves and Settings.")?;
+                data::export(&work.current, path, work.preferences, Some(resource), work.action == 2)
+                    .map(FolderOutcome::Exported)
+            }
+            3 => data::export(&work.current, path, work.preferences, None, false)
+                .map(FolderOutcome::Exported),
+            4 => data::restore(&work.root, path, &work.current).map(FolderOutcome::Restored),
+            _ => Err("Unknown data folder action".into()),
+        }.map_err(|error| error.to_string())
+    })).unwrap_or_else(|_| Err("A data folder operation failed.".to_owned())));
+    work.outcome.as_ref().is_some_and(Result::is_ok)
+}
+
+fn begin_folder(documents: &Path, state: &ActiveData, resource: Option<&LaunchResource>) -> Option<FolderJob> {
+    let mut action = 0;
+    let mut raw = std::ptr::null_mut();
+    if !unsafe { touchhle_ios_take_folder(&mut action, &mut raw) } || raw.is_null() {
+        return None;
+    }
+    let handle = raw as usize;
+    let mut preferences = HostPreferences::default();
+    unsafe { touchhle_ios_get_portable_preferences(&mut preferences) };
+    let work = FolderWork {
+        action, root: documents.to_owned(), current: state.clone(), resource: resource.cloned(),
+        preferences, outcome: None,
+    };
+    Some(thread::spawn(move || {
+        let mut work = work;
+        let result = unsafe {
+            touchhle_ios_coordinate_folder(handle as *mut c_void, action != 4,
+                (&mut work as *mut FolderWork).cast(), perform_folder)
+        };
+        work.outcome.unwrap_or_else(|| Err(match result {
+            1 => "Files could not grant access to the selected folder.".to_owned(),
+            2 => "Choose a Files folder outside this app, such as iCloud Drive.".to_owned(),
+            _ => "The selected Files folder could not be coordinated.".to_owned(),
+        }))
+    }))
+}
+
+fn apply_pending_preferences(documents: &Path, state: &mut ActiveData) -> Result<(), String> {
+    if let Some(preferences) = state.pending_preferences {
+        if !unsafe { touchhle_ios_set_portable_preferences(&preferences) } {
+            return Err("The restored settings will be retried on the next launch.".to_owned());
+        }
+        data::acknowledge_preferences(documents, state).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
 
 #[repr(C)]
 #[derive(Default)]
@@ -53,8 +140,8 @@ struct SaveChange {
     values: [u32; 3],
 }
 
-fn save_event(window: &sdl2::video::Window, documents: &Path) -> Option<String> {
-    let root = documents.join(crate::paths::SANDBOX_DIR)
+fn save_event(window: &sdl2::video::Window, documents: &Path, saves: &Path) -> Option<String> {
+    let root = saves.join(crate::paths::SANDBOX_DIR)
         .join("com.ea.deadspace.bv").join("Documents").join("var");
     let mut change = SaveChange::default();
     if unsafe { touchhle_ios_landing_take_save_change(&mut change) } {
@@ -125,17 +212,30 @@ fn picked_path(window: &sdl2::video::Window) -> Option<PathBuf> {
     Some(PathBuf::from(path.to_string_lossy().into_owned()))
 }
 
-pub fn show(documents: &Path) -> Result<Option<LaunchResource>, String> {
-    let (mut resource, mut notice) = match storage::selected(documents) {
-        Ok(resource) => (resource, String::new()),
-        Err(error) => (None, error.to_string()),
+pub fn show(documents: &Path) -> Result<Option<PreparedLaunch>, String> {
+    let (mut state, mut notice) = match data::active(documents) {
+        Ok(state) => (state, String::new()),
+        Err(error) => (
+            ActiveData { saves: documents.to_owned(), assets: documents.to_owned(), pending_preferences: None },
+            error.to_string(),
+        ),
+    };
+    if let Err(error) = apply_pending_preferences(documents, &mut state) {
+        notice = error;
+    }
+    let mut resource = match storage::selected(&state.assets) {
+        Ok(resource) => resource,
+        Err(error) => {
+            notice = error.to_string();
+            None
+        }
     };
     // The controlled simulator game workflow has no human to press Play.
     #[cfg(target_abi = "sim")]
     if std::env::var("TOUCHHLE_IOS_AUTO_LAUNCH").as_deref() == Ok("1") {
         if let Some(resource) = resource {
             storage::inspect_ipa(&resource.ipa).map_err(|e| e.to_string())?;
-            return Ok(Some(resource));
+            return Ok(Some(PreparedLaunch { resource, data_root: state.saves }));
         }
     }
 
@@ -170,6 +270,7 @@ pub fn show(documents: &Path) -> Result<Option<LaunchResource>, String> {
     eprintln!("[IOSHost] mobile-landing-ready");
     let mut events = sdl.event_pump()?;
     let mut import: Option<ImportJob> = None;
+    let mut folder: Option<FolderJob> = None;
     let mut dirty = true;
     loop {
         for event in events.poll_iter() {
@@ -178,12 +279,15 @@ pub fn show(documents: &Path) -> Result<Option<LaunchResource>, String> {
                     if let Some(job) = import.take() {
                         let _ = job.join();
                     }
+                    if let Some(job) = folder.take() {
+                        let _ = job.join();
+                    }
                     return Ok(None);
                 }
                 sdl2::event::Event::Window { .. } => dirty = true,
                 sdl2::event::Event::AppDidEnterForeground { .. } => {
-                    if import.is_none() {
-                        match storage::selected(documents) {
+                    if import.is_none() && folder.is_none() {
+                        match storage::selected(&state.assets) {
                             Ok(found) => resource = found,
                             Err(error) => {
                                 resource = None;
@@ -191,20 +295,24 @@ pub fn show(documents: &Path) -> Result<Option<LaunchResource>, String> {
                             }
                         }
                     }
-                    refresh(&window, resource.as_ref(), &notice, import.is_some())?;
+                    refresh(&window, resource.as_ref(), &notice, import.is_some() || folder.is_some())?;
                     dirty = true;
                 }
                 _ => (),
             }
         }
 
-        if import.is_none() {
-            if let Some(message) = save_event(&window, documents) {
+        if import.is_none() && folder.is_none() {
+            if let Some(message) = save_event(&window, documents, &state.saves) {
                 notice = message;
                 refresh(&window, resource.as_ref(), &notice, false)?;
             }
-            if let Some(path) = picked_path(&window) {
-                let root = documents.to_path_buf();
+            if let Some(job) = begin_folder(documents, &state, resource.as_ref()) {
+                folder = Some(job);
+                notice = "Working with the Files folder…".to_owned();
+                refresh(&window, resource.as_ref(), &notice, true)?;
+            } else if let Some(path) = picked_path(&window) {
+                let root = state.assets.clone();
                 let tier = match unsafe { touchhle_ios_landing_tier() } {
                     0 => "original",
                     4 => "4",
@@ -219,7 +327,7 @@ pub fn show(documents: &Path) -> Result<Option<LaunchResource>, String> {
             } else if unsafe { touchhle_ios_landing_take_play(window.raw()) } {
                 if let Some(game) = resource.as_ref() {
                     match storage::inspect_ipa(&game.ipa) {
-                        Ok(()) => return Ok(resource),
+                        Ok(()) => return Ok(resource.map(|resource| PreparedLaunch { resource, data_root: state.saves })),
                         Err(error) => {
                             notice = error.to_string();
                             refresh(&window, resource.as_ref(), &notice, false)?;
@@ -240,8 +348,30 @@ pub fn show(documents: &Path) -> Result<Option<LaunchResource>, String> {
             refresh(&window, resource.as_ref(), &notice, false)?;
         }
 
+        if folder.as_ref().is_some_and(JoinHandle::is_finished) {
+            notice = match folder.take().unwrap().join() {
+                Ok(Ok(FolderOutcome::Exported(path))) => format!("Exported {}", path.display()),
+                Ok(Ok(FolderOutcome::Restored(next))) => {
+                    state = next;
+                    let status = apply_pending_preferences(documents, &mut state);
+                    match storage::selected(&state.assets) {
+                        Ok(found) => {
+                            resource = found;
+                            status.err().unwrap_or_else(|| "Data folder restored. The previous data is retained.".to_owned())
+                        }
+                        Err(error) => {
+                            resource = None;
+                            error.to_string()
+                        }
+                    }
+                }
+                Ok(Err(error)) => error,
+                Err(_) => "The data folder operation failed.".to_owned(),
+            };
+            refresh(&window, resource.as_ref(), &notice, false)?;
+        }
         if unsafe { touchhle_ios_landing_take_settings() } {
-            refresh(&window, resource.as_ref(), &notice, import.is_some())?;
+            refresh(&window, resource.as_ref(), &notice, import.is_some() || folder.is_some())?;
         }
         if dirty {
             let (width, height) = window.drawable_size();

@@ -1,0 +1,406 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. */
+//! Versioned directories exchanged with the iOS Files app. Restore publishes a
+//! new active generation only after checking every member of the folder.
+use crate::ios_launcher_storage::{self as resources, LaunchResource};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashSet,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+const STATE: &str = "active-data.json";
+const GENERATIONS: &str = "data-generations";
+const SANDBOX: &str = "touchHLE_sandbox/com.ea.deadspace.bv";
+const MANIFEST: &str = "deadspace-data.json";
+const HOST_SETTINGS: &str = "Host Settings.json";
+const SIGNATURE: &str = "dead-space-mobile-ios-data";
+const MAX_MANIFEST: u64 = 8 * 1024 * 1024;
+
+pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(C)]
+pub(crate) struct HostPreferences {
+    pub fps: i32,
+    pub tier: i32,
+    pub text_layers: u32,
+}
+
+impl HostPreferences {
+    fn encode(self) -> Value {
+        json!({"fps": self.fps, "tier": self.tier, "text_layers": self.text_layers})
+    }
+
+    fn decode(data: &Value) -> Result<Self> {
+        let fps = i32::try_from(data["fps"].as_i64().ok_or("Missing frame rate")?)?;
+        let tier = i32::try_from(data["tier"].as_i64().ok_or("Missing texture tier")?)?;
+        let text_layers = u32::try_from(data["text_layers"].as_u64().ok_or("Missing text layers")?)?;
+        if !matches!(fps, -1 | 0 | 30 | 60 | 70) || !matches!(tier, 0 | 2 | 4 | 6) || text_layers > 7 {
+            return Err("Invalid launcher preferences".into());
+        }
+        Ok(Self { fps, tier, text_layers })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ActiveData {
+    pub saves: PathBuf,
+    pub assets: PathBuf,
+    pub pending_preferences: Option<HostPreferences>,
+}
+
+fn stamp() -> Result<String> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos().to_string())
+}
+
+fn child(root: &Path, value: &Value) -> Result<PathBuf> {
+    if value.is_null() {
+        return Ok(root.to_owned());
+    }
+    let id = value.as_str().ok_or("Invalid data generation")?;
+    if id.is_empty() || id.len() > 40 || !id.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("Invalid data generation".into());
+    }
+    let generations = root.join(GENERATIONS);
+    if !fs::symlink_metadata(&generations)?.is_dir() {
+        return Err("Invalid data generations directory".into());
+    }
+    let path = generations.join(id);
+    if !fs::symlink_metadata(&path)?.is_dir() {
+        return Err("The selected data generation is missing".into());
+    }
+    Ok(path)
+}
+
+fn generation(root: &Path, path: &Path) -> Result<Value> {
+    if path == root {
+        Ok(Value::Null)
+    } else {
+        let component = path.strip_prefix(root.join(GENERATIONS))?;
+        let id = component.to_str().ok_or("Invalid data generation path")?;
+        if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err("Invalid data generation path".into());
+        }
+        Ok(json!(id))
+    }
+}
+
+fn read_json(path: &Path) -> Result<Value> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() || metadata.len() > MAX_MANIFEST {
+        return Err("Invalid portable data manifest".into());
+    }
+    let mut data = Vec::new();
+    File::open(path)?.take(MAX_MANIFEST + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > MAX_MANIFEST {
+        return Err("Portable data manifest is too large".into());
+    }
+    Ok(serde_json::from_slice(&data)?)
+}
+
+fn write_json(path: &Path, data: &Value) -> Result<()> {
+    let mut file = OpenOptions::new().create_new(true).write(true).open(path)?;
+    serde_json::to_writer_pretty(&mut file, data)?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn publish(root: &Path, state: &ActiveData) -> Result<()> {
+    let temporary = root.join(format!(".active-data-{}.tmp", stamp()?));
+    let record = json!({
+        "schema": 1,
+        "saves": generation(root, &state.saves)?,
+        "assets": generation(root, &state.assets)?,
+        "preferences": state.pending_preferences.map(HostPreferences::encode),
+    });
+    write_json(&temporary, &record)?;
+    if let Err(error) = fs::rename(&temporary, root.join(STATE)) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+pub(crate) fn active(root: &Path) -> Result<ActiveData> {
+    let data = match read_json(&root.join(STATE)) {
+        Ok(data) => data,
+        Err(error) if error.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::NotFound) => {
+            return Ok(ActiveData { saves: root.to_owned(), assets: root.to_owned(), pending_preferences: None });
+        }
+        Err(error) => return Err(error),
+    };
+    if data["schema"].as_u64() != Some(1) {
+        return Err("Unsupported data generation record".into());
+    }
+    let pending_preferences = (!data["preferences"].is_null())
+        .then(|| HostPreferences::decode(&data["preferences"])).transpose()?;
+    Ok(ActiveData {
+        saves: child(root, &data["saves"])?,
+        assets: child(root, &data["assets"])?,
+        pending_preferences,
+    })
+}
+
+pub(crate) fn acknowledge_preferences(root: &Path, state: &mut ActiveData) -> Result<()> {
+    if state.pending_preferences.is_some() {
+        let mut updated = state.clone();
+        updated.pending_preferences = None;
+        publish(root, &updated)?;
+        *state = updated;
+    }
+    Ok(())
+}
+
+fn safe_component(value: &str) -> bool {
+    !matches!(value, "" | "." | "..")
+        && !value.contains(['\\', ':'])
+        && !value.chars().any(char::is_control)
+}
+
+fn safe_member(name: &str) -> Result<()> {
+    if !name.split('/').all(safe_component)
+        || !(name == HOST_SETTINGS || name == "Game/DeadSpace.ipa"
+            || name.starts_with("Textures/")
+            || name.starts_with("Progress/Documents/")
+            || name.starts_with("Progress/Library/"))
+    {
+        return Err(format!("Unsupported portable data member: {name}").into());
+    }
+    Ok(())
+}
+
+fn plain_file(root: &Path, name: &str) -> Result<PathBuf> {
+    let mut path = root.to_owned();
+    let mut components = name.split('/').peekable();
+    while let Some(part) = components.next() {
+        path.push(part);
+        let metadata = fs::symlink_metadata(&path)?;
+        let expected_type = if components.peek().is_some() {
+            metadata.is_dir()
+        } else {
+            metadata.is_file()
+        };
+        if !expected_type {
+            return Err(format!("Linked or invalid portable data member: {name}").into());
+        }
+    }
+    Ok(path)
+}
+
+fn copy_checked(source: &Path, destination: &Path, expected_size: Option<u64>) -> Result<(u64, String)> {
+    let mut input = File::open(source)?;
+    let size = input.metadata()?.len();
+    if expected_size.is_some_and(|actual| actual != size) {
+        return Err("Portable data member size mismatch".into());
+    }
+    fs::create_dir_all(destination.parent().ok_or("Invalid data path")?)?;
+    let mut output = OpenOptions::new().create_new(true).write(true).open(destination)?;
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0_u8; 128 * 1024];
+    let mut copied = 0_u64;
+    loop {
+        let count = input.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        copied = copied.checked_add(count as u64).ok_or("Portable data size overflow")?;
+        if copied > size {
+            return Err("A source file changed while copying it".into());
+        }
+        hash.update(&buffer[..count]);
+        output.write_all(&buffer[..count])?;
+    }
+    if copied != size {
+        return Err("A source file changed while copying it".into());
+    }
+    output.sync_all()?;
+    Ok((copied, format!("{:x}", hash.finalize())))
+}
+
+fn record_file(source: &Path, out: &Path, name: &str, entries: &mut Vec<Value>) -> Result<()> {
+    safe_member(name)?;
+    if !fs::symlink_metadata(source)?.is_file() {
+        return Err("Portable data must contain regular files".into());
+    }
+    let (size, hash) = copy_checked(source, &out.join(name), None)?;
+    entries.push(json!({"path": name, "size": size, "sha256": hash}));
+    Ok(())
+}
+
+fn record_tree(source: &Path, out: &Path, prefix: &str, entries: &mut Vec<Value>) -> Result<()> {
+    match fs::symlink_metadata(source) {
+        Ok(metadata) if metadata.is_dir() => (),
+        Ok(_) => return Err("Linked portable source directory".into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_str().ok_or("Invalid portable file name")?;
+        if !safe_component(name) {
+            return Err("Invalid portable file name".into());
+        }
+        if matches!((prefix, name), ("Progress/Library", "Caches") | ("Progress/Documents", ".AudioCache")) {
+            continue;
+        }
+        let path = format!("{prefix}/{name}");
+        if entry.file_type()?.is_dir() {
+            record_tree(&entry.path(), out, &path, entries)?;
+        } else {
+            record_file(&entry.path(), out, &path, entries)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn export(
+    state: &ActiveData,
+    destination: &Path,
+    preferences: HostPreferences,
+    resource: Option<&LaunchResource>,
+    include_textures: bool,
+) -> Result<PathBuf> {
+    let id = stamp()?;
+    let output = destination.join(format!("Dead Space Mobile Data-{id}"));
+    let temporary = destination.join(format!(".deadspace-data-{id}.partial"));
+    fs::create_dir(&temporary)?;
+    let result = (|| {
+        let mut entries = Vec::new();
+        let settings = temporary.join(".settings");
+        write_json(&settings, &preferences.encode())?;
+        record_file(&settings, &temporary, HOST_SETTINGS, &mut entries)?;
+        fs::remove_file(settings)?;
+        let guest = state.saves.join(SANDBOX);
+        record_tree(&guest.join("Documents"), &temporary, "Progress/Documents", &mut entries)?;
+        record_tree(&guest.join("Library"), &temporary, "Progress/Library", &mut entries)?;
+        if resource.is_none() && entries.len() == 1 {
+            return Err("No saved progress was found to rescue".into());
+        }
+        let mut texture_tier = None;
+        if let Some(source) = resource {
+            resources::inspect_ipa(&source.ipa)?;
+            record_file(&source.ipa, &temporary, "Game/DeadSpace.ipa", &mut entries)?;
+            if let Some(textures) = source.textures.as_deref().filter(|_| include_textures) {
+                let tier = textures.parent().and_then(Path::file_name).and_then(|part| part.to_str())
+                    .and_then(|name| name.rsplit_once('-')).map(|(_, tier)| tier)
+                    .filter(|tier| matches!(*tier, "2" | "4" | "6")).ok_or("Invalid installed texture tier")?;
+                record_tree(textures, &temporary, "Textures", &mut entries)?;
+                texture_tier = Some(tier);
+            }
+        }
+        entries.sort_by(|left, right| left["path"].as_str().cmp(&right["path"].as_str()));
+        let manifest = temporary.join(MANIFEST);
+        write_json(&manifest, &json!({
+            "kind": SIGNATURE, "schema": 1, "entries": entries, "texture_tier": texture_tier,
+        }))?;
+        if fs::metadata(&manifest)?.len() > MAX_MANIFEST {
+            return Err("The portable data inventory is too large".into());
+        }
+        fs::rename(&temporary, &output)?;
+        Ok(output)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(temporary);
+    }
+    result
+}
+
+pub(crate) fn restore(root: &Path, backup: &Path, previous: &ActiveData) -> Result<ActiveData> {
+    if !fs::symlink_metadata(backup)?.is_dir() {
+        return Err("Select a regular Dead Space Mobile Data folder".into());
+    }
+    let manifest = read_json(&backup.join(MANIFEST))?;
+    if manifest["kind"] != SIGNATURE || manifest["schema"].as_u64() != Some(1) {
+        return Err("Select a Dead Space Mobile Data folder".into());
+    }
+    let entries = manifest["entries"].as_array().ok_or("Missing portable data inventory")?;
+    let settings = plain_file(backup, HOST_SETTINGS)?;
+    let preferences = HostPreferences::decode(&read_json(&settings)?)?;
+    let id = stamp()?;
+    let generations = root.join(GENERATIONS);
+    fs::create_dir_all(&generations)?;
+    if !fs::symlink_metadata(&generations)?.is_dir() {
+        return Err("Invalid data generations directory".into());
+    }
+    let stage = generations.join(format!(".{id}.pending"));
+    let restored = generations.join(id);
+    fs::create_dir(&stage)?;
+    let result = (|| {
+        let mut seen = HashSet::new();
+        let mut ipa_id = None;
+        let mut has_textures = false;
+        let mut progress = 0_usize;
+        for entry in entries {
+            let name = entry["path"].as_str().ok_or("Missing portable data path")?;
+            safe_member(name)?;
+            if !seen.insert(name.to_lowercase()) {
+                return Err(format!("Duplicate portable data member: {name}").into());
+            }
+            let size = entry["size"].as_u64().ok_or("Missing portable data size")?;
+            let source = plain_file(backup, name)?;
+            let target = if let Some(guest) = name.strip_prefix("Progress/") {
+                progress += 1;
+                stage.join(SANDBOX).join(guest)
+            } else {
+                has_textures |= name.starts_with("Textures/");
+                stage.join(name)
+            };
+            let (_, actual) = copy_checked(&source, &target, Some(size))?;
+            if entry["sha256"].as_str() != Some(actual.as_str()) {
+                return Err(format!("Portable data checksum mismatch: {name}").into());
+            }
+            if name == "Game/DeadSpace.ipa" {
+                resources::inspect_ipa(&target)?;
+                ipa_id = Some(actual);
+            }
+        }
+        if !seen.contains(&HOST_SETTINGS.to_lowercase()) || (ipa_id.is_none() && progress == 0) {
+            return Err("No game or saved progress in the selected folder".into());
+        }
+        let tier = manifest["texture_tier"].as_str().filter(|tier| matches!(*tier, "2" | "4" | "6"));
+        if has_textures != tier.is_some()
+            || (has_textures && (ipa_id.is_none() || !resources::has_textures(&stage.join("Textures"))))
+        {
+            return Err("Portable textures require the original IPA and a valid texture tier".into());
+        }
+        let checked_preferences = HostPreferences::decode(&read_json(&stage.join(HOST_SETTINGS))?)?;
+        if checked_preferences != preferences {
+            return Err("The portable settings changed during import".into());
+        }
+        let includes_game = ipa_id.is_some();
+        if let Some(hash) = ipa_id {
+            let key = match tier {
+                Some(tier) => format!("{hash}-{tier}"),
+                None => hash,
+            };
+            let content = stage.join("launcher-content").join(&key);
+            fs::create_dir_all(&content)?;
+            fs::rename(stage.join("Game/DeadSpace.ipa"), content.join("DeadSpace.ipa"))?;
+            if has_textures {
+                fs::rename(stage.join("Textures"), content.join("textures"))?;
+            }
+            resources::write_settings(&stage, &json!({"resource": key}))?;
+        }
+        fs::rename(&stage, &restored)?;
+        let next = ActiveData {
+            saves: restored.clone(),
+            assets: if includes_game { restored.clone() } else { previous.assets.clone() },
+            pending_preferences: Some(preferences),
+        };
+        if let Err(error) = publish(root, &next) {
+            let _ = fs::remove_dir_all(&restored);
+            return Err(error);
+        }
+        Ok(next)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(stage);
+    }
+    result
+}

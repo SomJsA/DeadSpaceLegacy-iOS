@@ -94,12 +94,13 @@ unsafe extern "C" fn run_core(_: i32, _: *mut *mut c_char) -> i32 {
         let Some(game) = touchHLE::show_ios_launcher(&docs)? else {
             return Ok(());
         };
-        eprintln!("[IOSHost] attempting original guest {}", game.ipa.display());
+        std::env::set_var("TOUCHHLE_USER_DATA_DIR", &game.data_root);
+        eprintln!("[IOSHost] attempting original guest {}", game.resource.ipa.display());
         let mut args = vec![
             "DSNoJITHost".to_owned(),
-            game.ipa.to_string_lossy().into_owned(),
+            game.resource.ipa.to_string_lossy().into_owned(),
         ];
-        if let Some(textures) = game.textures {
+        if let Some(textures) = game.resource.textures {
             std::env::set_var("TOUCHHLE_DS_TEX_OVERRIDE", textures);
         }
         touchHLE::configure_ios_text();

@@ -76,6 +76,8 @@ mod ios_landing;
 #[cfg(target_os = "ios")]
 mod ios_launcher_storage;
 #[cfg(target_os = "ios")]
+mod ios_data_folder;
+#[cfg(target_os = "ios")]
 mod ios_save_editor;
 #[cfg(target_os = "ios")]
 mod ios_settings;

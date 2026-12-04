@@ -43,8 +43,10 @@ int32_t touchhle_ios_fps_limit_preference(void) {
 @property(nonatomic, retain) UILabel *messageLabel;
 @property(nonatomic, copy) NSString *pickedPath;
 @property(nonatomic) BOOL playRequested;
+@property(nonatomic) int32_t folderAction;
 - (void)chooseGame;
 - (void)startGame;
+- (void)chooseFolder:(int32_t)action;
 @end
 
 static BOOL launcherSettingsDirty;
@@ -58,6 +60,16 @@ typedef struct {
 
 static TouchHLESaveChange saveChange;
 static BOOL saveChangePending;
+static NSURL *selectedFolder;
+static int32_t selectedFolderAction;
+
+typedef struct {
+    int32_t fps;
+    int32_t tier;
+    uint32_t text_layers;
+} TouchHLEPortablePreferences;
+
+typedef bool (*TouchHLEFolderAccess)(const char *, void *);
 static NSString *const textureTierKey = @"DSTextureTier";
 
 static UIMenu *numberMenu(NSString *title, NSString *key, NSArray<NSString *> *labels,
@@ -123,6 +135,7 @@ static UIButton *launcherButton(NSString *title, NSString *identifier) {
 - (void)chooseGame {
     UIViewController *controller = self.window.rootViewController;
     if (!controller || controller.presentedViewController) return;
+    self.folderAction = 0;
     // Files coordinates the import and returns a sandboxed copy to the host.
     UIDocumentPickerViewController *picker =
         [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeData] asCopy:YES];
@@ -135,7 +148,33 @@ static UIButton *launcherButton(NSString *title, NSString *identifier) {
 - (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     (void)controller;
     NSURL *url = urls.firstObject;
-    if (url.isFileURL) self.pickedPath = url.path;
+    int32_t action = self.folderAction;
+    self.folderAction = 0;
+    if (!url.isFileURL) return;
+    if (action == 0) {
+        self.pickedPath = url.path;
+        return;
+    }
+    [selectedFolder release];
+    selectedFolder = [url retain];
+    selectedFolderAction = action;
+}
+
+- (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
+    (void)controller;
+    self.folderAction = 0;
+}
+
+- (void)chooseFolder:(int32_t)action {
+    UIViewController *root = self.window.rootViewController;
+    if (!root || root.presentedViewController) return;
+    self.folderAction = action;
+    UIDocumentPickerViewController *picker =
+        [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeFolder] asCopy:NO];
+    picker.delegate = self;
+    picker.allowsMultipleSelection = NO;
+    [root presentViewController:picker animated:YES completion:nil];
+    [picker release];
 }
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     UIView *hit = [super hitTest:point withEvent:event];
@@ -237,7 +276,43 @@ bool touchhle_ios_landing_set(SDL_Window *sdlWindow, const char *text, const cha
                     saveSlotRequest = slot;
                 }]];
         }
-        overlay.saves.menu = [UIMenu menuWithTitle:@"Save Editor" children:slots];
+        UIMenu *editor = [UIMenu menuWithTitle:@"Save Editor" children:slots];
+        NSArray<NSString *> *folderLabels = @[
+            @"Export Game and Saves", @"Export Game, Saves and HD Textures",
+            @"Rescue Saves and Settings", @"Restore Data Folder",
+        ];
+        // Under manual retain/release, a __block reference does not retain the
+        // view through the menu that it owns.
+        __block TouchHLEHostOverlay *owner = overlay;
+        NSMutableArray<UIAction *> *folderItems = [NSMutableArray arrayWithCapacity:4];
+        for (NSUInteger i = 0; i < folderLabels.count; i++) {
+            int32_t action = (int32_t)i + 1;
+            [folderItems addObject:[UIAction actionWithTitle:folderLabels[i] image:nil identifier:nil
+                handler:^(UIAction *item) {
+                    (void)item;
+                    if (action == 4) {
+                        [owner chooseFolder:action];
+                        return;
+                    }
+                    UIViewController *root = owner.window.rootViewController;
+                    if (!root || root.presentedViewController) return;
+                    UIAlertController *hint = [UIAlertController
+                        alertControllerWithTitle:folderLabels[i]
+                        message:@"Choose iCloud Drive or another Files provider outside this app."
+                        preferredStyle:UIAlertControllerStyleAlert];
+                    [hint addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+                    [hint addAction:[UIAlertAction actionWithTitle:@"Choose Folder" style:UIAlertActionStyleDefault
+                        handler:^(UIAlertAction *confirm) {
+                            (void)confirm;
+                            TouchHLEHostOverlay *activeOverlay = owner;
+                            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 350 * NSEC_PER_MSEC),
+                                dispatch_get_main_queue(), ^{ [activeOverlay chooseFolder:action]; });
+                        }]];
+                    [root presentViewController:hint animated:YES completion:nil];
+                }]];
+        }
+        UIMenu *portability = [UIMenu menuWithTitle:@"Data Folder" children:folderItems];
+        overlay.saves.menu = [UIMenu menuWithChildren:@[editor, portability]];
         UIButton *options = launcherButton(@"Options", @"launcher-options");
         options.showsMenuAsPrimaryAction = YES;
         options.menu = [UIMenu menuWithChildren:@[
@@ -393,6 +468,68 @@ void touchhle_ios_landing_show_save(SDL_Window *window, uint32_t slot,
             }
         }]];
     [root presentViewController:editor animated:YES completion:nil];
+}
+
+bool touchhle_ios_take_folder(int32_t *action, void **handle) {
+    if (!selectedFolder) return false;
+    *action = selectedFolderAction;
+    *handle = selectedFolder;
+    selectedFolder = nil;
+    selectedFolderAction = 0;
+    return true;
+}
+
+int32_t touchhle_ios_coordinate_folder(void *handle, bool writing, void *context,
+                                       TouchHLEFolderAccess access) {
+    @autoreleasepool {
+        NSURL *folder = (NSURL *)handle;
+        if (![folder startAccessingSecurityScopedResource]) {
+            [folder release];
+            return 1;
+        }
+        NSString *home = [NSURL fileURLWithPath:NSHomeDirectory()].URLByResolvingSymlinksInPath.path;
+        NSString *path = folder.URLByResolvingSymlinksInPath.path;
+        if (writing && home && ([path isEqualToString:home]
+            || [path hasPrefix:[home stringByAppendingString:@"/"]])) {
+            [folder stopAccessingSecurityScopedResource];
+            [folder release];
+            return 2;
+        }
+        NSFileCoordinator *coordinator = [[[NSFileCoordinator alloc] initWithFilePresenter:nil] autorelease];
+        NSError *error = nil;
+        __block bool completed = false;
+        void (^useFolder)(NSURL *) = ^(NSURL *url) {
+            const char *nativePath = url.fileSystemRepresentation;
+            if (nativePath) completed = access(nativePath, context);
+        };
+        if (writing) {
+            [coordinator coordinateWritingItemAtURL:folder options:0 error:&error byAccessor:useFolder];
+        } else {
+            [coordinator coordinateReadingItemAtURL:folder options:0 error:&error byAccessor:useFolder];
+        }
+        [folder stopAccessingSecurityScopedResource];
+        [folder release];
+        return completed ? 0 : 3;
+    }
+}
+
+void touchhle_ios_get_portable_preferences(TouchHLEPortablePreferences *out) {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    NSInteger fps = [defaults integerForKey:@"DSHostFrameRateLimit"];
+    NSInteger tier = touchhle_ios_landing_tier();
+    out->fps = (fps == -1 || fps == 30 || fps == 60 || fps == 70) ? (int32_t)fps : 0;
+    out->tier = (tier == 0 || tier == 4 || tier == 6) ? (int32_t)tier : 2;
+    out->text_layers = (uint32_t)[defaults integerForKey:@"DSHostTextLayers"] & 7;
+}
+
+bool touchhle_ios_set_portable_preferences(const TouchHLEPortablePreferences *values) {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    [defaults setInteger:values->fps forKey:@"DSHostFrameRateLimit"];
+    [defaults setInteger:values->tier forKey:textureTierKey];
+    [defaults setInteger:values->text_layers forKey:@"DSHostTextLayers"];
+    // The pending portable preset is cleared from the generation only after
+    // the launcher has written these values.
+    return [defaults synchronize];
 }
 
 // SDL 2.26 gives every GL context its own UIKit view. Its MakeCurrent keeps
