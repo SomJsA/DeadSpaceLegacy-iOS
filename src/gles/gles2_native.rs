@@ -428,10 +428,16 @@ unsafe fn ios_renderbuffer_has_depth24(target: GLenum, width: GLsizei, height: G
     let mut bits = 0;
     gles2::GetRenderbufferParameteriv(target, gles2::RENDERBUFFER_DEPTH_SIZE, &mut bits);
     if bits >= 24 {
-        log_once!("[DSnativeDepth ES2] guest D16 promoted to D24: {width}x{height} actual_bits={bits}");
+        static PROMOTION: std::sync::Once = std::sync::Once::new();
+        PROMOTION.call_once(|| {
+            log!("[DSnativeDepth ES2] guest D16 promoted to D24: {width}x{height} actual_bits={bits}");
+        });
         true
     } else {
-        log_once!("[DSnativeDepth ES2] D24 unavailable (bits={bits}); retaining D16");
+        static FALLBACK: std::sync::Once = std::sync::Once::new();
+        FALLBACK.call_once(|| {
+            log!("[DSnativeDepth ES2] D24 unavailable (bits={bits}); retaining D16");
+        });
         false
     }
 }
