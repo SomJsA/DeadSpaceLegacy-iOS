@@ -199,6 +199,7 @@ impl AccessCounts {
 #[derive(Default)]
 struct AotProfile {
     window_start: Option<(Instant, u64)>,
+    count_memory: bool,
     counters: AotCounters,
     native_pages: Option<NativePageProfile>,
 }
@@ -218,20 +219,22 @@ impl AotProfile {
             return;
         }
 
-        let counts = std::mem::take(&mut self.counters);
         self.window_start = Some((now, frame));
-        log!(
-            "[DSAOT-profile] first_frame_exclusive={start_frame} last_frame={frame} window_ms={:.3} native_dispatches={} native_ticks={} linker_ticks={} patch_ticks={} read_1_2_4_8_16_other={:?} write_1_2_4_8_16_other={:?} read_failures={} write_failures={}",
-            elapsed.as_secs_f64() * 1000.0,
-            counts.native_dispatches,
-            counts.native_ticks,
-            counts.linker_ticks,
-            counts.patch_ticks,
-            counts.reads.width,
-            counts.writes.width,
-            counts.reads.failures,
-            counts.writes.failures,
-        );
+        if self.count_memory {
+            let counts = std::mem::take(&mut self.counters);
+            log!(
+                "[DSAOT-profile] first_frame_exclusive={start_frame} last_frame={frame} window_ms={:.3} native_dispatches={} native_ticks={} linker_ticks={} patch_ticks={} read_1_2_4_8_16_other={:?} write_1_2_4_8_16_other={:?} read_failures={} write_failures={}",
+                elapsed.as_secs_f64() * 1000.0,
+                counts.native_dispatches,
+                counts.native_ticks,
+                counts.linker_ticks,
+                counts.patch_ticks,
+                counts.reads.width,
+                counts.writes.width,
+                counts.reads.failures,
+                counts.writes.failures,
+            );
+        }
         if let Some(profile) = &mut self.native_pages {
             profile.present(start_frame, frame);
         }
@@ -330,15 +333,16 @@ pub(super) struct AotCpu {
 impl AotCpu {
     pub fn new() -> Self {
         let sample_pages = std::env::var("TOUCHHLE_DS_AOT_PAGE_PROFILE").as_deref() == Ok("1");
-        let profile = sample_pages || std::env::var("TOUCHHLE_DS_AOT_PROFILE").as_deref() == Ok("1");
+        let count_memory = std::env::var("TOUCHHLE_DS_AOT_PROFILE").as_deref() == Ok("1");
         Self {
             context: AotContext::new(),
             abi_version: linked_abi_version(),
             arm_patches: BTreeMap::new(),
             reported_translation: false,
             reservation: None,
-            profile: profile.then(|| {
+            profile: (count_memory || sample_pages).then(|| {
                 Box::new(AotProfile {
+                    count_memory,
                     native_pages: sample_pages.then(NativePageProfile::new),
                     ..AotProfile::default()
                 })
@@ -381,14 +385,27 @@ impl AotCpu {
         #[cfg(test)]
         let dispatch = test_dispatch;
 
-        if self.profile.is_some() {
-            self.run_with::<true>(mem, ticks, host_thunk, next_host_boundary, dispatch)
-        } else {
-            self.run_with::<false>(mem, ticks, host_thunk, next_host_boundary, dispatch)
+        match self
+            .profile
+            .as_ref()
+            .map(|profile| (profile.count_memory, profile.native_pages.is_some()))
+        {
+            Some((true, true)) => {
+                self.run_with::<true, true>(mem, ticks, host_thunk, next_host_boundary, dispatch)
+            }
+            Some((true, false)) => {
+                self.run_with::<true, false>(mem, ticks, host_thunk, next_host_boundary, dispatch)
+            }
+            Some((false, true)) => {
+                self.run_with::<false, true>(mem, ticks, host_thunk, next_host_boundary, dispatch)
+            }
+            _ => {
+                self.run_with::<false, false>(mem, ticks, host_thunk, next_host_boundary, dispatch)
+            }
         }
     }
 
-    fn run_with<const COUNT: bool>(
+    fn run_with<const COUNT: bool, const PAGES: bool>(
         &mut self,
         mem: &mut Mem,
         ticks: Option<&mut u64>,
@@ -481,27 +498,26 @@ impl AotCpu {
                 mem,
                 reservation: &mut self.reservation,
             };
-            let status = if COUNT {
-                let profile = self.profile.as_mut().unwrap();
-                let sample = profile
+            let sample = PAGES
+                && self
+                    .profile
+                    .as_mut()
+                    .unwrap()
                     .native_pages
                     .as_mut()
-                    .is_some_and(NativePageProfile::should_sample);
+                    .unwrap()
+                    .should_sample();
+            let start = sample.then(Instant::now);
+            let status = if COUNT {
                 let mut memory = CountedMemoryBridge {
                     base: bridge,
-                    counters: &mut profile.counters,
+                    counters: &mut self.profile.as_mut().unwrap().counters,
                 };
                 frame.memory = std::ptr::from_mut(&mut memory).cast();
-                let start = sample.then(Instant::now);
                 let status = unsafe { dispatch(&mut frame, key) };
-                let elapsed = start.map(|start| start.elapsed());
                 frame.memory = std::ptr::null_mut();
-                let ticks_used = before.saturating_sub(frame.ticks_left);
                 memory.counters.native_dispatches += 1;
-                memory.counters.native_ticks += ticks_used;
-                if let (Some(elapsed), Some(pages)) = (elapsed, &mut profile.native_pages) {
-                    pages.record(key, ticks_used, elapsed);
-                }
+                memory.counters.native_ticks += before.saturating_sub(frame.ticks_left);
                 status
             } else {
                 let mut memory = bridge;
@@ -510,6 +526,10 @@ impl AotCpu {
                 frame.memory = std::ptr::null_mut();
                 status
             };
+            if let Some(start) = start {
+                let pages = self.profile.as_mut().unwrap().native_pages.as_mut().unwrap();
+                pages.record(key, before.saturating_sub(frame.ticks_left), start.elapsed());
+            }
             if frame.ticks_left > before {
                 frame.ticks_left = before;
                 break fault(pc, thumb, None, "native dispatch increased its tick budget");
@@ -1027,7 +1047,7 @@ mod tests {
         );
         assert_eq!(cpu.context.regs[Cpu::PC], 0x1004);
         let profile = cpu.profile.as_ref().unwrap();
-        assert_eq!(profile.counters.native_ticks, 1);
+        assert_eq!(profile.counters.native_ticks, 0);
         let sample = &profile.native_pages.as_ref().unwrap().pages[&0x1000];
         assert_eq!((sample.calls, sample.ticks), (1, 1));
     }
@@ -1035,7 +1055,10 @@ mod tests {
     #[test]
     fn counted_bridge_retains_exclusives_and_counts_failure_without_retiring() {
         let mut cpu = AotCpu::new();
-        cpu.profile = Some(Box::new(AotProfile::default()));
+        cpu.profile = Some(Box::new(AotProfile {
+            count_memory: true,
+            ..AotProfile::default()
+        }));
         let mut memory = Mem::new();
         cpu.context.regs[Cpu::PC] = 0x6000;
         cpu.context.regs[1] = 0x3000;
@@ -1066,7 +1089,10 @@ mod tests {
     #[test]
     fn counted_linker_and_patch_ticks_are_separate_at_present_window() {
         let mut cpu = AotCpu::new();
-        cpu.profile = Some(Box::new(AotProfile::default()));
+        cpu.profile = Some(Box::new(AotProfile {
+            count_memory: true,
+            ..AotProfile::default()
+        }));
         let mut memory = Mem::new();
         let start = Instant::now();
         cpu.profile.as_mut().unwrap().present(10, start);
@@ -1285,7 +1311,7 @@ mod tests {
             .copy_from_slice(&ARM_NOP.to_le_bytes());
         let mut budget = 3;
         assert_eq!(
-            cpu.run_with::<false>(
+            cpu.run_with::<false, false>(
                 &mut mem,
                 Some(&mut budget),
                 |_, _| None,
@@ -1308,7 +1334,7 @@ mod tests {
         let thunk = |_: &Mem, key| (key == 0x1004).then_some(HostThunk::Service(17));
         let boundary = |pc| (pc < 0x1004).then_some(0x1004);
         assert_eq!(
-            cpu.run_with::<false>(&mut mem, None, thunk, boundary, block_fixture),
+            cpu.run_with::<false, false>(&mut mem, None, thunk, boundary, block_fixture),
             CpuState::Normal
         );
         assert_eq!(cpu.context.regs[0], 1);
@@ -1316,7 +1342,7 @@ mod tests {
         cpu.context.regs[Cpu::PC] = 0x1000;
         let mut budget = 6;
         assert_eq!(
-            cpu.run_with::<false>(&mut mem, Some(&mut budget), thunk, boundary, block_fixture),
+            cpu.run_with::<false, false>(&mut mem, Some(&mut budget), thunk, boundary, block_fixture),
             CpuState::Svc(17)
         );
         assert_eq!(cpu.context.regs[0], 2);
@@ -1333,7 +1359,7 @@ mod tests {
         cpu.context.regs[1] = 1;
         let mut budget = 4;
         assert!(matches!(
-            cpu.run_with::<false>(
+            cpu.run_with::<false, false>(
                 &mut mem,
                 Some(&mut budget),
                 |_, _| None,
@@ -1367,7 +1393,7 @@ mod tests {
         };
         let mut budget = 5;
         assert_eq!(
-            cpu.run_with::<false>(&mut mem, Some(&mut budget), thunk, |_| None, block_fixture),
+            cpu.run_with::<false, false>(&mut mem, Some(&mut budget), thunk, |_| None, block_fixture),
             CpuState::Normal
         );
         assert_eq!(seen_pc.get(), 2);
