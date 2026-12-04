@@ -82,7 +82,7 @@ def cpu_reg(name):
     return index if index is not None and 0 <= index < 16 else None
 
 
-def word_registers(insn, operand, lanes=False):
+def word_registers(insn, operand, lanes=False, ignore_lane=False):
     if operand.type != arm.ARM_OP_REG:
         return ()
     name = insn.reg_name(operand.reg)
@@ -93,7 +93,7 @@ def word_registers(insn, operand, lanes=False):
     if base + width > 64 or (name[0] == "s" and base >= 32):
         return ()
     lane = operand.vector_index if operand.vector_index >= 0 else operand.neon_lane
-    if lane >= 0:
+    if lane >= 0 and not ignore_lane:
         return (base + lane,) if lanes and lane < width else ()
     return tuple(range(base, base + width))
 
@@ -153,7 +153,56 @@ def bit_arithmetic(insn, operation):
     ])
 
 
-def transfer(insn, suffix):
+def integer_immediate(insn, suffix, thumb, dst):
+    width = {"i8": 8, "i16": 16, "i32": 32, "i64": 64}.get(suffix)
+    if width is None or len(dst) not in (2, 4):
+        return None
+    if width == 64:
+        if len(insn.bytes) != 4:
+            return None
+        if thumb:
+            first, second = struct.unpack("<HH", insn.bytes)
+            opcode = first << 16 | second
+        else:
+            opcode = int.from_bytes(insn.bytes, "little")
+        if opcode & 0xF20 != 0xE20:
+            return None
+        high_bit = (opcode >> (28 if thumb else 24)) & 1
+        immediate = high_bit << 7 | ((opcode >> 16) & 7) << 4 | (opcode & 15)
+        value = sum(0xFF << (8 * bit) for bit in range(8) if immediate & (1 << bit))
+        words = [value & 0xFFFFFFFF, value >> 32] * (len(dst) // 2)
+    else:
+        value = insn.operands[1].imm & ((1 << width) - 1)
+        repeated = sum(value << bit for bit in range(0, 32, width))
+        words = [repeated] * len(dst)
+    if insn.id == arm.ARM_INS_VMVN:
+        words = [word ^ 0xFFFFFFFF for word in words]
+    return output_words(dst, [f"UINT32_C(0x{word:x})" for word in words])
+
+
+def duplicate_lane(insn, suffix):
+    width = {"8": 8, "16": 16, "32": 32}.get(suffix)
+    dst = word_registers(insn, insn.operands[0])
+    op = insn.operands[1]
+    if width is None or len(dst) not in (2, 4) or op.type != arm.ARM_OP_REG:
+        return None
+    source = word_registers(insn, op, ignore_lane=True)
+    lane = op.vector_index if op.vector_index >= 0 else op.neon_lane
+    if len(source) == 2 and 0 <= lane < 64 // width:
+        word_offset, shift = divmod(lane * width, 32)
+        value = f"({raw(source[word_offset])} >> {shift}u)"
+    else:
+        reg = cpu_reg(insn.reg_name(op.reg))
+        if reg is None or reg == 15 or lane >= 0:
+            return None
+        value = f"s->regs[{reg}]"
+    mask = (1 << width) - 1
+    multiplier = sum(1 << i for i in range(0, 32, width))
+    scalar = f"({value} & UINT32_C(0x{mask:x})) * UINT32_C(0x{multiplier:x})"
+    return output_words(dst, [scalar] * len(dst))
+
+
+def transfer(insn, suffix, thumb):
     ops = insn.operands
     if not 2 <= len(ops) <= 3:
         return None
@@ -166,8 +215,13 @@ def transfer(insn, suffix):
             return [f"s->regs[{r}] = {raw(w)};" for w, r in zip(words[2], gprs[:2])]
         return None
     dst, src = words
+    if ops[1].type == arm.ARM_OP_IMM and len(ops) == 2:
+        return integer_immediate(insn, suffix, thumb, dst)
     if dst and len(dst) == len(src):
-        return output_words(dst, [raw(w) for w in src])
+        complement = "~" if insn.id == arm.ARM_INS_VMVN else ""
+        return output_words(dst, [f"{complement}{raw(w)}" for w in src])
+    if insn.id == arm.ARM_INS_VMVN:
+        return None
     if len(dst) == 1 and gprs[1] is not None and gprs[1] < 15:
         return [f"{raw(dst[0])} = s->regs[{gprs[1]}];"]
     if len(src) == 1 and gprs[0] is not None and gprs[0] < 15:
@@ -264,7 +318,7 @@ def memory_transfer(insn, thumb, suffix):
         has_lane = any(reg.vector_index >= 0 or reg.neon_lane >= 0 for reg in ops[:mem_at])
         if single and (mem_at != 1 or insn.writeback or len(ops) != 2):
             return None
-        if vector and (base == 15 or (has_lane and (suffix != "32" or mem_at != 1))):
+        if vector and (base == 15 or ("[]" in insn.op_str) or (has_lane and (suffix != "32" or mem_at != 1))):
             return None
         flattened = [word for words in registers for word in words]
         if base == 15:
@@ -323,17 +377,11 @@ def lower(insn, thumb):
                 arm.ARM_INS_VPUSH, arm.ARM_INS_VPOP, arm.ARM_INS_VLDMIA, arm.ARM_INS_VLDMDB,
                 arm.ARM_INS_VSTMIA, arm.ARM_INS_VSTMDB):
         return memory_transfer(insn, thumb, suffix)
-    if kind == arm.ARM_INS_VDUP and count == 2 and suffix == "32":
-        dst = word_registers(insn, insn.operands[0])
-        source = word_registers(insn, insn.operands[1], lanes=True)
-        reg = cpu_reg(insn.reg_name(insn.operands[1].reg)) if insn.operands[1].type == arm.ARM_OP_REG else None
-        if dst and len(source) == 1:
-            return output_words(dst, [raw(source[0])] * len(dst))
-        if dst and reg is not None and reg < 15:
-            return output_words(dst, [f"s->regs[{reg}]"] * len(dst))
-    if kind in (arm.ARM_INS_VMOV, arm.ARM_INS_FCONSTS, arm.ARM_INS_FCONSTD,
+    if kind == arm.ARM_INS_VDUP and count == 2:
+        return duplicate_lane(insn, suffix)
+    if kind in (arm.ARM_INS_VMOV, arm.ARM_INS_VMVN, arm.ARM_INS_FCONSTS, arm.ARM_INS_FCONSTD,
                 arm.ARM_INS_FMDHR, arm.ARM_INS_FMDLR):
-        return transfer(insn, suffix)
+        return transfer(insn, suffix, thumb)
     if kind in (arm.ARM_INS_VCVT, arm.ARM_INS_VCVTR) and count == len(suffixes) == 2:
         return conversions(insn, suffixes)
     if kind in (arm.ARM_INS_VCMP, arm.ARM_INS_VCMPE) and count == 2 and width:
@@ -353,13 +401,6 @@ def lower(insn, thumb):
             f"{raw(w)}{mask}" if i % width == width - 1 else raw(w)
             for i, w in enumerate(src)
         ])
-    if kind == arm.ARM_INS_VDUP and suffix == "32" and count == 2:
-        dst, src = [word_registers(insn, op, lanes=True) for op in insn.operands]
-        if dst and len(src) == 1:
-            return output_words(dst, [raw(src[0])] * len(dst))
-        source = cpu_reg(insn.reg_name(insn.operands[1].reg)) if insn.operands[1].type == arm.ARM_OP_REG else None
-        if dst and source is not None and source < 15:
-            return output_words(dst, [f"s->regs[{source}]"] * len(dst))
     if kind in (arm.ARM_INS_VMRS, arm.ARM_INS_VMSR, arm.ARM_INS_FMSTAT) and count == 2:
         names = [insn.reg_name(op.reg) if op.type == arm.ARM_OP_REG else None for op in insn.operands]
         if kind in (arm.ARM_INS_VMRS, arm.ARM_INS_FMSTAT) and names[1] == "fpscr":
