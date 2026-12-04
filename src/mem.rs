@@ -469,6 +469,12 @@ impl Mem {
         self.bytes.cast()
     }
 
+    /// Raw allocation root for a synchronous, read-only native AOT view.
+    #[cfg(feature = "cpu-aot-strict")]
+    pub(crate) fn aot_read_base(&self) -> *const u8 {
+        self.bytes.cast()
+    }
+
     fn bytes(&self) -> &Bytes {
         unsafe { &*self.bytes }
     }

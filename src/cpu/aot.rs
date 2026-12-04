@@ -328,18 +328,31 @@ pub(super) struct AotCpu {
     /// Local single-CPU reservation, never part of a swapped guest context.
     reservation: Option<(u32, u32)>,
     profile: Option<Box<AotProfile>>,
+    direct_reads: bool,
 }
 
 impl AotCpu {
-    pub fn new() -> Self {
+    pub fn new(direct_memory_access: bool) -> Self {
         let sample_pages = std::env::var("TOUCHHLE_DS_AOT_PAGE_PROFILE").as_deref() == Ok("1");
         let count_memory = std::env::var("TOUCHHLE_DS_AOT_PROFILE").as_deref() == Ok("1");
+        let requested = std::env::var("TOUCHHLE_DS_AOT_DIRECT_READ").as_deref() == Ok("1");
+        let direct_reads = requested && direct_memory_access;
+        if requested {
+            log!(
+                "[DSAOT-direct-read] eligible={} direct_memory_access={} memory_profile={} page_profile={}",
+                direct_reads && !count_memory,
+                direct_memory_access,
+                count_memory,
+                sample_pages
+            );
+        }
         Self {
             context: AotContext::new(),
             abi_version: linked_abi_version(),
             arm_patches: BTreeMap::new(),
             reported_translation: false,
             reservation: None,
+            direct_reads,
             profile: (count_memory || sample_pages).then(|| {
                 Box::new(AotProfile {
                     count_memory,
@@ -497,6 +510,7 @@ impl AotCpu {
             let bridge = MemoryBridge {
                 mem,
                 reservation: &mut self.reservation,
+                direct_reads: self.direct_reads && !COUNT,
             };
             let sample = PAGES
                 && self
@@ -694,6 +708,7 @@ fn branch(frame: &mut Frame, target: u32) {
 struct MemoryBridge<'a> {
     mem: &'a mut Mem,
     reservation: &'a mut Option<(u32, u32)>,
+    direct_reads: bool,
 }
 
 // The exclusive monitor functions still see the base MemoryBridge at
@@ -702,6 +717,35 @@ struct MemoryBridge<'a> {
 struct CountedMemoryBridge<'a> {
     base: MemoryBridge<'a>,
     counters: &'a mut AotCounters,
+}
+
+/// Lend the contiguous guest arena to one generated native page.
+///
+/// The page may read within the returned lower bound and the 4 GiB arena.
+/// It must discard the view when the synchronous dispatch ends. A native
+/// path that executes a write or exclusive operation must stop using the
+/// view and return to Rust before issuing any subsequent direct read.
+///
+/// # Safety
+///
+/// Non-null inputs must point to the invoking dispatch's live memory bridge
+/// and a writable native `u32`, respectively. The caller must keep both
+/// pointers within this synchronous dispatch and obey the view rules above.
+#[no_mangle]
+pub unsafe extern "C" fn ds_aot_direct_read_view(
+    memory: *mut c_void,
+    first_readable: *mut u32,
+) -> *const u8 {
+    let Some(bridge) = (unsafe { memory.cast::<MemoryBridge<'_>>().as_ref() }) else {
+        return std::ptr::null();
+    };
+    if !bridge.direct_reads || first_readable.is_null() {
+        return std::ptr::null();
+    }
+    // This is a copy of the allocator's original pointer. Taking a shared
+    // reference to Mem's metadata does not borrow its pointed-to allocation.
+    unsafe { first_readable.write(bridge.mem.null_segment_size()) };
+    bridge.mem.aot_read_base()
 }
 
 unsafe extern "C" fn read_memory_counted(
@@ -909,12 +953,97 @@ mod tests {
     use super::*;
 
     #[test]
+    fn direct_view_has_the_arena_bounds_and_a_counted_fallback() {
+        let mut mem = Mem::new();
+        mem.set_null_segment_size(0x1000);
+        mem.bytes_at_mut(Ptr::from_bits(0x1001), 2)
+            .copy_from_slice(&[0x31, 0x72]);
+        mem.bytes_at_mut(Ptr::from_bits(u32::MAX), 1)[0] = 0xc3;
+        let mut reservation = None;
+        let mut memory = MemoryBridge {
+            mem: &mut mem,
+            reservation: &mut reservation,
+            direct_reads: true,
+        };
+        let mut first = 0;
+        let pointer = std::ptr::from_mut(&mut memory).cast();
+        unsafe {
+            let base = ds_aot_direct_read_view(pointer, &mut first);
+            assert_eq!(first, 0x1000);
+            assert_eq!(base.add(0x1001).cast::<[u8; 2]>().read(), [0x31, 0x72]);
+            assert_eq!(*base.add(u32::MAX as usize), 0xc3);
+            let mut bytes = [0xff; 4];
+            assert_eq!(read_memory(pointer, 3, bytes.as_mut_ptr(), 4), 1);
+            assert_eq!(bytes, [0; 4]);
+            assert_eq!(read_memory(pointer, 0x0fff, bytes.as_mut_ptr(), 4), 0);
+            assert_eq!(read_memory(pointer, u32::MAX, bytes.as_mut_ptr(), 2), 0);
+        }
+        memory.direct_reads = false;
+        let mut counters = AotCounters::default();
+        let mut counted = CountedMemoryBridge {
+            base: memory,
+            counters: &mut counters,
+        };
+        let pointer = std::ptr::from_mut(&mut counted).cast();
+        unsafe {
+            assert!(ds_aot_direct_read_view(pointer, &mut first).is_null());
+            let mut bytes = [0; 2];
+            assert_eq!(read_memory_counted(pointer, 0x1001, bytes.as_mut_ptr(), 2), 1);
+            assert_eq!(bytes, [0x31, 0x72]);
+        }
+        assert_eq!(counters.reads.width[1], 1);
+    }
+
+    #[test]
+    fn direct_reads_allow_page_sampling_without_bypassing_counted_memory() {
+        unsafe extern "C" fn probe(frame: *mut Frame, key: u32) -> u32 {
+            let frame = unsafe { &mut *frame };
+            let mut floor = 0;
+            let base = unsafe { ds_aot_direct_read_view(frame.memory, &mut floor) };
+            frame.regs[0] = u32::from(!base.is_null());
+            if base.is_null() {
+                let mut byte = 0;
+                assert_eq!(unsafe { (frame.read)(frame.memory, 0x2000, &mut byte, 1) }, 1);
+            }
+            frame.regs[Cpu::PC] = key + 4;
+            frame.ticks_left -= 1;
+            CONTINUE
+        }
+
+        fn run<const COUNT: bool, const PAGES: bool>(direct_reads: bool) {
+            let mut cpu = AotCpu::new(false);
+            cpu.direct_reads = direct_reads;
+            cpu.profile = Some(Box::new(AotProfile {
+                count_memory: COUNT,
+                native_pages: PAGES.then(NativePageProfile::new),
+                ..AotProfile::default()
+            }));
+            cpu.context.regs[Cpu::PC] = 0x1000;
+            let mut mem = Mem::new();
+            assert_eq!(
+                cpu.run_with::<COUNT, PAGES>(&mut mem, None, |_, _| None, |_| None, probe),
+                CpuState::Normal
+            );
+            assert_eq!(cpu.context.regs[0], u32::from(direct_reads && !COUNT));
+            assert_eq!(
+                cpu.profile.unwrap().counters.reads.width[0],
+                u64::from(COUNT)
+            );
+        }
+
+        run::<false, true>(true);
+        run::<true, true>(true);
+        run::<false, true>(false);
+    }
+
+    #[test]
     fn exclusive_pair_matches_by_address_and_size_and_is_consumed() {
         let mut memory = Mem::new();
         let mut reserve = None;
         let mut bridge = MemoryBridge {
             mem: &mut memory,
             reservation: &mut reserve,
+            direct_reads: false,
         };
         let pointer = std::ptr::from_mut(&mut bridge).cast();
         unsafe {
@@ -943,6 +1072,7 @@ mod tests {
         let mut bridge = MemoryBridge {
             mem: &mut memory,
             reservation: &mut reserve,
+            direct_reads: false,
         };
         let pointer = std::ptr::from_mut(&mut bridge).cast();
         unsafe {
@@ -965,6 +1095,7 @@ mod tests {
         let mut bridge = MemoryBridge {
             mem: &mut memory,
             reservation: &mut reserve,
+            direct_reads: false,
         };
         let pointer = std::ptr::from_mut(&mut bridge).cast();
         let payload = [0xc0, 0xde, 0x12, 0x34];
@@ -1034,7 +1165,7 @@ mod tests {
             })
             .unwrap();
         pages.random = random;
-        let mut cpu = AotCpu::new();
+        let mut cpu = AotCpu::new(false);
         cpu.profile = Some(Box::new(AotProfile {
             native_pages: Some(pages),
             ..AotProfile::default()
@@ -1054,7 +1185,7 @@ mod tests {
 
     #[test]
     fn counted_bridge_retains_exclusives_and_counts_failure_without_retiring() {
-        let mut cpu = AotCpu::new();
+        let mut cpu = AotCpu::new(false);
         cpu.profile = Some(Box::new(AotProfile {
             count_memory: true,
             ..AotProfile::default()
@@ -1088,7 +1219,7 @@ mod tests {
 
     #[test]
     fn counted_linker_and_patch_ticks_are_separate_at_present_window() {
-        let mut cpu = AotCpu::new();
+        let mut cpu = AotCpu::new(false);
         cpu.profile = Some(Box::new(AotProfile {
             count_memory: true,
             ..AotProfile::default()
@@ -1144,7 +1275,7 @@ mod tests {
 
     #[test]
     fn loader_trampoline_accounts_for_each_arm_instruction_and_interworks() {
-        let mut cpu = AotCpu::new();
+        let mut cpu = AotCpu::new(false);
         let mut mem = Mem::new();
         let mut put = |address, value: u32| {
             mem.bytes_at_mut(Ptr::from_bits(address), 4)
@@ -1177,7 +1308,7 @@ mod tests {
 
     #[test]
     fn known_thumb_trampoline_does_not_run_in_arm_mode() {
-        let mut cpu = AotCpu::new();
+        let mut cpu = AotCpu::new(false);
         let mut mem = Mem::new();
         let thunk = |_: &Mem, key| (key == 0x2001).then_some(HostThunk::BranchTo(0x1005));
         cpu.context.regs[Cpu::PC] = 0x2000;
@@ -1193,7 +1324,7 @@ mod tests {
 
     #[test]
     fn registered_patch_is_checked_and_stops_when_changed() {
-        let mut cpu = AotCpu::new();
+        let mut cpu = AotCpu::new(false);
         let mut mem = Mem::new();
         cpu.context.regs[Cpu::PC] = 0x2000;
         cpu.note_host_arm_patch(0x2000, ARM_BKPT);
@@ -1223,7 +1354,7 @@ mod tests {
 
     #[test]
     fn translated_pc_and_mode_are_distinct_and_missing_pc_stops() {
-        let mut cpu = AotCpu::new();
+        let mut cpu = AotCpu::new(false);
         let mut mem = Mem::new();
         cpu.context.regs[Cpu::PC] = 0x1000;
         assert_eq!(
@@ -1249,7 +1380,7 @@ mod tests {
 
     #[test]
     fn host_svc_requires_explicit_registration() {
-        let mut cpu = AotCpu::new();
+        let mut cpu = AotCpu::new(false);
         let mut mem = Mem::new();
         cpu.context.regs[Cpu::PC] = 0x1008;
         assert!(matches!(
@@ -1302,7 +1433,7 @@ mod tests {
 
     #[test]
     fn block_dispatch_yields_at_registered_arm_patch() {
-        let mut cpu = AotCpu::new();
+        let mut cpu = AotCpu::new(false);
         cpu.abi_version = BLOCK_ABI_VERSION;
         let mut mem = Mem::new();
         cpu.context.regs[Cpu::PC] = 0x1000;
@@ -1327,7 +1458,7 @@ mod tests {
 
     #[test]
     fn block_dispatch_yields_before_dyld_and_respects_single_step() {
-        let mut cpu = AotCpu::new();
+        let mut cpu = AotCpu::new(false);
         cpu.abi_version = BLOCK_ABI_VERSION;
         let mut mem = Mem::new();
         cpu.context.regs[Cpu::PC] = 0x1000;
@@ -1352,7 +1483,7 @@ mod tests {
 
     #[test]
     fn block_fault_retains_failure_pc_and_partial_ticks() {
-        let mut cpu = AotCpu::new();
+        let mut cpu = AotCpu::new(false);
         cpu.abi_version = BLOCK_ABI_VERSION;
         let mut mem = Mem::new();
         cpu.context.regs[Cpu::PC] = 0x1000;
@@ -1380,7 +1511,7 @@ mod tests {
     #[test]
     fn block_return_to_earlier_pc_reenters_validated_dispatch() {
         use std::cell::Cell;
-        let mut cpu = AotCpu::new();
+        let mut cpu = AotCpu::new(false);
         cpu.abi_version = BLOCK_ABI_VERSION;
         let mut mem = Mem::new();
         cpu.context.regs[Cpu::PC] = 0x1000;
@@ -1404,7 +1535,7 @@ mod tests {
 
     #[test]
     fn stalled_dispatch_does_not_spin() {
-        let mut cpu = AotCpu::new();
+        let mut cpu = AotCpu::new(false);
         let mut mem = Mem::new();
         cpu.context.regs[Cpu::PC] = 0x100c;
         assert!(matches!(

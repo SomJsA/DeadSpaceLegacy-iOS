@@ -112,7 +112,9 @@ impl Cpu {
     pub(crate) fn with_backend(_direct_memory_access: Option<&mut Mem>, name: &str) -> Self {
         let backend = match name {
             #[cfg(feature = "cpu-aot-strict")]
-            "aot-strict" => Backend::Aot(Box::new(aot::AotCpu::new())),
+            "aot-strict" => Backend::Aot(Box::new(aot::AotCpu::new(
+                _direct_memory_access.is_some(),
+            ))),
             #[cfg(feature = "cpu-dynarmic")]
             "dynarmic" => Backend::Dynarmic(dynarmic::Cpu::new(_direct_memory_access)),
             #[cfg(feature = "cpu-interpreter")]
