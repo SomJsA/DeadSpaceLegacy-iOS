@@ -65,10 +65,12 @@ def write_link_inputs(code_dir, output):
     output.mkdir(parents=True, exist_ok=True)
     glue = output / "aot-dependency-images.c"
     glue_text = dependency_glue(dependencies)
-    glue.write_text(glue_text, encoding="utf-8", newline="\n")
+    with glue.open("w", encoding="utf-8", newline="\n") as output_file:
+        output_file.write(glue_text)
     sources.append({"path": str(glue), "sha256": digest(glue), "bytes": glue.stat().st_size})
     source_list = output / "aot-link-inputs.txt"
-    source_list.write_text("\n".join(f["path"] for f in sources) + "\n", encoding="utf-8", newline="\n")
+    with source_list.open("w", encoding="utf-8", newline="\n") as link_inputs:
+        link_inputs.write("\n".join(f["path"] for f in sources) + "\n")
     receipt = {
         "guest_sha256": EXECUTABLE_SHA,
         "guest_entry": 0x3AF0,
