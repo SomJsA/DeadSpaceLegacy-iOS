@@ -277,6 +277,7 @@ pub(crate) fn handle_breakpoint(env: &mut Environment) -> bool {
     let handler_start = Instant::now();
     let args = <[u32; 4]>::try_from(&env.cpu.regs()[..4]).unwrap();
     let before_fp = env.cpu.fpscr();
+    let interpreter = env.cpu.backend_name() == "interpreter";
     let start = Instant::now();
     let snapshot = capture(env, args);
     let capture_ns = start.elapsed().as_nanos();
@@ -297,11 +298,18 @@ pub(crate) fn handle_breakpoint(env: &mut Environment) -> bool {
     };
     let mut original_ns = 0;
     let kernel_ns = kernel.as_ref().map_or(0, |k| k.2);
+    let expected_fp = kernel.as_ref().and_then(|(_, flags, _)| {
+        if interpreter {
+            policy::interpreter_kernel_fpscr(before_fp, *flags)
+        } else {
+            Some(before_fp | (*flags & FP_FLAGS))
+        }
+    });
     let mut equal = None;
     let mut accelerated = false;
-    if action == Action::Host {
-        let s = snapshot.as_ref().unwrap();
-        let (candidate, flags, _) = kernel.as_ref().unwrap();
+    if let (Action::Host, Ok(s), Some((candidate, _, _)), Some(fp)) =
+        (action, &snapshot, &kernel, expected_fp)
+    {
         if let Some(dest) = env
             .mem
             .get_bytes_fallible_mut(ConstVoidPtr::from_bits(s.dest), candidate.len() as u32)
@@ -312,7 +320,7 @@ pub(crate) fn handle_breakpoint(env: &mut Environment) -> bool {
             }
         }
         if accelerated {
-            env.cpu.set_fpscr(before_fp | (*flags & FP_FLAGS));
+            env.cpu.set_fpscr(fp);
             let return_to = env.cpu.regs()[Cpu::LR];
             env.cpu.branch(GuestFunction::from_addr_with_thumb_bit(return_to));
         }
@@ -321,20 +329,20 @@ pub(crate) fn handle_breakpoint(env: &mut Environment) -> bool {
         let start = Instant::now();
         native_original(env, ENTRIES[kind]);
         original_ns = start.elapsed().as_nanos();
-        if action == Action::Compare {
-            let s = snapshot.as_ref().unwrap();
-            let (candidate, flags, _) = kernel.as_ref().unwrap();
+        if let (Action::Compare, Ok(s), Some((candidate, flags, _)), Some(fp)) =
+            (action, &snapshot, &kernel, expected_fp)
+        {
             let actual = bytes(env, s.dest, candidate.len())
                 .expect("Original skin output became unreadable");
             let after_fp = env.cpu.fpscr();
-            equal = Some(
-                actual == candidate.as_slice()
-                    && (after_fp & FP_FLAGS) == ((before_fp | *flags) & FP_FLAGS),
-            );
+            let fp_matched = if interpreter { after_fp == fp } else {
+                (after_fp & FP_FLAGS) == (fp & FP_FLAGS)
+            };
+            equal = Some(actual == candidate.as_slice() && fp_matched);
             if equal == Some(false)
                 && env.framework_state.opengles.ds_skin_math.mismatches[kind] < 4
             {
-                echo!("[DSskin] SHADOW MISMATCH kind={} first={} count={} byte={:?} fp_before={:#x} original={:#x} kernel={:#x}; host disabled, native output retained",kind,args[1],args[2],actual.iter().zip(candidate).position(|(a,b)|a!=b),before_fp,after_fp,flags);
+                echo!("[DSskin] SHADOW MISMATCH kind={} first={} count={} byte={:?} fp_before={:#x} original={:#x} kernel={:#x} expected={:#x}; host disabled, native output retained",kind,args[1],args[2],actual.iter().zip(candidate).position(|(a,b)|a!=b),before_fp,after_fp,flags,fp);
             }
         }
     }
@@ -360,7 +368,7 @@ pub(crate) fn handle_breakpoint(env: &mut Environment) -> bool {
             state.disabled = true;
         }
         None => {
-            if snapshot.is_err() {
+            if snapshot.is_err() || kernel.is_some() && expected_fp.is_none() {
                 state.unsupported[kind] += 1;
             }
         }
