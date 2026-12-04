@@ -39,6 +39,8 @@ mod ds_texture_upload_sync;
 #[cfg(any(target_os = "android", target_os = "ios"))]
 mod ds_chapter_overlay;
 mod ds_game_clock;
+#[cfg(any(target_os = "ios", test))]
+mod ds_shader_projection;
 #[cfg(target_os = "android")]
 mod ds_skin_math;
 #[cfg(target_os = "android")]
@@ -636,6 +638,7 @@ pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
     #[cfg(all(target_os = "ios", feature = "ios-perf-capture"))]
     for key in [
         "TOUCHHLE_DS_NATIVE_EFFECTS",
+        "TOUCHHLE_DS_ES2_PROJ_FIX",
         "TOUCHHLE_DS_NATIVE_DEPTH24",
         "TOUCHHLE_DS_DEPTH_LEQUAL_HASH",
         "TOUCHHLE_DS_DEPTH_LEQUAL_NOWRITE",

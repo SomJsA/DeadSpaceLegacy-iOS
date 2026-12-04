@@ -1521,6 +1521,8 @@ impl Environment {
     /// Only `main.rs` should call this.
     pub fn run(mut self) {
         crate::ds_game_clock::prime(&mut self);
+        #[cfg(target_os = "ios")]
+        crate::ds_shader_projection::prime(&mut self);
         #[cfg(target_os = "android")]
         crate::ds_skin_math::prime(&mut self);
         #[cfg(target_os = "android")]
@@ -1793,6 +1795,7 @@ impl Environment {
         #[cfg(target_os = "ios")]
         if matches!(error, cpu::CpuError::Breakpoint)
             && (crate::ds_game_clock::handle_breakpoint(self)
+                || crate::ds_shader_projection::handle_breakpoint(self)
                 || crate::ds_chapter_overlay::handle_breakpoint(self)
                 || crate::ds_objective_overlay::handle_breakpoint(self)) { return; }
 
