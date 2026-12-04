@@ -658,6 +658,7 @@ pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
         "TOUCHHLE_DS_ALPHA_AS_WHITE",
         "TOUCHHLE_DS_GPU_PRESENT_COPY",
         "TOUCHHLE_IOS_GPU_LAYER_PRESENT",
+        "TOUCHHLE_IOS_TEST_FAST_PRESENT",
         "TOUCHHLE_DS_SKIN_MATH",
         "TOUCHHLE_DS_PRESENT_SCALE",
         "TOUCHHLE_DS_FPS_CAP",

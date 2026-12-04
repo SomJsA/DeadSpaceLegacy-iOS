@@ -162,6 +162,8 @@ pub const CLASSES: ClassExports = objc_classes! {
         msaa_depth_by_fbo: HashMap::new(),
         msaa_samples: 0,
         readback_fbo: None,
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        compositor_sharegroup: None,
         mapped_buffers: HashMap::new(),
     });
     env.objc.alloc_object(this, host_object, &mut env.mem)
