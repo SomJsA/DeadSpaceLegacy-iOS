@@ -43,6 +43,16 @@ mod premultiply;
 const PNG_MAGIC_NUMBER: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 
 impl Image {
+    #[cfg(target_os = "ios")]
+    pub(crate) fn encoded_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+        let len = bytes.len().try_into().ok()?;
+        let (mut width, mut height, mut channels) = (0, 0, 0);
+        let found = unsafe {
+            stbi_info_from_memory(bytes.as_ptr(), len, &mut width, &mut height, &mut channels)
+        };
+        (found != 0 && width > 0 && height > 0).then_some((width as u32, height as u32))
+    }
+
     pub fn from_bytes(bytes: &[u8]) -> Result<Image, String> {
         let len: c_int = bytes.len().try_into().unwrap();
         let mut x: c_int = 0;

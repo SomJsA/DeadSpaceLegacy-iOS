@@ -6614,7 +6614,23 @@ fn glCompressedTexImage2D(
                             .join(format!("{}.png", stem)),
                     ] {
                         if let Ok(bytes) = std::fs::read(&cand) {
-                            match crate::image::Image::from_bytes(&bytes) {
+                            #[cfg(target_os = "ios")]
+                            {
+                                let mut max_size = 0;
+                                gles.GetIntegerv(gles11::MAX_TEXTURE_SIZE, &mut max_size);
+                                if let Some((width, height)) = crate::image::Image::encoded_dimensions(&bytes) {
+                                    if max_size > 0 && width.max(height) > max_size as u32 {
+                                        log!(
+                                            "[DSTEX fallback] key={:08x} size={}x{} exceeds native max={}",
+                                            tex_key, width, height, max_size,
+                                        );
+                                        continue;
+                                    }
+                                }
+                            }
+                            let decoded = crate::image::Image::from_bytes(&bytes);
+                            drop(bytes);
+                            match decoded {
                                 Ok(img) => {
                                     let (iw, ih) = img.dimensions();
                                     let pixels = img.pixels();
@@ -6629,8 +6645,10 @@ fn glCompressedTexImage2D(
                                     );
                                     // Diagnostic uploads must prove driver acceptance,
                                     // not merely log a selected filename before GL runs.
-                                    // Disabled by default; no per-draw/frame queries.
-                                    let verify_upload = std::env::var("TOUCHHLE_DS_TEX_VERIFY_UPLOAD").as_deref() == Ok("1");
+                                    // Verify iOS replacement uploads at load time so rejected textures
+                                    // can use the original path. Other platforms retain opt-in diagnostics.
+                                    let verify_upload = cfg!(target_os = "ios")
+                                        || std::env::var("TOUCHHLE_DS_TEX_VERIFY_UPLOAD").as_deref() == Ok("1");
                                     if verify_upload {
                                         for _ in 0..8 {
                                             let error = gles.GetError();

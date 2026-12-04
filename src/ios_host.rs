@@ -103,6 +103,9 @@ unsafe extern "C" fn run_core(_: i32, _: *mut *mut c_char) -> i32 {
         if let Some(textures) = game.resource.textures {
             eprintln!("[IOSHost] using {}x textures from {}", textures.tier, textures.path.display());
             std::env::set_var("TOUCHHLE_DS_TEX_OVERRIDE", textures.path);
+            // The guest can re-enable mip filtering after the initial upload.
+            // Supplying the full chain keeps the replacement texture complete.
+            std::env::set_var("TOUCHHLE_DS_TEX_MIP", "1");
         }
         touchHLE::configure_ios_text();
         args.push("--gles1=gles1_native".to_owned());

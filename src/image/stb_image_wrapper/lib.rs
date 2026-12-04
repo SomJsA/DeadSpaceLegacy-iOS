@@ -16,6 +16,14 @@ use std::ffi::{c_char, c_int, c_uchar, c_void};
 extern "C" {
     pub fn stbi_convert_iphone_png_to_rgb(flag_true_if_should_convert: c_int);
     pub fn stbi_set_unpremultiply_on_load(flag_true_if_should_unpremultiply: c_int);
+    #[cfg(target_os = "ios")]
+    pub fn stbi_info_from_memory(
+        buffer: *const c_uchar,
+        len: c_int,
+        x: *mut c_int,
+        y: *mut c_int,
+        channels_in_file: *mut c_int,
+    ) -> c_int;
     pub fn stbi_load_from_memory(
         buffer: *const c_uchar,
         len: c_int,
