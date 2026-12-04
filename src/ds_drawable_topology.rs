@@ -23,6 +23,49 @@ enum FirstColorOp {
     Unknown,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum DirectEvidence {
+    NoDrawableWrite,
+    NoInitialFullClear,
+    UnverifiedBinding,
+    MultipleDrawableFbos,
+    DrawableReadBeforeClear,
+    DrawableReadViaOtherFbo,
+    DrawableAttachmentQuery,
+    DrawableAttachmentChanged,
+    Resolve,
+    ObservedFullClear(u32),
+}
+
+// Evidence for the completed frame only. A full clear on a verified FBO does
+// not authorize changing its attachment in a later frame.
+#[derive(Default)]
+struct DirectFrame {
+    fbo: Option<u32>,
+    blocker: Option<DirectEvidence>,
+}
+
+impl DirectFrame {
+    fn block(&mut self, reason: DirectEvidence) {
+        self.blocker.get_or_insert(reason);
+    }
+
+    fn write(&mut self, fbo: u32, first: bool, op: FirstColorOp) {
+        if *self.fbo.get_or_insert(fbo) != fbo {
+            self.block(DirectEvidence::MultipleDrawableFbos);
+        }
+        if first && op != FirstColorOp::FullClear {
+            self.block(DirectEvidence::NoInitialFullClear);
+        }
+    }
+
+    fn evidence(&self) -> DirectEvidence {
+        self.blocker
+            .or_else(|| self.fbo.map(DirectEvidence::ObservedFullClear))
+            .unwrap_or(DirectEvidence::NoDrawableWrite)
+    }
+}
+
 #[derive(Default)]
 struct Topology {
     generation: u64,
@@ -39,6 +82,7 @@ struct Topology {
     attachment_queries: usize,
     separate_read_supported: Option<bool>,
     observed_reads: HashSet<(&'static str, Option<u32>, Option<u32>)>,
+    observed_attachment_queries: HashSet<(u32, u32, Option<u32>)>,
     transitions: HashSet<(FirstColorOp, FirstColorOp)>,
     first: Option<FirstColorOp>,
     previous: Option<FirstColorOp>,
@@ -46,6 +90,9 @@ struct Topology {
     color_mask: Option<bool>,
     frames: u64,
     first_counts: [u64; 6],
+    direct_frame: DirectFrame,
+    direct_outcomes: HashSet<DirectEvidence>,
+    direct_full_clear_frames: u64,
 }
 
 impl Topology {
@@ -88,13 +135,60 @@ impl Topology {
     }
 
     fn note_color(&mut self, op: FirstColorOp) {
-        if self.first.is_some() {
-            return;
+        match (self.draw, self.is_drawable(self.draw)) {
+            (Some(fbo), Some(true)) if self.unverified_host_alias != Some(fbo) => {
+                self.direct_frame.write(fbo, self.first.is_none(), op);
+            }
+            (_, Some(false)) => {}
+            _ => self.direct_frame.block(DirectEvidence::UnverifiedBinding),
         }
-        match self.is_drawable(self.draw) {
-            Some(true) => self.first = Some(op),
-            Some(false) => {}
-            None => self.first = Some(FirstColorOp::Unknown),
+        if self.first.is_none() {
+            match self.is_drawable(self.draw) {
+                Some(true) => self.first = Some(op),
+                Some(false) => {}
+                None => self.first = Some(FirstColorOp::Unknown),
+            }
+        }
+    }
+
+    fn note_read(&mut self, resolves: bool) {
+        if resolves {
+            if self.is_drawable(self.read) != Some(false)
+                || self.is_drawable(self.draw) != Some(false)
+            {
+                self.direct_frame.block(DirectEvidence::Resolve);
+            }
+            self.note_color(FirstColorOp::Resolve);
+        } else if self.is_drawable(self.read) != Some(false) {
+            if self.first != Some(FirstColorOp::FullClear) {
+                self.direct_frame
+                    .block(DirectEvidence::DrawableReadBeforeClear);
+            } else if self.read != self.direct_frame.fbo
+                || self.is_drawable(self.read) != Some(true)
+            {
+                self.direct_frame
+                    .block(DirectEvidence::DrawableReadViaOtherFbo);
+            }
+        }
+    }
+
+    fn note_attachment_query(&mut self, target: u32) -> Option<u32> {
+        let fbo = match target {
+            FRAMEBUFFER | DRAW_FRAMEBUFFER => self.draw,
+            READ_FRAMEBUFFER => self.read,
+            _ => return None,
+        };
+        if self.is_drawable(fbo) != Some(false) {
+            self.direct_frame
+                .block(DirectEvidence::DrawableAttachmentQuery);
+        }
+        fbo
+    }
+
+    fn note_attachment_change(&mut self, fbo: u32) {
+        if self.direct_frame.fbo == Some(fbo) {
+            self.direct_frame
+                .block(DirectEvidence::DrawableAttachmentChanged);
         }
     }
 
@@ -275,6 +369,7 @@ mod ios {
             }
             if state.attachment_queries >= QUERY_LIMIT {
                 if let Some(fbo) = state.draw {
+                    state.note_attachment_change(fbo);
                     state.attachments.remove(&fbo);
                 }
                 return;
@@ -290,6 +385,7 @@ mod ios {
             let Some(fbo) = state.draw.filter(|&fbo| fbo != 0) else {
                 return;
             };
+            state.note_attachment_change(fbo);
             let mut kind = 0;
             let mut name = 0;
             unsafe {
@@ -374,8 +470,32 @@ mod ios {
                 log!("[IODrawable] read gen={} op={operation} read_fbo={:?} draw_fbo={:?} read_alias={:?} draw_alias={:?}",
                     state.generation, state.read, state.draw, state.is_drawable(state.read), state.is_drawable(state.draw));
             }
-            if resolves {
-                state.note_color(FirstColorOp::Resolve);
+            // The guest discard wrapper is a no-op. Include it in the log
+            // without treating it as a framebuffer read.
+            if operation != "discard-hint" {
+                state.note_read(resolves);
+            }
+        });
+    }
+
+    pub(crate) fn guest_attachment_query(
+        context: Option<u32>,
+        target: u32,
+        attachment: u32,
+        pname: u32,
+    ) {
+        if attachment != COLOR_ATTACHMENT0 {
+            return;
+        }
+        with_context(context, |state| {
+            let fbo = state.note_attachment_query(target);
+            if state.observed_attachment_queries.len() < QUERY_LIMIT
+                && state
+                    .observed_attachment_queries
+                    .insert((target, pname, fbo))
+            {
+                log!("[IODrawable] guest-color-query gen={} fbo={fbo:?} target={target:#x} pname={pname:#x} aliases={:?}",
+                    state.generation, state.is_drawable(fbo));
             }
         });
     }
@@ -383,6 +503,7 @@ mod ios {
     pub(crate) fn delete_fbos(context: Option<u32>, fbos: &[u32]) {
         with_context(context, |state| {
             for &fbo in fbos {
+                state.note_attachment_change(fbo);
                 state.attachments.remove(&fbo);
                 state
                     .verified_binds
@@ -399,6 +520,11 @@ mod ios {
 
     pub(crate) fn forget_rb(context: Option<u32>, rbs: &[u32]) {
         with_context(context, |state| {
+            if rbs.contains(&state.drawable_rb) {
+                if let Some(fbo) = state.direct_frame.fbo {
+                    state.note_attachment_change(fbo);
+                }
+            }
             state.attachments.retain(|_, &mut (requested, actual)| {
                 ![requested, actual]
                     .iter()
@@ -419,10 +545,16 @@ mod ios {
                     state.context = 0;
                     return;
                 }
+                let direct = std::mem::take(&mut state.direct_frame).evidence();
+                if matches!(direct, DirectEvidence::ObservedFullClear(_)) {
+                    state.direct_full_clear_frames += 1;
+                }
+                let first_direct_outcome = state.direct_outcomes.len() < QUERY_LIMIT
+                    && state.direct_outcomes.insert(direct);
                 let (first, changed) = state.present();
-                if changed || state.frames % 120 == 0 {
-                    log!("[IODrawable] present gen={} frame={frame} rb={rb} read_fbo={:?} draw_fbo={:?} first={first:?} frames={} first_counts_none_full_partial_draw_resolve_unknown={:?}",
-                        state.generation, state.read, state.draw, state.frames, state.first_counts);
+                if changed || first_direct_outcome || state.frames % 120 == 0 {
+                    log!("[IODrawable] present gen={} frame={frame} rb={rb} read_fbo={:?} draw_fbo={:?} first={first:?} direct_render_evidence={direct:?} direct_full_clear_frames={} frames={} first_counts_none_full_partial_draw_resolve_unknown={:?}",
+                        state.generation, state.read, state.draw, state.direct_full_clear_frames, state.frames, state.first_counts);
                 }
             });
         }
@@ -479,5 +611,113 @@ mod tests {
         state.update_bind(FRAMEBUFFER, 4, Some(10));
         assert_eq!(state.draw, Some(10));
         assert!(!state.verified_binds.contains_key(&(FRAMEBUFFER, 4)));
+    }
+
+    fn verified_drawable() -> Topology {
+        let mut state = Topology::default();
+        state.reset(1, 2, 7, 0);
+        state
+            .attachments
+            .insert(10, ((RENDERBUFFER, 7), (RENDERBUFFER, 7)));
+        state.update_bind(FRAMEBUFFER, 10, Some(10));
+        state
+    }
+
+    #[test]
+    fn direct_evidence_requires_a_full_clear_on_the_verified_drawable() {
+        let mut state = verified_drawable();
+        state.note_color(FirstColorOp::FullClear);
+        state.note_color(FirstColorOp::Draw);
+        assert_eq!(
+            state.direct_frame.evidence(),
+            DirectEvidence::ObservedFullClear(10)
+        );
+        let mut state = verified_drawable();
+        state.note_color(FirstColorOp::PartialClear);
+        state.note_color(FirstColorOp::FullClear);
+        assert_eq!(
+            state.direct_frame.evidence(),
+            DirectEvidence::NoInitialFullClear
+        );
+        let mut state = Topology::default();
+        state.reset(1, 2, 7, 10);
+        state.update_bind(FRAMEBUFFER, 10, Some(10));
+        state.note_color(FirstColorOp::FullClear);
+        assert_eq!(
+            state.direct_frame.evidence(),
+            DirectEvidence::UnverifiedBinding
+        );
+    }
+
+    #[test]
+    fn direct_evidence_does_not_conflate_two_drawable_aliases() {
+        let mut state = verified_drawable();
+        state.note_color(FirstColorOp::FullClear);
+        state
+            .attachments
+            .insert(11, ((RENDERBUFFER, 7), (RENDERBUFFER, 7)));
+        state.update_bind(FRAMEBUFFER, 11, Some(11));
+        state.note_color(FirstColorOp::Draw);
+        assert_eq!(
+            state.direct_frame.evidence(),
+            DirectEvidence::MultipleDrawableFbos
+        );
+    }
+
+    #[test]
+    fn read_and_query_evidence_is_specific_to_the_drawable() {
+        let mut state = verified_drawable();
+        state.attachments.insert(12, ((TEXTURE, 8), (TEXTURE, 8)));
+        state.update_bind(READ_FRAMEBUFFER, 12, Some(12));
+        state.note_read(false);
+        state.note_attachment_query(READ_FRAMEBUFFER);
+        state.note_color(FirstColorOp::FullClear);
+        assert_eq!(
+            state.direct_frame.evidence(),
+            DirectEvidence::ObservedFullClear(10)
+        );
+        state.note_attachment_query(FRAMEBUFFER);
+        assert_eq!(
+            state.direct_frame.evidence(),
+            DirectEvidence::DrawableAttachmentQuery
+        );
+        let mut state = verified_drawable();
+        state.note_read(false);
+        state.note_color(FirstColorOp::FullClear);
+        assert_eq!(
+            state.direct_frame.evidence(),
+            DirectEvidence::DrawableReadBeforeClear
+        );
+
+        let mut state = verified_drawable();
+        state.note_color(FirstColorOp::FullClear);
+        state.note_read(false);
+        assert_eq!(
+            state.direct_frame.evidence(),
+            DirectEvidence::ObservedFullClear(10)
+        );
+        state
+            .attachments
+            .insert(11, ((RENDERBUFFER, 7), (RENDERBUFFER, 7)));
+        state.update_bind(READ_FRAMEBUFFER, 11, Some(11));
+        state.note_read(false);
+        assert_eq!(
+            state.direct_frame.evidence(),
+            DirectEvidence::DrawableReadViaOtherFbo
+        );
+    }
+
+    #[test]
+    fn changes_and_resolves_do_not_prove_safely_rotatable_color_storage() {
+        let mut state = verified_drawable();
+        state.note_color(FirstColorOp::FullClear);
+        state.note_attachment_change(10);
+        assert_eq!(
+            state.direct_frame.evidence(),
+            DirectEvidence::DrawableAttachmentChanged
+        );
+        let mut state = verified_drawable();
+        state.note_read(true);
+        assert_eq!(state.direct_frame.evidence(), DirectEvidence::Resolve);
     }
 }

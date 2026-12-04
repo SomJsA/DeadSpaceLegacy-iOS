@@ -7701,6 +7701,13 @@ fn glGetFramebufferAttachmentParameterivOES(
     pname: GLenum,
     params: MutPtr<GLint>,
 ) {
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    crate::ds_drawable_topology::guest_attachment_query(
+        drawable_topology_context(env),
+        target,
+        attachment,
+        pname,
+    );
     with_ctx_and_mem(env, |gles, mem| {
         let params = mem.ptr_at_mut(params, 1);
         unsafe { gles.GetFramebufferAttachmentParameterivOES(target, attachment, pname, params) }
