@@ -49,6 +49,20 @@ fn update(change: impl FnOnce(&mut Value)) {
     })();
     if let Err(error)=result { static LOGGED:AtomicBool=AtomicBool::new(false); if !LOGGED.swap(true,Ordering::Relaxed) { log!("[DSstartup] report unavailable: {}",error); } }
 }
+#[cfg(feature = "cpu-aot-strict")]
+pub(crate) fn aot_image_verified() {
+    update(|r| {
+        r["cpu_aot"] = json!({"verified_image":true,"strict":true,"interpreter_fallback":false});
+    });
+}
+
+#[cfg(feature = "cpu-aot-strict")]
+pub(crate) fn aot_fault(fault: Value) {
+    update(|r| {
+        r["cpu_aot"]["fault"] = fault;
+    });
+}
+
 pub fn text_patch(mounted: bool) { update(|r| r["text_patch"]=json!(mounted)); }
 pub fn renderer(description: &str, width: u32, height: u32) {
     update(|r| {r["renderer"]=json!(description);r["width"]=json!(width);r["height"]=json!(height);});

@@ -57,6 +57,7 @@ pub(crate) fn prime(env: &mut Environment) {
         return;
     }
     env.mem.write(MutPtr::<u32>::from_bits(STORE), BREAKPOINT);
+    env.cpu.note_host_arm_patch(STORE, BREAKPOINT);
     env.cpu.invalidate_cache_range(STORE, 4);
     env.framework_state.opengles.ds_shader_projection.armed = true;
     log!("[DSes2-projection] verified original projection store armed");

@@ -31,6 +31,7 @@ pub(crate) fn prime(env: &mut Environment) {
         return;
     }
     env.mem.write(MutPtr::<u32>::from_bits(SITE), BKPT);
+    env.cpu.note_host_arm_patch(SITE, BKPT);
     env.cpu.invalidate_cache_range(SITE, 4);
     env.framework_state.opengles.ds_game_clock.armed = true;
     echo!("[DSgame-clock] original M3GApplication timer observer armed; deltas unchanged; diagnostic overhead present");

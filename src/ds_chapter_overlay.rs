@@ -26,6 +26,11 @@ pub(crate) struct State {
     last: Option<(u8, u32, bool)>,
 }
 
+#[cfg(feature = "cpu-aot-strict")]
+pub(crate) fn current_chapter(env: &Environment) -> Option<u8> {
+    env.framework_state.opengles.ds_chapter.chapter
+}
+
 pub(crate) fn word(env: &Environment, address: u32) -> Option<u32> {
     let b = env
         .mem
@@ -52,6 +57,7 @@ pub(crate) fn wide(env: &Environment, address: u32) -> Option<String> {
 
 pub(crate) fn patch(env: &mut Environment, address: u32, value: u32) {
     env.mem.write(MutPtr::<u32>::from_bits(address), value);
+    env.cpu.note_host_arm_patch(address, value);
     env.cpu.invalidate_cache_range(address, 4);
 }
 

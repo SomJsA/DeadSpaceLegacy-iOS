@@ -9,6 +9,8 @@ use crate::mem::{GuestUSize, Mem};
 
 #[cfg(feature = "cpu-dynarmic")]
 mod dynarmic;
+#[cfg(feature = "cpu-aot-strict")]
+pub(crate) mod aot;
 #[cfg(feature = "cpu-interpreter")]
 use touchHLE_arm_interpreter as interpreter;
 
@@ -16,8 +18,10 @@ use touchHLE_arm_interpreter as interpreter;
 pub use dynarmic::CpuContext;
 #[cfg(all(not(feature = "cpu-dynarmic"), feature = "cpu-interpreter"))]
 pub use interpreter::CpuContext;
-#[cfg(not(any(feature = "cpu-dynarmic", feature = "cpu-interpreter")))]
-compile_error!("Select cpu-dynarmic or cpu-interpreter; no CPU backend was compiled.");
+#[cfg(all(feature = "cpu-aot-strict", not(any(feature = "cpu-dynarmic", feature = "cpu-interpreter"))))]
+pub use aot::AotContext as CpuContext;
+#[cfg(not(any(feature = "cpu-dynarmic", feature = "cpu-interpreter", feature = "cpu-aot-strict")))]
+compile_error!("Select cpu-dynarmic, cpu-interpreter or cpu-aot-strict.");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CpuState {
@@ -32,9 +36,18 @@ pub enum CpuError {
     UnpredictableInstruction,
     UnsupportedInstruction { pc: u32, encoding: u32, thumb: bool },
     Breakpoint,
+    #[cfg(feature = "cpu-aot-strict")]
+    AotStrictFault {
+        pc: u32,
+        thumb: bool,
+        encoding: Option<u32>,
+        reason: &'static str,
+    },
 }
 
 enum Backend {
+    #[cfg(feature = "cpu-aot-strict")]
+    Aot(Box<aot::AotCpu>),
     #[cfg(feature = "cpu-dynarmic")]
     Dynarmic(dynarmic::Cpu),
     #[cfg(feature = "cpu-interpreter")]
@@ -52,13 +65,18 @@ impl Cpu {
     pub const CPSR_USER_MODE: u32 = 0x10;
 
     pub fn new(direct_memory_access: Option<&mut Mem>) -> Self {
-        let default = if cfg!(feature = "cpu-dynarmic") {
-            "dynarmic"
-        } else {
-            "interpreter"
+        #[cfg(feature = "cpu-aot-strict")]
+        let cpu = Self::with_backend(direct_memory_access, "aot-strict");
+        #[cfg(not(feature = "cpu-aot-strict"))]
+        let cpu = {
+            let default = if cfg!(feature = "cpu-dynarmic") {
+                "dynarmic"
+            } else {
+                "interpreter"
+            };
+            let name = std::env::var("TOUCHHLE_CPU_BACKEND").unwrap_or_else(|_| default.to_owned());
+            Self::with_backend(direct_memory_access, &name)
         };
-        let name = std::env::var("TOUCHHLE_CPU_BACKEND").unwrap_or_else(|_| default.to_owned());
-        let cpu = Self::with_backend(direct_memory_access, &name);
         #[cfg(all(feature = "ios-perf-capture", feature = "cpu-interpreter"))]
         let cpu = cpu.with_guest_pc_trace();
         log!("CPU backend: {}", cpu.backend_name());
@@ -70,6 +88,8 @@ impl Cpu {
         if std::env::var_os("TOUCHHLE_DS_GUEST_PC_FILE").is_some() {
             match &mut self.backend {
                 Backend::Interpreter(cpu) => cpu.enable_pc_sampling(),
+                #[cfg(feature = "cpu-aot-strict")]
+                Backend::Aot(_) => {},
                 #[cfg(feature = "cpu-dynarmic")]
                 Backend::Dynarmic(_) => {}
             }
@@ -81,19 +101,23 @@ impl Cpu {
     pub fn take_guest_pc_samples(&mut self, write: impl FnOnce(&[u32], u32)) {
         match &mut self.backend {
             Backend::Interpreter(cpu) => cpu.take_pc_samples(write),
+            #[cfg(feature = "cpu-aot-strict")]
+            Backend::Aot(_) => {},
             #[cfg(feature = "cpu-dynarmic")]
             Backend::Dynarmic(_) => {}
         }
     }
 
     /// Explicit selection also keeps tests independent of process environment.
-    pub(crate) fn with_backend(direct_memory_access: Option<&mut Mem>, name: &str) -> Self {
+    pub(crate) fn with_backend(_direct_memory_access: Option<&mut Mem>, name: &str) -> Self {
         let backend = match name {
+            #[cfg(feature = "cpu-aot-strict")]
+            "aot-strict" => Backend::Aot(Box::new(aot::AotCpu::new())),
             #[cfg(feature = "cpu-dynarmic")]
-            "dynarmic" => Backend::Dynarmic(dynarmic::Cpu::new(direct_memory_access)),
+            "dynarmic" => Backend::Dynarmic(dynarmic::Cpu::new(_direct_memory_access)),
             #[cfg(feature = "cpu-interpreter")]
             "interpreter" => {
-                let pages = direct_memory_access
+                let pages = _direct_memory_access
                     .as_ref()
                     .map_or(0, |mem| mem.null_segment_size() / 0x1000);
                 Backend::Interpreter(interpreter::Cpu::new(pages))
@@ -105,6 +129,8 @@ impl Cpu {
 
     pub fn backend_name(&self) -> &'static str {
         match &self.backend {
+            #[cfg(feature = "cpu-aot-strict")]
+            Backend::Aot(_) => "aot-strict",
             #[cfg(feature = "cpu-dynarmic")]
             Backend::Dynarmic(_) => "dynarmic",
             #[cfg(feature = "cpu-interpreter")]
@@ -113,6 +139,8 @@ impl Cpu {
     }
     pub fn regs(&self) -> &[u32; 16] {
         match &self.backend {
+            #[cfg(feature = "cpu-aot-strict")]
+            Backend::Aot(cpu) => &cpu.context.regs,
             #[cfg(feature = "cpu-dynarmic")]
             Backend::Dynarmic(cpu) => cpu.regs(),
             #[cfg(feature = "cpu-interpreter")]
@@ -121,6 +149,8 @@ impl Cpu {
     }
     pub fn regs_mut(&mut self) -> &mut [u32; 16] {
         match &mut self.backend {
+            #[cfg(feature = "cpu-aot-strict")]
+            Backend::Aot(cpu) => &mut cpu.context.regs,
             #[cfg(feature = "cpu-dynarmic")]
             Backend::Dynarmic(cpu) => cpu.regs_mut(),
             #[cfg(feature = "cpu-interpreter")]
@@ -129,6 +159,8 @@ impl Cpu {
     }
     pub fn extregs(&self) -> &[u32; 64] {
         match &self.backend {
+            #[cfg(feature = "cpu-aot-strict")]
+            Backend::Aot(cpu) => &cpu.context.extregs,
             #[cfg(feature = "cpu-dynarmic")]
             Backend::Dynarmic(cpu) => cpu.extregs(),
             #[cfg(feature = "cpu-interpreter")]
@@ -137,6 +169,8 @@ impl Cpu {
     }
     pub fn extregs_mut(&mut self) -> &mut [u32; 64] {
         match &mut self.backend {
+            #[cfg(feature = "cpu-aot-strict")]
+            Backend::Aot(cpu) => &mut cpu.context.extregs,
             #[cfg(feature = "cpu-dynarmic")]
             Backend::Dynarmic(cpu) => cpu.extregs_mut(),
             #[cfg(feature = "cpu-interpreter")]
@@ -145,6 +179,8 @@ impl Cpu {
     }
     pub fn cpsr(&self) -> u32 {
         match &self.backend {
+            #[cfg(feature = "cpu-aot-strict")]
+            Backend::Aot(cpu) => cpu.context.cpsr,
             #[cfg(feature = "cpu-dynarmic")]
             Backend::Dynarmic(cpu) => cpu.cpsr(),
             #[cfg(feature = "cpu-interpreter")]
@@ -153,6 +189,8 @@ impl Cpu {
     }
     pub fn set_cpsr(&mut self, value: u32) {
         match &mut self.backend {
+            #[cfg(feature = "cpu-aot-strict")]
+            Backend::Aot(cpu) => cpu.context.cpsr = value,
             #[cfg(feature = "cpu-dynarmic")]
             Backend::Dynarmic(cpu) => cpu.set_cpsr(value),
             #[cfg(feature = "cpu-interpreter")]
@@ -161,6 +199,8 @@ impl Cpu {
     }
     pub fn fpscr(&self) -> u32 {
         match &self.backend {
+            #[cfg(feature = "cpu-aot-strict")]
+            Backend::Aot(cpu) => cpu.context.fpscr,
             #[cfg(feature = "cpu-dynarmic")]
             Backend::Dynarmic(cpu) => cpu.fpscr(),
             #[cfg(feature = "cpu-interpreter")]
@@ -169,6 +209,8 @@ impl Cpu {
     }
     pub fn set_fpscr(&mut self, value: u32) {
         match &mut self.backend {
+            #[cfg(feature = "cpu-aot-strict")]
+            Backend::Aot(cpu) => cpu.context.fpscr = value,
             #[cfg(feature = "cpu-dynarmic")]
             Backend::Dynarmic(cpu) => cpu.set_fpscr(value),
             #[cfg(feature = "cpu-interpreter")]
@@ -177,6 +219,13 @@ impl Cpu {
     }
     pub fn swap_context(&mut self, context: &mut CpuContext) {
         match &mut self.backend {
+            #[cfg(feature = "cpu-aot-strict")]
+            Backend::Aot(cpu) => {
+                std::mem::swap(&mut cpu.context.regs, &mut context.regs);
+                std::mem::swap(&mut cpu.context.extregs, &mut context.extregs);
+                std::mem::swap(&mut cpu.context.cpsr, &mut context.cpsr);
+                std::mem::swap(&mut cpu.context.fpscr, &mut context.fpscr);
+            }
             #[cfg(feature = "cpu-dynarmic")]
             Backend::Dynarmic(cpu) => cpu.swap_context(context),
             #[cfg(feature = "cpu-interpreter")]
@@ -196,20 +245,60 @@ impl Cpu {
             }
         }
     }
-    pub fn invalidate_cache_range(&mut self, base: u32, size: GuestUSize) {
+    pub fn invalidate_cache_range(&mut self, _base: u32, _size: GuestUSize) {
         match &mut self.backend {
+            #[cfg(feature = "cpu-aot-strict")]
+            Backend::Aot(_) => {}
             #[cfg(feature = "cpu-dynarmic")]
-            Backend::Dynarmic(cpu) => cpu.invalidate_cache_range(base, size),
+            Backend::Dynarmic(cpu) => cpu.invalidate_cache_range(_base, _size),
             #[cfg(feature = "cpu-interpreter")]
-            Backend::Interpreter(cpu) => cpu.invalidate_cache_range(base, size),
+            Backend::Interpreter(cpu) => cpu.invalidate_cache_range(_base, _size),
         }
     }
+    pub fn note_host_arm_patch(&mut self, _address: u32, _encoding: u32) {
+        #[cfg(feature = "cpu-aot-strict")]
+        match &mut self.backend {
+            Backend::Aot(cpu) => cpu.note_host_arm_patch(_address, _encoding),
+            #[cfg(any(feature = "cpu-dynarmic", feature = "cpu-interpreter"))]
+            _ => {}
+        }
+    }
+
+    #[cfg(feature = "cpu-aot-strict")]
+    pub(crate) fn validate_aot_image(sha256: &[u8; 32], image_base: u32) -> Result<(), String> {
+        aot::validate_image(sha256, image_base)
+    }
+
+    #[cfg(feature = "cpu-aot-strict")]
+    pub(crate) fn validate_aot_dependencies(bins: &[crate::mach_o::MachO]) -> Result<(), String> {
+        aot::validate_dependency_images(
+            bins.iter().map(|image| (image.name.clone(), image.text_base, image.selected_slice_sha256)),
+        )
+    }
+
+    #[cfg(feature = "cpu-aot-strict")]
+    #[must_use]
+    pub(crate) fn run_or_step_linked(
+        &mut self,
+        mem: &mut Mem,
+        ticks: Option<&mut u64>,
+        dyld: &crate::dyld::Dyld,
+    ) -> CpuState {
+        match &mut self.backend {
+            Backend::Aot(cpu) => cpu.run(mem, ticks, |mem, pc| dyld.aot_thunk_at(mem, pc)),
+            #[cfg(any(feature = "cpu-dynarmic", feature = "cpu-interpreter"))]
+            _ => unreachable!("The strict execution path requires the static AOT backend"),
+        }
+    }
+
     #[must_use]
     pub fn run_or_step(&mut self, mem: &mut Mem, ticks: Option<&mut u64>) -> CpuState {
         if ticks.as_ref().is_some_and(|budget| **budget == 0) {
             return CpuState::Normal;
         }
         match &mut self.backend {
+            #[cfg(feature = "cpu-aot-strict")]
+            Backend::Aot(cpu) => cpu.run(mem, ticks, |_, _| None),
             #[cfg(feature = "cpu-dynarmic")]
             Backend::Dynarmic(cpu) => cpu.run_or_step(mem, ticks),
             #[cfg(feature = "cpu-interpreter")]

@@ -24,6 +24,8 @@ mod dylib_list;
 use crate::abi::{CallFromGuest, GuestFunction};
 use crate::bundle;
 use crate::cpu::Cpu;
+#[cfg(feature = "cpu-aot-strict")]
+use crate::cpu::aot::{read_word, HostThunk};
 use crate::frameworks::foundation::ns_string;
 use crate::mach_o::{MachO, SectionType};
 use crate::mem::{ConstVoidPtr, GuestUSize, Mem, MutPtr, Ptr};
@@ -208,20 +210,14 @@ fn encode_a32_trap() -> u32 {
     0xe7ffdefe
 }
 
-fn alloc_a32_ret_stub(mem: &mut Mem) -> MutPtr<u32> {
-    let fn_ptr: MutPtr<u32> = mem.alloc(8).cast();
-    mem.write(fn_ptr + 0, encode_a32_ret());
-    mem.write(fn_ptr + 1, encode_a32_trap());
-    fn_ptr
-}
-
 fn link_cxxabi_vtable(
+    dyld: &mut Dyld,
     name: &str,
     cxxabi_vtable_addrs: &mut HashMap<String, u32>,
     mem: &mut Mem,
 ) -> ConstVoidPtr {
     let addr = *cxxabi_vtable_addrs.entry(name.to_string()).or_insert_with(|| {
-        let stub = alloc_a32_ret_stub(mem);
+        let stub = dyld.alloc_a32_ret_stub(mem);
         let stub_addr = stub.to_bits();
         let v: MutPtr<u32> = mem.alloc(40).cast();
         mem.write(v + 0, 0);
@@ -235,6 +231,7 @@ fn link_cxxabi_vtable(
 }
 
 fn link_cxxabi_typeinfo(
+    dyld: &mut Dyld,
     name: &str,
     cxxabi_vtable_addrs: &mut HashMap<String, u32>,
     mem: &mut Mem,
@@ -245,7 +242,7 @@ fn link_cxxabi_typeinfo(
     let vtable_addr = *cxxabi_vtable_addrs
         .entry("__ZTVN10__cxxabiv117__class_type_infoE".to_string())
         .or_insert_with(|| {
-            let stub = alloc_a32_ret_stub(mem);
+            let stub = dyld.alloc_a32_ret_stub(mem);
             let stub_addr = stub.to_bits();
             let v: MutPtr<u32> = mem.alloc(40).cast();
             mem.write(v + 0, 0);
@@ -399,6 +396,8 @@ pub struct Dyld {
     thread_exit_routine: Option<GuestFunction>,
     constants_to_link_later: Vec<(MutPtr<ConstVoidPtr>, &'static HostConstant)>,
     non_lazy_host_functions: HashMap<&'static str, GuestFunction>,
+    #[cfg(feature = "cpu-aot-strict")]
+    aot_thunks: HashMap<u32, (u32, HostThunk)>,
 }
 
 impl Dyld {
@@ -429,6 +428,8 @@ impl Dyld {
             thread_exit_routine: None,
             constants_to_link_later: Vec::new(),
             non_lazy_host_functions: HashMap::new(),
+            #[cfg(feature = "cpu-aot-strict")]
+            aot_thunks: HashMap::new(),
         }
     }
 
@@ -438,6 +439,61 @@ impl Dyld {
 
     pub fn thread_exit_routine(&self) -> GuestFunction {
         self.thread_exit_routine.unwrap()
+    }
+
+    fn alloc_a32_ret_stub(&mut self, mem: &mut Mem) -> MutPtr<u32> {
+        let fn_ptr: MutPtr<u32> = mem.alloc(8).cast();
+        mem.write(fn_ptr, encode_a32_ret());
+        mem.write(fn_ptr + 1, encode_a32_trap());
+        #[cfg(feature = "cpu-aot-strict")]
+        self.aot_thunks.insert(fn_ptr.to_bits(), (encode_a32_ret(), HostThunk::Return));
+        fn_ptr
+    }
+
+    fn setup_host_return_routines(&mut self, mem: &mut Mem) {
+        let return_to_host = write_return_to_host_routine(mem, Self::SVC_RETURN_TO_HOST);
+        let thread_exit = write_return_to_host_routine(mem, Self::SVC_THREAD_EXIT);
+        self.return_to_host_routine = Some(return_to_host);
+        self.thread_exit_routine = Some(thread_exit);
+        #[cfg(feature = "cpu-aot-strict")]
+        for (handler, service) in [(return_to_host, Self::SVC_RETURN_TO_HOST), (thread_exit, Self::SVC_THREAD_EXIT)] {
+            self.note_aot_service(handler.addr_without_thumb_bit(), service);
+        }
+    }
+
+    #[cfg(feature = "cpu-aot-strict")]
+    pub(crate) fn aot_thunk_at(&self, mem: &Mem, pc: u32) -> Option<HostThunk> {
+        let &(encoding, thunk) = self.aot_thunks.get(&pc)?;
+        let actual = read_word(mem, pc);
+        Some(if actual == Some(encoding) { thunk } else { HostThunk::Corrupt(actual) })
+    }
+
+    #[cfg(feature = "cpu-aot-strict")]
+    fn note_aot_service(&mut self, address: u32, service: u32) {
+        self.aot_thunks.insert(address, (encode_a32_svc(service), HostThunk::Service(service)));
+    }
+
+    #[cfg(feature = "cpu-aot-strict")]
+    fn note_restored_aot_stub(&mut self, mem: &Mem, entry: u32, pointer: u32, entry_size: u32) {
+        // These exact instructions were emitted by link_by_restoring_stub.
+        // The original semantics are registered individually so one-step
+        // debugging and the scheduler still observe every instruction.
+        match entry_size {
+            4 => {
+                let instruction = read_word(mem, entry).expect("restored linker stub");
+                self.aot_thunks.insert(entry, (instruction, HostThunk::LoadPcFrom(pointer)));
+            }
+            12 => {
+                self.aot_thunks.insert(entry, (Self::SYMBOL_STUB_INSTRUCTIONS[0], HostThunk::LoadIpLiteral(entry + 8)));
+                self.aot_thunks.insert(entry + 4, (Self::SYMBOL_STUB_INSTRUCTIONS[1], HostThunk::LoadPcFromIp));
+            }
+            16 => {
+                self.aot_thunks.insert(entry, (Self::PIC_SYMBOL_STUB_INSTRUCTIONS[0], HostThunk::LoadIpLiteral(entry + 12)));
+                self.aot_thunks.insert(entry + 4, (Self::PIC_SYMBOL_STUB_INSTRUCTIONS[1], HostThunk::AddPcToIp));
+                self.aot_thunks.insert(entry + 8, (Self::PIC_SYMBOL_STUB_INSTRUCTIONS[2], HostThunk::LoadPcFromIp));
+            }
+            _ => unreachable!("unsupported stub rejected during lazy setup"),
+        }
     }
 
     /// Do linking-related tasks that need doing right after loading the
@@ -451,9 +507,7 @@ impl Dyld {
     ) {
         assert!(self.return_to_host_routine.is_none());
         assert!(self.thread_exit_routine.is_none());
-        self.return_to_host_routine =
-            Some(write_return_to_host_routine(mem, Self::SVC_RETURN_TO_HOST));
-        self.thread_exit_routine = Some(write_return_to_host_routine(mem, Self::SVC_THREAD_EXIT));
+        self.setup_host_return_routines(mem);
         // Currently assuming only the app binary contains Objective-C things.
 
         objc.register_bin_selectors(&bins[0], mem);
@@ -681,9 +735,7 @@ impl Dyld {
     pub fn do_initial_linking_with_no_bins(&mut self, mem: &mut Mem, objc: &mut ObjC) {
         assert!(self.return_to_host_routine.is_none());
         assert!(self.thread_exit_routine.is_none());
-        self.return_to_host_routine =
-            Some(write_return_to_host_routine(mem, Self::SVC_RETURN_TO_HOST));
-        self.thread_exit_routine = Some(write_return_to_host_routine(mem, Self::SVC_THREAD_EXIT));
+        self.setup_host_return_routines(mem);
 
         objc.register_host_selectors(mem);
     }
@@ -700,7 +752,7 @@ impl Dyld {
     ///
     /// These stubs already exist in the binary, but they need to be rewritten
     /// so that they will invoke our dynamic linker.
-    fn setup_lazy_linking(&self, bin: &MachO, mem: &mut Mem) {
+    fn setup_lazy_linking(&mut self, bin: &MachO, mem: &mut Mem) {
         let Some(stubs) = bin.get_section(SectionType::SymbolStubs) else {
             return;
         };
@@ -760,9 +812,16 @@ impl Dyld {
             // (Otherwise we have to manually update the PC)
             if entry_size == 4 {
                 mem.write(ptr + 0, encode_a32_svc(Self::SVC_LAZY_LINK_RET_FLAG));
+                #[cfg(feature = "cpu-aot-strict")]
+                self.note_aot_service(ptr.to_bits(), Self::SVC_LAZY_LINK_RET_FLAG);
             } else {
                 mem.write(ptr + 0, encode_a32_svc(Self::SVC_LAZY_LINK));
                 mem.write(ptr + 1, encode_a32_ret());
+                #[cfg(feature = "cpu-aot-strict")]
+                {
+                    self.note_aot_service(ptr.to_bits(), Self::SVC_LAZY_LINK);
+                    self.aot_thunks.insert((ptr + 1).to_bits(), (encode_a32_ret(), HostThunk::Return));
+                }
             }
             if entry_size == 16 {
                 // This is preceded by a return instruction, so if we do execute
@@ -835,9 +894,7 @@ impl Dyld {
                 // We create a minimal ARM32 function (BX LR) so if it's somehow
                 // called, it just returns safely without executing random
                 // memory.
-                let fn_ptr: MutPtr<u32> = mem.alloc(8).cast();
-                mem.write(fn_ptr + 0, encode_a32_ret());
-                mem.write(fn_ptr + 1, encode_a32_trap());
+                let fn_ptr = self.alloc_a32_ret_stub(mem);
                 log_dbg!("Stubbed dyld_stub_binder at {:?}", fn_ptr);
                 fn_ptr.cast().cast_const()
             } else if name == "__NSConcreteGlobalBlock" || name == "__NSConcreteStackBlock" {
@@ -878,7 +935,7 @@ impl Dyld {
                 //
                 // The relocation addend (usually +8) is applied below, so we
                 // return the vtable base here.
-                let target = link_cxxabi_vtable(name, &mut cxxabi_vtable_addrs, mem);
+                let target = link_cxxabi_vtable(self, name, &mut cxxabi_vtable_addrs, mem);
                 let rtti_index = match name.as_str() {
                     "__ZTVN10__cxxabiv117__class_type_infoE" => Some(0usize),
                     "__ZTVN10__cxxabiv120__si_class_type_infoE" => Some(1),
@@ -898,9 +955,7 @@ impl Dyld {
                 // tells it "no handler here, keep going". touchHLE never
                 // actually invokes the unwinder, but other code may store
                 // this pointer in an LSDA and read it back.
-                let fn_ptr: MutPtr<u32> = mem.alloc(8).cast();
-                mem.write(fn_ptr + 0, encode_a32_ret());
-                mem.write(fn_ptr + 1, encode_a32_trap());
+                let fn_ptr = self.alloc_a32_ret_stub(mem);
                 log_dbg!("Stubbed ___gxx_personality_sj0 -> {:#x}", fn_ptr.to_bits());
                 fn_ptr.cast().cast_const()
             } else if name == "_objc_msgSendSuper" || name == "_objc_msgSendSuper_stret" {
@@ -944,9 +999,7 @@ impl Dyld {
                     trampoline_ptr
                 } else {
                     // Fallback: a BX LR stub that returns 0
-                    let fn_ptr: MutPtr<u32> = mem.alloc(8).cast();
-                    mem.write(fn_ptr + 0, encode_a32_ret());
-                    mem.write(fn_ptr + 1, encode_a32_trap());
+                    let fn_ptr = self.alloc_a32_ret_stub(mem);
                     fn_ptr.cast().cast_const()
                 }
             } else if name == "__ZTId"
@@ -977,7 +1030,7 @@ impl Dyld {
                 // The name string is never actually used for comparison (RTTI
                 // compares by pointer identity on most embedded platforms), but
                 // providing a non-NULL value prevents crashes in debuggers.
-                let ti = link_cxxabi_typeinfo(name, &mut cxxabi_vtable_addrs, mem);
+                let ti = link_cxxabi_typeinfo(self, name, &mut cxxabi_vtable_addrs, mem);
                 log_dbg!("Stubbed C++ typeinfo {} at {:#x}", name, ti.to_bits());
                 ti
             } else if name == "___objc_personality_v0" {
@@ -988,9 +1041,7 @@ impl Dyld {
                 // pointer to this symbol directly into its __DATA section
                 // via an external relocation (rather than through the
                 // __nl_symbol_ptr table).
-                let fn_ptr: MutPtr<u32> = mem.alloc(8).cast();
-                mem.write(fn_ptr + 0, encode_a32_ret());
-                mem.write(fn_ptr + 1, encode_a32_trap());
+                let fn_ptr = self.alloc_a32_ret_stub(mem);
                 log_dbg!("Stubbed ___objc_personality_v0 -> {:#x}", fn_ptr.to_bits());
                 fn_ptr.cast().cast_const()
             } else if name == "___cxa_terminate_handler"
@@ -1235,9 +1286,7 @@ impl Dyld {
                 // Minimal ARM32 function: BX LR (returns 0 in R0).
                 // Returning _URC_NO_REASON (0) for every frame tells
                 // the unwinder "no handler here, keep searching".
-                let fn_ptr: MutPtr<u32> = mem.alloc(8).cast();
-                mem.write(fn_ptr + 0, encode_a32_ret());
-                mem.write(fn_ptr + 1, encode_a32_trap());
+                let fn_ptr = self.alloc_a32_ret_stub(mem);
                 mem.write(ptr_ptr, fn_ptr.cast().cast_const());
                 log_dbg!("Stubbed ___objc_personality_v0 -> {:#x}", fn_ptr.to_bits());
                 continue;
@@ -1254,9 +1303,7 @@ impl Dyld {
             }
 
             if symbol == "___gxx_personality_sj0" {
-                let fn_ptr: MutPtr<u32> = mem.alloc(8).cast();
-                mem.write(fn_ptr + 0, encode_a32_ret());
-                mem.write(fn_ptr + 1, encode_a32_trap());
+                let fn_ptr = self.alloc_a32_ret_stub(mem);
                 mem.write(ptr_ptr, fn_ptr.cast().cast_const());
                 log_dbg!("Stubbed ___gxx_personality_sj0 -> {:#x}", fn_ptr.to_bits());
                 continue;
@@ -1341,7 +1388,7 @@ impl Dyld {
                 || symbol == "__ZTVN10__cxxabiv117__pbase_type_infoE"
                 || symbol == "__ZTVN10__cxxabiv129__pointer_to_member_type_infoE"
             {
-                let target = link_cxxabi_vtable(symbol, &mut cxxabi_vtable_addrs, mem);
+                let target = link_cxxabi_vtable(self, symbol, &mut cxxabi_vtable_addrs, mem);
                 // A non-lazy symbol pointer holds the plain address of the
                 // named symbol (no addend), so it resolves to the vtable base.
                 mem.write(ptr_ptr, target);
@@ -1373,7 +1420,7 @@ impl Dyld {
                 || symbol == "__ZTIPv"
                 || symbol == "__ZTIPKv"
             {
-                let ti = link_cxxabi_typeinfo(symbol, &mut cxxabi_vtable_addrs, mem);
+                let ti = link_cxxabi_typeinfo(self, symbol, &mut cxxabi_vtable_addrs, mem);
                 mem.write(ptr_ptr, ti);
                 log_dbg!("Stubbed C++ typeinfo {} at {:#x}", symbol, ti.to_bits());
                 continue;
@@ -1560,6 +1607,8 @@ impl Dyld {
                 info.entry_size,
                 pic_offset,
             );
+            #[cfg(feature = "cpu-aot-strict")]
+            self.note_restored_aot_stub(mem, svc_pc, la_symbol_ptr.to_bits(), info.entry_size);
             log_dbg!(
                 "Linked host function {} at {:?}/{:?} to existing stub ({:?}).",
                 symbol,
@@ -1590,6 +1639,8 @@ impl Dyld {
                 self.linked_host_functions.push((host_symbol, f));
                 let stub_function_ptr: MutPtr<u32> = Ptr::from_bits(svc_pc);
                 mem.write(stub_function_ptr, encode_a32_svc(svc));
+                #[cfg(feature = "cpu-aot-strict")]
+                self.note_aot_service(svc_pc, svc);
                 if info.entry_size != 4 {
                     assert!(mem.read(stub_function_ptr + 1) == encode_a32_ret());
                 }
@@ -1615,6 +1666,8 @@ impl Dyld {
             if let Some(&addr) = dylib.exported_symbols.get(symbol) {
                 let (stub_function_ptr, la_symbol_ptr) =
                     link_by_restoring_stub(mem, cpu, addr, svc_pc, info.entry_size, pic_offset);
+                #[cfg(feature = "cpu-aot-strict")]
+                self.note_restored_aot_stub(mem, svc_pc, la_symbol_ptr.to_bits(), info.entry_size);
                 log_dbg!(
                     "Linked {} at {:?}/{:?} to {:#x} from {}",
                     symbol,
@@ -1641,6 +1694,8 @@ impl Dyld {
             // Rewrite stub function to call this host function
             let stub_function_ptr: MutPtr<u32> = Ptr::from_bits(svc_pc);
             mem.write(stub_function_ptr, encode_a32_svc(svc));
+            #[cfg(feature = "cpu-aot-strict")]
+            self.note_aot_service(svc_pc, svc);
             if info.entry_size != 4 {
                 assert!(mem.read(stub_function_ptr + 1) == encode_a32_ret());
             }
@@ -1681,6 +1736,8 @@ impl Dyld {
         // Rewrite the stub function to trap into our SVC handler.
         let stub_function_ptr: MutPtr<u32> = Ptr::from_bits(svc_pc);
         mem.write(stub_function_ptr, encode_a32_svc(svc));
+        #[cfg(feature = "cpu-aot-strict")]
+        self.note_aot_service(svc_pc, svc);
         if info.entry_size != 4 {
             assert!(mem.read(stub_function_ptr + 1) == encode_a32_ret());
         }
@@ -1756,6 +1813,11 @@ impl Dyld {
         let function_ptr: MutPtr<u32> = function_ptr.cast();
         mem.write(function_ptr + 0, encode_a32_svc(svc));
         mem.write(function_ptr + 1, encode_a32_ret());
+        #[cfg(feature = "cpu-aot-strict")]
+        {
+            self.note_aot_service(function_ptr.to_bits(), svc);
+            self.aot_thunks.insert((function_ptr + 1).to_bits(), (encode_a32_ret(), HostThunk::Return));
+        }
         GuestFunction::from_addr_with_thumb_bit(function_ptr.to_bits())
     }
 }

@@ -65,6 +65,9 @@ pub struct MachO {
     /// Base address of the __TEXT segment (where the mach_header lives in
     /// memory). Used by `_dyld_get_image_header`.
     pub text_base: u32,
+    /// Exact original bytes of the Mach-O slice selected by the loader.
+    #[cfg(feature = "cpu-aot-strict")]
+    pub selected_slice_sha256: [u8; 32],
 }
 
 #[derive(Debug)]
@@ -893,6 +896,11 @@ impl MachO {
             entry_point_is_lc_main,
             last_segment_end,
             text_base: text_segment_base.unwrap_or(first_segment_base.unwrap_or(0)),
+            #[cfg(feature = "cpu-aot-strict")]
+            selected_slice_sha256: {
+                use sha2::{Digest, Sha256};
+                Sha256::digest(bytes).into()
+            },
         })
     }
 

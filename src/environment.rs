@@ -603,6 +603,17 @@ impl Environment {
         let mut bins = dylibs;
         bins.insert(0, executable);
 
+        #[cfg(feature = "cpu-aot-strict")]
+        {
+            if bundle.bundle_identifier() != "com.ea.deadspace.bv" || bundle.bundle_version() != "1.3.34" {
+                return Err("Strict AOT requires the pinned original Dead Space 1.3.34 bundle".to_owned());
+            }
+            cpu::Cpu::validate_aot_image(&bins[0].selected_slice_sha256, bins[0].text_base)?;
+            cpu::Cpu::validate_aot_dependencies(&bins[1..])?;
+            crate::ds_startup_report::aot_image_verified();
+            log!("[DSAOT] matched selected 1.3.34 ARM slice and linked dependency images; strict=true interpreter_fallback=false");
+        }
+
         // This runs before CPU/JIT creation and changes only the loaded copy.
         // The ending swaps in Carrie's head but the phone cleanup leaves the
         // helmet's separate nodim_eyes submesh visible across her face.
@@ -653,6 +664,15 @@ impl Environment {
             true => Some(&mut mem),
             false => None,
         });
+
+        #[cfg(feature = "cpu-aot-strict")]
+        let cpu = {
+            let mut cpu = cpu;
+            if mem.read(mem::ConstPtr::<u32>::from_bits(ds_carrie_patch::PATCH)) == ds_carrie_patch::ARM_NOP {
+                cpu.note_host_arm_patch(ds_carrie_patch::PATCH, ds_carrie_patch::ARM_NOP);
+            }
+            cpu
+        };
 
         let main_thread_init_routine = Coroutine::new(move |yielder, mut env: Environment| {
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1529,11 +1549,11 @@ impl Environment {
         crate::ds_game_clock::prime(&mut self);
         #[cfg(target_os = "ios")]
         crate::ds_shader_projection::prime(&mut self);
-        #[cfg(any(target_os = "android", all(target_os = "ios", feature = "ios-perf-3x")))]
+        #[cfg(all(not(feature = "cpu-aot-strict"), any(target_os = "android", all(target_os = "ios", feature = "ios-perf-3x"))))]
         crate::ds_skin_math::prime(&mut self);
-        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x", not(feature = "cpu-aot-strict")))]
         crate::ds_signal_filter::prime(&mut self);
-        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x", not(feature = "cpu-aot-strict")))]
         crate::ds_pcm16_convert::prime(&mut self);
         #[cfg(target_os = "android")]
         crate::ds_native_math_profile::prime(&mut self);
@@ -1768,6 +1788,27 @@ impl Environment {
     /// connected. Returns [true] if the CPU should step and then resume
     /// debugging, or [false] if it should resume normal execution.
     fn debug_cpu_error(&mut self, error: cpu::CpuError) {
+        #[cfg(feature = "cpu-aot-strict")]
+        if let cpu::CpuError::AotStrictFault { pc, thumb, encoding, reason } = error {
+            let frame = crate::window::DS_FRAME_COUNTER.load(std::sync::atomic::Ordering::Relaxed);
+            let scene = if frame == 0 { "pre-present" } else { "guest-presented" };
+            let thread = self.current_thread;
+            let lr = self.cpu.regs()[cpu::Cpu::LR];
+            let cpsr = self.cpu.cpsr();
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            let chapter = crate::ds_chapter_overlay::current_chapter(self);
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            let chapter: Option<u8> = None;
+            crate::ds_startup_report::aot_fault(serde_json::json!({
+                "pc": pc, "thumb": thumb, "encoding": encoding, "reason": reason,
+                "thread": thread, "frame": frame, "scene": scene, "chapter": chapter,
+                "lr": lr, "cpsr": cpsr,
+            }));
+            log_no_panic!(
+                "[DSAOT] stop scene={scene} chapter={chapter:?} frame={frame} thread={thread} pc={pc:#010x} thumb={thumb} encoding={encoding:#010x?} lr={lr:#010x} cpsr={cpsr:#010x} reason={reason}"
+            );
+            panic!("Strict AOT stopped at {pc:#010x}: {reason}");
+        }
         let instruction_len = if (self.cpu.cpsr() & cpu::Cpu::CPSR_THUMB) != 0 {
             2
         } else {
@@ -2316,6 +2357,13 @@ impl Environment {
                 .is_none_or(|remaining_ticks| remaining_ticks > 0)
             {
                 let profile_start = crate::ds_execution_profile::begin();
+                #[cfg(feature = "cpu-aot-strict")]
+                let state = self.cpu.run_or_step_linked(
+                    &mut self.mem,
+                    self.remaining_ticks.as_mut(),
+                    &self.dyld,
+                );
+                #[cfg(not(feature = "cpu-aot-strict"))]
                 let state = self
                     .cpu
                     .run_or_step(&mut self.mem, self.remaining_ticks.as_mut());

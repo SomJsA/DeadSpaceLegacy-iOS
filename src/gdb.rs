@@ -156,6 +156,8 @@ impl GdbServer {
             // normal Arm code, and the BKPT instruction in Thumb code.
             // It apparently expects SIGTRAP instead of SIGILL even in the
             // former case.
+            #[cfg(feature = "cpu-aot-strict")]
+            Some(CpuError::AotStrictFault { .. }) => self.send_packet("S04"),
             Some(CpuError::UnsupportedInstruction { .. })
             | Some(CpuError::UndefinedInstruction)
             | Some(CpuError::UnpredictableInstruction)
