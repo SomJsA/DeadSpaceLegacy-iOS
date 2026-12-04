@@ -639,6 +639,8 @@ static bool copyback_renderbuffer(GLuint source, GLuint destination,
             glUniform1i(glGetUniformLocation(program, "color"), 0);
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, source);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
             glBindBuffer(GL_ARRAY_BUFFER, vbo);
             glBufferData(GL_ARRAY_BUFFER, sizeof(positions), positions, GL_STATIC_DRAW);
             glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, NULL);
@@ -841,6 +843,18 @@ static bool renderbuffer_dimensions(GLsizei width, GLsizei height) {
     return w == width && h == height;
 }
 
+static bool direct_storage_compatible(GLuint color, GLuint depth, GLsizei width, GLsizei height,
+                                      DrawableBindings bindings, AttachmentProof *proof) {
+    glBindRenderbuffer(GL_RENDERBUFFER, color);
+    glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_INTERNAL_FORMAT, &proof->color_format);
+    bool color_size = renderbuffer_dimensions(width, height);
+    glBindRenderbuffer(GL_RENDERBUFFER, depth);
+    glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_DEPTH_SIZE, &proof->depth_bits);
+    bool depth_size = renderbuffer_dimensions(width, height);
+    glBindRenderbuffer(GL_RENDERBUFFER, (GLuint)bindings.renderbuffer);
+    return color_size && depth_size && proof->color_format == GL_RGBA8_OES && proof->depth_bits == 24;
+}
+
 static bool direct_drawable_layout(GLuint color, GLsizei width, GLsizei height,
                                    DrawableBindings bindings, AttachmentProof *proof) {
     AttachmentIdentity depth = attachment_identity(GL_DEPTH_ATTACHMENT);
@@ -853,14 +867,7 @@ static bool direct_drawable_layout(GLuint color, GLsizei width, GLsizei height,
         return false;
 
     proof->depth_renderbuffer = (GLuint)depth.name;
-    glBindRenderbuffer(GL_RENDERBUFFER, color);
-    glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_INTERNAL_FORMAT, &proof->color_format);
-    bool color_size = renderbuffer_dimensions(width, height);
-    glBindRenderbuffer(GL_RENDERBUFFER, (GLuint)depth.name);
-    glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_DEPTH_SIZE, &proof->depth_bits);
-    bool depth_size = renderbuffer_dimensions(width, height);
-    glBindRenderbuffer(GL_RENDERBUFFER, (GLuint)bindings.renderbuffer);
-    return color_size && depth_size && proof->color_format == GL_RGBA8_OES && proof->depth_bits == 24;
+    return direct_storage_compatible(color, proof->depth_renderbuffer, width, height, bindings, proof);
 }
 
 // An idle attachment transaction. No guest draw or GPU copy is issued until
@@ -934,4 +941,188 @@ void touchhle_ios_surface_attachment_probe(GLuint framebuffer, GLuint color,
     } else {
         proof->status = attached_complete ? PROBE_OK : PROBE_FRAMEBUFFER;
     }
+}
+
+enum {
+    // A foreground retry is required before the caller may issue any more GL.
+    DS_DIRECT_DEFERRED = 0xD503,
+    DS_DIRECT_BUSY = 0xD504,
+};
+
+// Only the UI thread owns this one-frame transaction. A successful begin
+// consumes the guest's first full clear. End must precede any possible alias,
+// storage, read/draw binding or EAGL current-context change.
+typedef struct {
+    EAGLContext *producer;
+    EAGLContext *restorer;
+    SDL_Window *window;
+    CVPixelBufferRef pixels;
+    CVOpenGLESTextureRef texture_ref;
+    GLuint framebuffer;
+    GLuint color;
+    GLuint depth;
+    GLuint texture;
+    GLsizei width;
+    GLsizei height;
+    uint64_t generation;
+    uint64_t frame;
+    bool separate_read;
+} DirectFrame;
+
+static DirectFrame direct_frame;
+
+static uint32_t direct_fail_closed(void) {
+    // Keep the attachment and its storage alive. It may be the only complete
+    // copy of the frame, and showing the old renderbuffer would be incorrect.
+    gl_context_untrusted = true;
+    return DS_CONTEXT_UNTRUSTED;
+}
+
+static bool direct_bindings_match(EAGLContext *context, SDL_Window *window,
+                                   DrawableBindings expected) {
+    return prior_context_matches(context, window) &&
+        same_drawable_bindings(expected, drawable_bindings(expected.separate_read));
+}
+
+static bool restore_direct_color(GLuint color, GLuint depth, EAGLContext *context,
+                                 SDL_Window *window, DrawableBindings bindings) {
+    if (!direct_bindings_match(context, window, bindings))
+        return false;
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, color);
+    return glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE &&
+        attachment_matches(GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, color) &&
+        attachment_matches(GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth) &&
+        direct_bindings_match(context, window, bindings);
+}
+
+uint32_t touchhle_ios_surface_direct_frame_begin(void *ptr, GLuint framebuffer, GLuint color,
+                                                 GLsizei width, GLsizei height, uint64_t generation,
+                                                 uint64_t frame, GLbitfield clear_mask) {
+    if (!touchhle_ios_surface_async_foreground())
+        return PROBE_WRONG_SOURCE_CONTEXT;
+    if (gl_context_untrusted)
+        return DS_CONTEXT_UNTRUSTED;
+    if (direct_frame.producer)
+        return DS_DIRECT_BUSY;
+    EAGLContext *producer = EAGLContext.currentContext;
+    SDL_Window *window = SDL_GL_GetCurrentWindow();
+    GLbitfield valid_mask = GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT;
+    if (!producer || producer.API != kEAGLRenderingAPIOpenGLES2 || !window ||
+        !prior_context_matches(producer, window) || !framebuffer || !color ||
+        width != 960 || height != 1440 || !generation || !frame ||
+        !(clear_mask & GL_COLOR_BUFFER_BIT) || (clear_mask & ~valid_mask))
+        return PROBE_WRONG_SOURCE_CONTEXT;
+    PresentSurface *surface = ptr;
+    // This first version accepts only an unpublished slot. No GLES1 timer
+    // can still be sampling from it when the producer takes ownership.
+    if (!surface || surface->producer.texture || surface->consumer.texture ||
+        CVPixelBufferGetWidth(surface->pixels) != (size_t)width ||
+        CVPixelBufferGetHeight(surface->pixels) != (size_t)height)
+        return PROBE_TEXTURE;
+
+    const char *extensions = (const char *)glGetString(GL_EXTENSIONS);
+    DrawableBindings before = drawable_bindings(has_extension(extensions, "GL_APPLE_framebuffer_multisample"));
+    if (before.framebuffer != (GLint)framebuffer || before.read_framebuffer != (GLint)framebuffer ||
+        glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+        return PROBE_FRAMEBUFFER;
+    AttachmentProof proof = {0};
+    bool compatible = direct_drawable_layout(color, width, height, before, &proof);
+    if (!direct_bindings_match(producer, window, before))
+        return direct_fail_closed();
+    if (!compatible)
+        return PROBE_DEPTH;
+    EAGLContext *restorer = [[EAGLContext alloc] initWithAPI:kEAGLRenderingAPIOpenGLES2
+                                                sharegroup:producer.sharegroup];
+    if (!direct_bindings_match(producer, window, before)) {
+        [restorer release];
+        return direct_fail_closed();
+    }
+    if (!restorer)
+        return PROBE_CONTEXT;
+
+    int32_t texture_status = 0;
+    GLuint texture = touchhle_ios_surface_texture(surface, true, &texture_status);
+    if (!direct_bindings_match(producer, window, before)) {
+        [restorer release];
+        return direct_fail_closed();
+    }
+    if (!texture) {
+        [restorer release];
+        return PROBE_TEXTURE;
+    }
+
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE ||
+        !attachment_matches(GL_COLOR_ATTACHMENT0, GL_TEXTURE, texture) ||
+        !attachment_matches(GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, proof.depth_renderbuffer)) {
+        // We have not drawn, so the original contents are still authoritative.
+        bool restored = restore_direct_color(color, proof.depth_renderbuffer, producer, window, before);
+        [restorer release];
+        return restored ? PROBE_FRAMEBUFFER : direct_fail_closed();
+    }
+    if (!direct_bindings_match(producer, window, before)) {
+        [restorer release];
+        return direct_fail_closed();
+    }
+
+    direct_frame = (DirectFrame){
+        .producer = [producer retain], .restorer = restorer, .window = window,
+        .pixels = CVPixelBufferRetain(surface->pixels),
+        .texture_ref = (CVOpenGLESTextureRef)CFRetain(surface->producer.texture),
+        .framebuffer = framebuffer, .color = color, .depth = proof.depth_renderbuffer,
+        .texture = texture, .width = width, .height = height,
+        .generation = generation, .frame = frame, .separate_read = before.separate_read,
+    };
+    // Deliver exactly the guest operation while the temporary color attachment
+    // is installed. This also establishes its contents before returning.
+    glClear(clear_mask);
+    return PROBE_OK;
+}
+
+uint32_t touchhle_ios_surface_direct_frame_finish(uint64_t generation, uint64_t frame,
+                                                  CopybackProof *proof) {
+    *proof = (CopybackProof){0};
+    if (gl_context_untrusted)
+        return DS_CONTEXT_UNTRUSTED;
+    if (!touchhle_ios_surface_async_foreground())
+        return DS_DIRECT_DEFERRED;
+    if (!direct_frame.producer)
+        return PROBE_WRONG_SOURCE_CONTEXT;
+    DirectFrame *active = &direct_frame;
+    if (active->generation != generation || active->frame != frame ||
+        !prior_context_matches(active->producer, active->window))
+        return direct_fail_closed();
+    DrawableBindings before = drawable_bindings(active->separate_read);
+    if (before.framebuffer != (GLint)active->framebuffer ||
+        before.read_framebuffer != (GLint)active->framebuffer ||
+        !attachment_matches(GL_COLOR_ATTACHMENT0, GL_TEXTURE, active->texture) ||
+        !attachment_matches(GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, active->depth))
+        return direct_fail_closed();
+    proof->source_fbo = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    AttachmentProof layout = {0};
+    if (proof->source_fbo != GL_FRAMEBUFFER_COMPLETE ||
+        !direct_storage_compatible(active->color, active->depth, active->width, active->height,
+                                   before, &layout) ||
+        !direct_bindings_match(active->producer, active->window, before))
+        return direct_fail_closed();
+
+    glFinish();
+    EAGLContext *previous = nil;
+    if (!enter_context(active->restorer, &previous))
+        return direct_fail_closed();
+    bool copied = copyback_renderbuffer(active->texture, active->color, active->width,
+                                       active->height, proof);
+    copyback_restore_scope(active->restorer, previous, proof);
+    proof->prior_context_verified = direct_bindings_match(active->producer, active->window, before);
+    if (!copied || !proof->prior_context_verified ||
+        !restore_direct_color(active->color, active->depth, active->producer, active->window, before))
+        return direct_fail_closed();
+
+    [active->restorer release];
+    [active->producer release];
+    CFRelease(active->texture_ref);
+    CVPixelBufferRelease(active->pixels);
+    direct_frame = (DirectFrame){0};
+    proof->status = PROBE_OK;
+    return PROBE_OK;
 }
