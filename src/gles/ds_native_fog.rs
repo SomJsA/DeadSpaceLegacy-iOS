@@ -3,7 +3,9 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
-//! Keep the accepted Android/PC handling of the verified linear fog fragment.
+//! Keep the accepted Android/PC handling of the verified linear fog function.
+//! The 1.3.34 iPhone renderer can evaluate it per vertex and hand the result
+//! to the pixel shader, which adds the fog RGB and multiplies by its alpha.
 
 const ORIGINAL: &str = "uniform highp vec2 g_Fog;\n\
 uniform highp vec3 g_FogColour;\n\
@@ -30,7 +32,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_verified_linear_fragment_is_patched() {
+    fn only_the_verified_linear_fog_function_is_patched() {
         assert!(patch("void main() {}").is_none());
         assert!(patch(&ORIGINAL.replace("highp vec2", "mediump vec2")).is_none());
         let source = format!("// prefix\n{ORIGINAL}// suffix");
@@ -39,5 +41,16 @@ mod tests {
         assert!(patched.contains("g_Fog.y <= 0.0"));
         assert!(patched.contains("clamp((g_Fog.y - z) * g_Fog.x, 0.0, 1.0)"));
         assert!(patch(&patched).is_none());
+    }
+
+    #[test]
+    fn verified_iphone_vertex_shader_keeps_its_fog_varying() {
+        let vertex = format!(
+            "{ORIGINAL}varying lowp vec4 v_VertexFogColor;\n\
+             void main() {{ v_VertexFogColor = Fog(gl_Position.w); }}\n"
+        );
+        let corrected = patch(&vertex).unwrap();
+        assert!(corrected.contains("if (g_Fog.y <= 0.0) return vec4(0.0, 0.0, 0.0, 1.0);"));
+        assert!(corrected.ends_with("void main() { v_VertexFogColor = Fog(gl_Position.w); }\n"));
     }
 }

@@ -1274,11 +1274,18 @@ impl GLES for GLES2Native<'_> {
                 || joined.contains("texture2DProjLodEXT")
                 || joined.contains("textureCubeLodEXT"));
         #[cfg(target_os = "ios")]
-        let fog_patched = if shader_type as GLenum == gles2::FRAGMENT_SHADER
+        let fog_patched = if matches!(
+            shader_type as GLenum,
+            gles2::VERTEX_SHADER | gles2::FRAGMENT_SHADER
+        )
             && std::env::var("TOUCHHLE_DS_ES2_FOG_FIX").as_deref() == Ok("1")
         {
             super::ds_native_fog::patch(&joined).map(|corrected| {
-                log_once!("[DSes2-fog] verified fragment shader: disabled zero fog range guarded");
+                if shader_type as GLenum == gles2::VERTEX_SHADER {
+                    log_once!("[DSes2-fog] verified vertex shader: disabled zero fog range guarded");
+                } else {
+                    log_once!("[DSes2-fog] verified fragment shader: disabled zero fog range guarded");
+                }
                 corrected
             })
         } else {
