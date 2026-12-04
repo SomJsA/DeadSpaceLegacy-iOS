@@ -109,6 +109,12 @@ unsafe extern "C" fn run_core(_: i32, _: *mut *mut c_char) -> i32 {
         }
         touchHLE::configure_ios_text();
         args.push("--gles1=gles1_native".to_owned());
+        #[cfg(feature = "ios-perf-3x")]
+        {
+            args.push("--scale-hack=3".to_owned());
+            // Keep the presentation viewport independent of the renderbuffer size.
+            std::env::set_var("TOUCHHLE_DS_PRESENT_SCALE", "1");
+        }
         if let Some(argument) = touchHLE::current_ios_fps_limit_argument() {
             eprintln!("[IOSHost] applying system settings preference {argument}");
             args.push(argument.to_owned());

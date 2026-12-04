@@ -118,11 +118,12 @@ def bundle_metadata(simulator=False, device_family='ipad'):
     return info, ipa_name
 
 
-def package(root, binary, simulator=False, *, device_family='ipad', performance=False):
+def package(root, binary, simulator=False, *, device_family='ipad', performance=False, performance_scale=1):
     info, ipa_name = bundle_metadata(simulator, device_family)
     if performance:
-        info['CFBundleDisplayName'] = 'DSL Performance'
+        info['CFBundleDisplayName'] = 'DSL Performance 3×' if performance_scale == 3 else 'DSL Performance'
         info['DSLPerformanceCapture'] = True
+        info['DSLInternalScale'] = performance_scale
     root = Path(root)
     out = output_directory(root, device_family)
     kind = 'simulator' if simulator else 'device'
@@ -159,6 +160,7 @@ def package(root, binary, simulator=False, *, device_family='ipad', performance=
             assert archive.read(payload_prefix + SETTINGS_PLIST) == settings.read_bytes()
     manifest={'version':VERSION,'build':BUILD,'bundle_id':BUNDLE_ID,'device_family':info['UIDeviceFamily'],
               'package_target':device_family,'performance_capture':performance,
+              'performance_internal_scale':performance_scale if performance else None,
               'host_settings':SETTINGS_PLIST,
               'minimum_os_version':'15.0','developer_signed':False,'requires_local_signing':not simulator,
               'provisioning_profile':False,'entitlements':{},'jit':False,'wx_segments':False,

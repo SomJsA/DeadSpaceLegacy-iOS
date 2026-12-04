@@ -30,6 +30,7 @@ default = ["static", "cpu-dynarmic"]
 cpu-dynarmic = ["dep:touchHLE_dynarmic_wrapper"]
 cpu-interpreter = ["dep:touchHLE_arm_interpreter"]
 ios-perf-capture = []
+ios-perf-3x = ["ios-perf-capture"]
 static = [
     "sdl2/bundled",
     "sdl2/static-link",

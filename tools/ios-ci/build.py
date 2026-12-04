@@ -16,6 +16,7 @@ SIMULATOR_TARGET = ('aarch64-apple-ios-sim', 'iphonesimulator')
 HOST_TARGETS = {
     'device-host': (DEVICE_TARGET,),
     'device-perf': (DEVICE_TARGET,),
+    'device-perf-3x': (DEVICE_TARGET,),
     'integrated': (DEVICE_TARGET, SIMULATOR_TARGET),
     'simulator': (SIMULATOR_TARGET,),
 }
@@ -86,9 +87,12 @@ if args.stage in HOST_TARGETS:
         compilerxx=subprocess.check_output(['xcrun','--sdk',sdk_name,'--find','clang++'],text=True).strip()
         key=target.replace('-','_')
         active['CC_'+key]=compiler;active['CXX_'+key]=compilerxx
-        performance = args.stage == 'device-perf'
+        performance = args.stage in ('device-perf', 'device-perf-3x')
+        performance_scale = 3 if args.stage == 'device-perf-3x' else 1
         profile = 'ios-performance' if performance else 'ios-integration'
-        features = 'static,cpu-interpreter,ios-perf-capture' if performance else 'static,cpu-interpreter'
+        features = 'static,cpu-interpreter'
+        if performance:
+            features += ',ios-perf-3x' if performance_scale == 3 else ',ios-perf-capture'
         run(['cargo','build','--locked','--bin','touchHLE','--profile',profile,'--target',target,
              '--no-default-features','--features',features],target+'-full-host',active)
         binary = ROOT / 'apple-target' / target / profile / 'touchHLE'
@@ -107,6 +111,7 @@ if args.stage in HOST_TARGETS:
             target.endswith('-sim'),
             device_family=args.device_family,
             performance=performance,
+            performance_scale=performance_scale,
         )
         if target.endswith('-sim'):
             try:

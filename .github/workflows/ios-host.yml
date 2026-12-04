@@ -13,6 +13,7 @@
             "device-library",
             "device-host",
             "device-perf",
+            "device-perf-3x",
             "integrated",
             "simulator",
             "review-image",

@@ -545,6 +545,8 @@ pub const CLASSES: ClassExports = objc_classes! {
                 } else {
                     let mut renderbuffer: gles11::types::GLint = 0;
                     unsafe { gles.GetIntegerv(gles11::RENDERBUFFER_BINDING_OES, &mut renderbuffer); }
+                    #[cfg(feature = "ios-perf-capture")]
+                    log!("[IOSPerf] allocated_eagl_drawable={}x{}", width, height);
                     if crate::ds_startup_report::enabled() {
                         let description = unsafe { gles.driver_description() };
                         crate::ds_startup_report::renderer(&description, width as u32, height as u32);

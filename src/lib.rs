@@ -620,14 +620,35 @@ pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
 
     #[cfg(all(target_os = "ios", feature = "ios-perf-capture"))]
     log!(
-        "[IOSPerf] effective_fps_limit={:?} force_composition={} fast_present={} texture_override={} screen_scale={:?} msaa_requested={:?}",
+        "[IOSPerf] effective_fps_limit={:?} internal_scale={} force_composition={} fast_present={} texture_override={} screen_scale={:?} msaa_requested={:?}",
         options.fps_limit,
+        options.scale_hack,
         options.force_composition,
         options.fast_present,
         std::env::var_os("TOUCHHLE_DS_TEX_OVERRIDE").is_some(),
         std::env::var_os("TOUCHHLE_DS_SCREEN_SCALE"),
         std::env::var_os("TOUCHHLE_DS_MSAA"),
     );
+
+    #[cfg(all(target_os = "ios", feature = "ios-perf-capture"))]
+    for key in [
+        "TOUCHHLE_DS_NATIVE_EFFECTS",
+        "TOUCHHLE_DS_NATIVE_DEPTH24",
+        "TOUCHHLE_DS_DEPTH_LEQUAL_HASH",
+        "TOUCHHLE_DS_DEPTH_LEQUAL_NOWRITE",
+        "TOUCHHLE_DS_NO_FOG",
+        "TOUCHHLE_DS_NO_FOG_ORTHO",
+        "TOUCHHLE_DS_NO_FOG_HASH",
+        "TOUCHHLE_DS_OPENING_FOG_FIX",
+        "TOUCHHLE_DS_CPU_ALPHA_MIPS_HASH",
+        "TOUCHHLE_DS_PVRTC_AMBIENT_DIM",
+        "TOUCHHLE_DS_ALPHA_AS_WHITE",
+        "TOUCHHLE_DS_GPU_PRESENT_COPY",
+        "TOUCHHLE_DS_PRESENT_SCALE",
+        "TOUCHHLE_DS_FPS_CAP",
+    ] {
+        log!("[IOSPerf] {key}={:?}", std::env::var_os(key));
+    }
 
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         Environment::new(bundle, fs, options.clone(), app_args.unwrap_or_default())

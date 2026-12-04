@@ -200,7 +200,9 @@ fn refresh(
         }
         None => "Import an original 1.3.34 IPA or vandal.marker.".to_owned(),
     };
-    let title = if cfg!(feature = "ios-perf-capture") {
+    let title = if cfg!(feature = "ios-perf-3x") {
+        "DSL Performance · 3× Internal"
+    } else if cfg!(feature = "ios-perf-capture") {
         "DSL Performance Capture"
     } else {
         "Dead Space No-JIT Host 0.4.2"
