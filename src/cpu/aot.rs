@@ -3,10 +3,12 @@
 
 use super::{Cpu, CpuError, CpuState};
 use crate::mem::{ConstVoidPtr, Mem, Ptr};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::ffi::c_void;
+use std::ops::Bound::{Excluded, Unbounded};
 
 const ABI_VERSION: u32 = 1;
+const BLOCK_ABI_VERSION: u32 = 2;
 const CONTINUE: u32 = 0;
 const SVC: u32 = 1;
 const MEMORY_FAULT: u32 = 2;
@@ -47,6 +49,7 @@ struct Frame {
     ticks_left: u64,
     svc_number: u32,
     fault_encoding: u32,
+    stop_before_pc: u32,
 }
 
 type Dispatch = unsafe extern "C" fn(*mut Frame, u32) -> u32;
@@ -83,21 +86,23 @@ pub(crate) enum HostThunk {
     Corrupt(Option<u32>),
 }
 
+fn linked_abi_version() -> u32 {
+    #[cfg(not(test))]
+    return unsafe { ds_aot_abi_version() };
+    #[cfg(test)]
+    ABI_VERSION
+}
+
 pub(super) fn validate_image(loaded_sha: &[u8; 32], loaded_base: u32) -> Result<(), String> {
     #[cfg(not(test))]
-    let (version, compiled_sha, linked_base) = unsafe {
-        (
-            ds_aot_abi_version(),
-            ds_aot_guest_sha256(),
-            ds_aot_guest_image_base(),
-        )
-    };
+    let (compiled_sha, linked_base) = unsafe { (ds_aot_guest_sha256(), ds_aot_guest_image_base()) };
     #[cfg(test)]
     static TEST_SHA: [u8; 32] = [0x33; 32];
     #[cfg(test)]
-    let (version, compiled_sha, linked_base) = (ABI_VERSION, TEST_SHA.as_ptr(), 0x1000);
+    let (compiled_sha, linked_base) = (TEST_SHA.as_ptr(), 0x1000);
 
-    if version != ABI_VERSION || compiled_sha.is_null() {
+    let version = linked_abi_version();
+    if !matches!(version, ABI_VERSION | BLOCK_ABI_VERSION) || compiled_sha.is_null() {
         return Err(format!(
             "Strict AOT artifact has incompatible ABI {version}"
         ));
@@ -160,9 +165,10 @@ pub(super) fn validate_dependency_images(
 
 pub(super) struct AotCpu {
     pub context: AotContext,
+    abi_version: u32,
     /// Host compatibility hooks write only a few verified ARM instructions.
     /// Static dispatch never consults unregistered guest instructions.
-    arm_patches: HashMap<u32, u32>,
+    arm_patches: BTreeMap<u32, u32>,
     reported_translation: bool,
 }
 
@@ -170,7 +176,8 @@ impl AotCpu {
     pub fn new() -> Self {
         Self {
             context: AotContext::new(),
-            arm_patches: HashMap::new(),
+            abi_version: linked_abi_version(),
+            arm_patches: BTreeMap::new(),
             reported_translation: false,
         }
     }
@@ -193,13 +200,14 @@ impl AotCpu {
         mem: &mut Mem,
         ticks: Option<&mut u64>,
         host_thunk: impl Fn(&Mem, u32) -> Option<HostThunk>,
+        next_host_boundary: impl Fn(u32) -> Option<u32>,
     ) -> CpuState {
         #[cfg(not(test))]
         let dispatch = ds_aot_dispatch;
         #[cfg(test)]
         let dispatch = test_dispatch;
 
-        self.run_with(mem, ticks, host_thunk, dispatch)
+        self.run_with(mem, ticks, host_thunk, next_host_boundary, dispatch)
     }
 
     fn run_with(
@@ -207,6 +215,7 @@ impl AotCpu {
         mem: &mut Mem,
         ticks: Option<&mut u64>,
         host_thunk: impl Fn(&Mem, u32) -> Option<HostThunk>,
+        next_host_boundary: impl Fn(u32) -> Option<u32>,
         dispatch: Dispatch,
     ) -> CpuState {
         let budget = ticks.as_ref().map_or(1, |value| **value);
@@ -215,12 +224,13 @@ impl AotCpu {
             extregs: self.context.extregs,
             cpsr: self.context.cpsr,
             fpscr: self.context.fpscr,
-            memory: std::ptr::from_mut(mem).cast(),
+            memory: std::ptr::null_mut(),
             read: read_memory,
             write: write_memory,
             ticks_left: budget,
             svc_number: 0,
             fault_encoding: 0,
+            stop_before_pc: u32::MAX,
         };
 
         let result = loop {
@@ -256,9 +266,25 @@ impl AotCpu {
             let before = frame.ticks_left;
             frame.svc_number = 0;
             frame.fault_encoding = 0;
-            // SAFETY: this function is linked at build time. Callbacks borrow
-            // the guest memory only inside the synchronous native invocation.
+            if self.abi_version == BLOCK_ABI_VERSION {
+                // The next address is exclusive. Conservatively consider
+                // both ARM and Thumb boundaries when computing this limit.
+                let patch = self
+                    .arm_patches
+                    .range((Excluded(pc), Unbounded))
+                    .next()
+                    .map(|(&address, _)| address);
+                frame.stop_before_pc = patch
+                    .into_iter()
+                    .chain(next_host_boundary(pc))
+                    .min()
+                    .unwrap_or(u32::MAX);
+            }
+            // A fresh pointer borrow covers only the synchronous native call.
+            // The callbacks finish before the Rust dispatch loop reuses Mem.
+            frame.memory = std::ptr::from_mut(mem).cast();
             let status = unsafe { dispatch(&mut frame, key) };
+            frame.memory = std::ptr::null_mut();
             if frame.ticks_left > before {
                 frame.ticks_left = before;
                 break fault(pc, thumb, None, "native dispatch increased its tick budget");
@@ -517,7 +543,8 @@ mod tests {
             assert_eq!(std::mem::offset_of!(Frame, ticks_left), 352);
             assert_eq!(std::mem::offset_of!(Frame, svc_number), 360);
             assert_eq!(std::mem::offset_of!(Frame, fault_encoding), 364);
-            assert_eq!(std::mem::size_of::<Frame>(), 368);
+            assert_eq!(std::mem::offset_of!(Frame, stop_before_pc), 368);
+            assert_eq!(std::mem::size_of::<Frame>(), 376);
         }
     }
 
@@ -540,14 +567,17 @@ mod tests {
         };
         cpu.context.regs[Cpu::PC] = 0x2000;
         let mut first = 2;
-        assert_eq!(cpu.run(&mut mem, Some(&mut first), thunk), CpuState::Normal);
+        assert_eq!(
+            cpu.run(&mut mem, Some(&mut first), thunk, |_| None),
+            CpuState::Normal
+        );
         assert_eq!(first, 0);
         assert_eq!(cpu.context.regs[12], 0x2100);
         assert_eq!(cpu.context.regs[Cpu::PC], 0x2008);
-        assert_eq!(cpu.run(&mut mem, None, thunk), CpuState::Normal);
+        assert_eq!(cpu.run(&mut mem, None, thunk, |_| None), CpuState::Normal);
         assert_eq!(cpu.context.regs[Cpu::PC], 0x1004);
         assert_eq!(cpu.context.cpsr & Cpu::CPSR_THUMB, Cpu::CPSR_THUMB);
-        assert_eq!(cpu.run(&mut mem, None, thunk), CpuState::Normal);
+        assert_eq!(cpu.run(&mut mem, None, thunk, |_| None), CpuState::Normal);
         assert_eq!(cpu.context.regs[Cpu::PC], 0x1006);
     }
 
@@ -558,11 +588,11 @@ mod tests {
         let thunk = |_: &Mem, key| (key == 0x2001).then_some(HostThunk::BranchTo(0x1005));
         cpu.context.regs[Cpu::PC] = 0x2000;
         assert!(matches!(
-            cpu.run(&mut mem, None, thunk),
+            cpu.run(&mut mem, None, thunk, |_| None),
             CpuState::Error(CpuError::AotStrictFault { thumb: false, .. })
         ));
         cpu.context.cpsr |= Cpu::CPSR_THUMB;
-        assert_eq!(cpu.run(&mut mem, None, thunk), CpuState::Normal);
+        assert_eq!(cpu.run(&mut mem, None, thunk, |_| None), CpuState::Normal);
         assert_eq!(cpu.context.regs[Cpu::PC], 0x1004);
         assert_eq!(cpu.context.cpsr & Cpu::CPSR_THUMB, Cpu::CPSR_THUMB);
     }
@@ -574,7 +604,7 @@ mod tests {
         cpu.context.regs[Cpu::PC] = 0x2000;
         cpu.note_host_arm_patch(0x2000, ARM_BKPT);
         assert!(matches!(
-            cpu.run(&mut mem, None, |_, _| None),
+            cpu.run(&mut mem, None, |_, _| None, |_| None),
             CpuState::Error(CpuError::AotStrictFault {
                 pc: 0x2000,
                 reason: "host ARM patch differs",
@@ -584,7 +614,7 @@ mod tests {
         mem.bytes_at_mut(Ptr::from_bits(0x2000), 4)
             .copy_from_slice(&ARM_BKPT.to_le_bytes());
         assert_eq!(
-            cpu.run(&mut mem, None, |_, _| None),
+            cpu.run(&mut mem, None, |_, _| None, |_| None),
             CpuState::Error(CpuError::Breakpoint)
         );
         assert_eq!(cpu.context.regs[Cpu::PC], 0x2004);
@@ -602,10 +632,13 @@ mod tests {
         let mut cpu = AotCpu::new();
         let mut mem = Mem::new();
         cpu.context.regs[Cpu::PC] = 0x1000;
-        assert_eq!(cpu.run(&mut mem, None, |_, _| None), CpuState::Normal);
+        assert_eq!(
+            cpu.run(&mut mem, None, |_, _| None, |_| None),
+            CpuState::Normal
+        );
         assert_eq!(cpu.context.regs[Cpu::PC], 0x1004);
         assert!(matches!(
-            cpu.run(&mut mem, None, |_, _| None),
+            cpu.run(&mut mem, None, |_, _| None, |_| None),
             CpuState::Error(CpuError::AotStrictFault {
                 pc: 0x1004,
                 thumb: false,
@@ -613,7 +646,10 @@ mod tests {
             })
         ));
         cpu.context.cpsr |= Cpu::CPSR_THUMB;
-        assert_eq!(cpu.run(&mut mem, None, |_, _| None), CpuState::Normal);
+        assert_eq!(
+            cpu.run(&mut mem, None, |_, _| None, |_| None),
+            CpuState::Normal
+        );
         assert_eq!(cpu.context.regs[Cpu::PC], 0x1006);
     }
 
@@ -623,15 +659,153 @@ mod tests {
         let mut mem = Mem::new();
         cpu.context.regs[Cpu::PC] = 0x1008;
         assert!(matches!(
-            cpu.run(&mut mem, None, |_, _| None),
+            cpu.run(&mut mem, None, |_, _| None, |_| None),
             CpuState::Error(CpuError::AotStrictFault { pc: 0x1008, .. })
         ));
         assert_eq!(
-            cpu.run(&mut mem, None, |_, pc| (pc == 0x1008)
-                .then_some(HostThunk::Service(2))),
+            cpu.run(
+                &mut mem,
+                None,
+                |_, pc| (pc == 0x1008).then_some(HostThunk::Service(2)),
+                |_| None
+            ),
             CpuState::Svc(2)
         );
         assert_eq!(cpu.context.regs[Cpu::PC], 0x100c);
+    }
+
+    // Three straight-line operations, then a back edge. This fixture uses
+    // the same ABI 2 checks as the offline translator's native page functions.
+    unsafe extern "C" fn block_fixture(frame: *mut Frame, key: u32) -> u32 {
+        let frame = unsafe { &mut *frame };
+        if !matches!(key, 0x1000 | 0x1004 | 0x1008 | 0x100c) {
+            return MISSING_PC;
+        }
+        loop {
+            let pc = frame.regs[Cpu::PC];
+            match pc {
+                0x1000 => frame.regs[0] = frame.regs[0].wrapping_add(1),
+                0x1004 if frame.regs[1] == 1 => {
+                    frame.fault_encoding = 0xe7ff_defe;
+                    return UNSUPPORTED;
+                }
+                0x1004 => frame.regs[0] = frame.regs[0].wrapping_add(100),
+                0x1008 => frame.regs[0] = frame.regs[0].wrapping_add(10),
+                0x100c => {
+                    frame.regs[Cpu::PC] = 0x1000;
+                    frame.ticks_left -= 1;
+                    return CONTINUE;
+                }
+                _ => return MISSING_PC,
+            }
+            frame.regs[Cpu::PC] = pc + 4;
+            frame.ticks_left -= 1;
+            if frame.ticks_left == 0 || frame.regs[Cpu::PC] >= frame.stop_before_pc {
+                return CONTINUE;
+            }
+        }
+    }
+
+    #[test]
+    fn block_dispatch_yields_at_registered_arm_patch() {
+        let mut cpu = AotCpu::new();
+        cpu.abi_version = BLOCK_ABI_VERSION;
+        let mut mem = Mem::new();
+        cpu.context.regs[Cpu::PC] = 0x1000;
+        cpu.note_host_arm_patch(0x1004, ARM_NOP);
+        mem.bytes_at_mut(Ptr::from_bits(0x1004), 4)
+            .copy_from_slice(&ARM_NOP.to_le_bytes());
+        let mut budget = 3;
+        assert_eq!(
+            cpu.run_with(
+                &mut mem,
+                Some(&mut budget),
+                |_, _| None,
+                |_| None,
+                block_fixture
+            ),
+            CpuState::Normal
+        );
+        assert_eq!(cpu.context.regs[0], 11);
+        assert_eq!(cpu.context.regs[Cpu::PC], 0x100c);
+        assert_eq!(budget, 0);
+    }
+
+    #[test]
+    fn block_dispatch_yields_before_dyld_and_respects_single_step() {
+        let mut cpu = AotCpu::new();
+        cpu.abi_version = BLOCK_ABI_VERSION;
+        let mut mem = Mem::new();
+        cpu.context.regs[Cpu::PC] = 0x1000;
+        let thunk = |_: &Mem, key| (key == 0x1004).then_some(HostThunk::Service(17));
+        let boundary = |pc| (pc < 0x1004).then_some(0x1004);
+        assert_eq!(
+            cpu.run_with(&mut mem, None, thunk, boundary, block_fixture),
+            CpuState::Normal
+        );
+        assert_eq!(cpu.context.regs[0], 1);
+        assert_eq!(cpu.context.regs[Cpu::PC], 0x1004);
+        cpu.context.regs[Cpu::PC] = 0x1000;
+        let mut budget = 6;
+        assert_eq!(
+            cpu.run_with(&mut mem, Some(&mut budget), thunk, boundary, block_fixture),
+            CpuState::Svc(17)
+        );
+        assert_eq!(cpu.context.regs[0], 2);
+        assert_eq!(cpu.context.regs[Cpu::PC], 0x1008);
+        assert_eq!(budget, 4);
+    }
+
+    #[test]
+    fn block_fault_retains_failure_pc_and_partial_ticks() {
+        let mut cpu = AotCpu::new();
+        cpu.abi_version = BLOCK_ABI_VERSION;
+        let mut mem = Mem::new();
+        cpu.context.regs[Cpu::PC] = 0x1000;
+        cpu.context.regs[1] = 1;
+        let mut budget = 4;
+        assert!(matches!(
+            cpu.run_with(
+                &mut mem,
+                Some(&mut budget),
+                |_, _| None,
+                |_| None,
+                block_fixture
+            ),
+            CpuState::Error(CpuError::AotStrictFault {
+                pc: 0x1004,
+                encoding: Some(0xe7ff_defe),
+                ..
+            })
+        ));
+        assert_eq!(cpu.context.regs[0], 1);
+        assert_eq!(cpu.context.regs[Cpu::PC], 0x1004);
+        assert_eq!(budget, 3);
+    }
+
+    #[test]
+    fn block_return_to_earlier_pc_reenters_validated_dispatch() {
+        use std::cell::Cell;
+        let mut cpu = AotCpu::new();
+        cpu.abi_version = BLOCK_ABI_VERSION;
+        let mut mem = Mem::new();
+        cpu.context.regs[Cpu::PC] = 0x1000;
+        let seen_pc = Cell::new(0);
+        let thunk = |_: &Mem, key| {
+            if key == 0x1000 {
+                seen_pc.set(seen_pc.get() + 1);
+            }
+            None
+        };
+        let mut budget = 5;
+        assert_eq!(
+            cpu.run_with(&mut mem, Some(&mut budget), thunk, |_| None, block_fixture),
+            CpuState::Normal
+        );
+        assert_eq!(seen_pc.get(), 2);
+        assert_eq!(cpu.context.regs[0], 112);
+        assert_eq!(cpu.context.regs[Cpu::PC], 0x1004);
+        assert_eq!(budget, 0);
     }
 
     #[test]
@@ -640,7 +814,7 @@ mod tests {
         let mut mem = Mem::new();
         cpu.context.regs[Cpu::PC] = 0x100c;
         assert!(matches!(
-            cpu.run(&mut mem, None, |_, _| None),
+            cpu.run(&mut mem, None, |_, _| None, |_| None),
             CpuState::Error(CpuError::AotStrictFault {
                 reason: "native dispatch made no progress",
                 ..

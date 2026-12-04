@@ -26,6 +26,8 @@ use crate::bundle;
 use crate::cpu::Cpu;
 #[cfg(feature = "cpu-aot-strict")]
 use crate::cpu::aot::{read_halfword, read_word, HostThunk};
+#[cfg(feature = "cpu-aot-strict")]
+use std::{collections::BTreeMap, ops::Bound::{Excluded, Unbounded}};
 use crate::frameworks::foundation::ns_string;
 use crate::mach_o::{MachO, SectionType};
 use crate::mem::{ConstVoidPtr, GuestUSize, Mem, MutPtr, Ptr};
@@ -398,7 +400,7 @@ pub struct Dyld {
     constants_to_link_later: Vec<(MutPtr<ConstVoidPtr>, &'static HostConstant)>,
     non_lazy_host_functions: HashMap<&'static str, GuestFunction>,
     #[cfg(feature = "cpu-aot-strict")]
-    aot_thunks: HashMap<u32, (u32, HostThunk)>,
+    aot_thunks: BTreeMap<u32, (u32, HostThunk)>,
 }
 
 impl Dyld {
@@ -430,7 +432,7 @@ impl Dyld {
             constants_to_link_later: Vec::new(),
             non_lazy_host_functions: HashMap::new(),
             #[cfg(feature = "cpu-aot-strict")]
-            aot_thunks: HashMap::new(),
+            aot_thunks: BTreeMap::new(),
         }
     }
 
@@ -472,6 +474,11 @@ impl Dyld {
             read_word(mem, pc)
         };
         Some(if actual == Some(encoding) { thunk } else { HostThunk::Corrupt(actual) })
+    }
+
+    #[cfg(feature = "cpu-aot-strict")]
+    pub(crate) fn aot_next_boundary(&self, pc: u32) -> Option<u32> {
+        self.aot_thunks.range((Excluded(pc | 1), Unbounded)).next().map(|(&key, _)| key & !1)
     }
 
     #[cfg(feature = "cpu-aot-strict")]

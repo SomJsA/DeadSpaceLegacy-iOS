@@ -285,7 +285,12 @@ impl Cpu {
         dyld: &crate::dyld::Dyld,
     ) -> CpuState {
         match &mut self.backend {
-            Backend::Aot(cpu) => cpu.run(mem, ticks, |mem, pc| dyld.aot_thunk_at(mem, pc)),
+            Backend::Aot(cpu) => cpu.run(
+                mem,
+                ticks,
+                |mem, key| dyld.aot_thunk_at(mem, key),
+                |pc| dyld.aot_next_boundary(pc),
+            ),
             #[cfg(any(feature = "cpu-dynarmic", feature = "cpu-interpreter"))]
             _ => unreachable!("The strict execution path requires the static AOT backend"),
         }
@@ -298,7 +303,7 @@ impl Cpu {
         }
         match &mut self.backend {
             #[cfg(feature = "cpu-aot-strict")]
-            Backend::Aot(cpu) => cpu.run(mem, ticks, |_, _| None),
+            Backend::Aot(cpu) => cpu.run(mem, ticks, |_, _| None, |_| None),
             #[cfg(feature = "cpu-dynarmic")]
             Backend::Dynarmic(cpu) => cpu.run_or_step(mem, ticks),
             #[cfg(feature = "cpu-interpreter")]

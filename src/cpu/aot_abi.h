@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #define DS_AOT_ABI_VERSION 1
+#define DS_AOT_BLOCK_ABI_VERSION 2
 
 enum DSAotResult {
     DS_AOT_CONTINUE = 0,
@@ -32,6 +33,12 @@ typedef struct DSAotFrame {
        DS_AOT_UNSUPPORTED leaves the PC at the rejected instruction. */
     uint32_t svc_number;
     uint32_t fault_encoding;
+    /* ABI 2 only. The host must regain dispatch before executing this
+       exclusive guest PC. UINT32_MAX means there is no host boundary.
+       Inside one invocation, check this field, the remaining tick budget,
+       and the expected PC/mode before each additional fallthrough
+       instruction. Control transfers, host services and faults end the block. */
+    uint32_t stop_before_pc;
 } DSAotFrame;
 
 typedef struct DSAotImage {
