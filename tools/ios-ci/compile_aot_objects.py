@@ -43,7 +43,7 @@ def check_object(path):
         raise ValueError(f"Expected iPhoneOS 15.0 device object: {path.name}")
 
 
-def compile_objects(clang, code, output, abi, helpers, jobs, reuse=None):
+def compile_objects(clang, code, output, abi, helpers, jobs, reuse=()):
     if output.exists():
         raise ValueError("AOT object output already exists")
     if jobs < 1:
@@ -58,10 +58,13 @@ def compile_objects(clang, code, output, abi, helpers, jobs, reuse=None):
         "helper_sha256": digest(helpers / "native.h"),
     }
     previous = {}
-    if reuse is not None:
-        cached = json.loads((reuse / "aot-objects.json").read_text(encoding="utf-8"))
+    for directory in reuse:
+        cached = json.loads((directory / "aot-objects.json").read_text(encoding="utf-8"))
         if all(cached.get(key) == value for key, value in fingerprint.items()):
-            previous = {item["source"]: item for item in cached["objects"]}
+            previous.update({
+                (item["source"], item["source_sha256"]): (directory, item)
+                for item in cached["objects"]
+            })
 
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="aot-compiled-", dir=output.parent) as folder:
@@ -73,14 +76,16 @@ def compile_objects(clang, code, output, abi, helpers, jobs, reuse=None):
         def compile_one(item):
             to_compile = Path(item["path"])
             obj = stage / (to_compile.stem + ".o")
-            old = previous.get(to_compile.name)
+            old = previous.get((to_compile.name, item["sha256"]))
             reused = False
-            if old is not None and old["name"] == obj.name and old["source_sha256"] == item["sha256"]:
-                candidate = reuse / obj.name
-                if (candidate.is_file() and not candidate.is_symlink()
-                        and old["size"] == candidate.stat().st_size and old["sha256"] == digest(candidate)):
+            if old is not None:
+                directory, artifact = old
+                candidate = directory / obj.name
+                if (artifact["name"] == obj.name and candidate.is_file() and not candidate.is_symlink()
+                        and artifact["size"] == candidate.stat().st_size
+                        and artifact["sha256"] == digest(candidate)):
                     shutil.copyfile(candidate, obj)
-                    reused = digest(obj) == old["sha256"]
+                    reused = digest(obj) == artifact["sha256"]
             if not reused:
                 subprocess.run([str(clang), *FLAGS, "-I", str(abi), "-I", str(helpers),
                                 "-c", str(to_compile), "-o", str(obj)], check=True)
@@ -111,7 +116,8 @@ def main():
     parser.add_argument("--aot-code", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--jobs", type=int, default=4)
-    parser.add_argument("--reuse", type=Path, help="a previous verified object directory")
+    parser.add_argument("--reuse", type=Path, action="append", default=[],
+                        help="previous verified object directory (repeatable)")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[2]
     compile_objects(args.clang, args.aot_code, args.output, root / "src/cpu",
