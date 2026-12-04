@@ -82,6 +82,11 @@ fn fingerprint(env: &Environment, at: u32, len: usize) -> Option<u64> {
 pub(crate) fn prime(env: &mut Environment) {
     let requested = std::env::var("TOUCHHLE_DS_SKIN_MATH").ok();
     let mode = Mode::parse(requested.as_deref());
+    #[cfg(feature = "cpu-aot-strict")]
+    if mode == Mode::Host {
+        echo!("[DSskin] strict AOT accepts skin math shadow comparison only");
+        return;
+    }
     if !cfg!(target_arch = "aarch64") || mode == Mode::Off {
         return;
     }
@@ -96,6 +101,9 @@ pub(crate) fn prime(env: &mut Environment) {
     }
     for at in ENTRIES {
         env.mem.write(MutPtr::<u32>::from_bits(at), BKPT);
+        // Static dispatch observes only explicitly registered compatibility
+        // patches. The shadow run resumes in the unchanged translated body.
+        env.cpu.note_host_arm_patch(at, BKPT);
         env.cpu.invalidate_cache_range(at, 4);
     }
     env.framework_state.opengles.ds_skin_math.armed = true;
