@@ -6522,7 +6522,7 @@ fn glCompressedTexImage2D(
             }
         }
 
-        let data = mem
+        let data: *const GLvoid = mem
             .ptr_at(data.cast::<u8>(), image_size.try_into().unwrap())
             .cast();
         if std::env::var_os("TOUCHHLE_DS_TEXTURE_TRACE").is_some() {
