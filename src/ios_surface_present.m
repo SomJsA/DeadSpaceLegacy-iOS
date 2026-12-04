@@ -4,9 +4,11 @@
 #import <OpenGLES/EAGL.h>
 #import <OpenGLES/ES2/gl.h>
 #import <OpenGLES/ES2/glext.h>
+#include <dlfcn.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 typedef struct {
     EAGLContext *context;
@@ -19,6 +21,36 @@ typedef struct {
     TextureView producer;
     TextureView consumer;
 } PresentSurface;
+
+static EAGLRenderingAPI surface_api(bool producer) {
+    return producer ? kEAGLRenderingAPIOpenGLES2 : kEAGLRenderingAPIOpenGLES1;
+}
+
+static bool has_apple_sync(const char *extensions) {
+    static const char name[] = "GL_APPLE_sync";
+    const size_t length = sizeof(name) - 1;
+    if (!extensions)
+        return false;
+    for (const char *token = extensions; (token = strstr(token, name)); token += length) {
+        if ((token == extensions || token[-1] == ' ') &&
+            (token[length] == ' ' || token[length] == '\0'))
+            return true;
+    }
+    return false;
+}
+
+// Extension support is context-specific. Exported symbols alone do not imply it.
+bool touchhle_ios_surface_sync_support(bool producer, bool *advertised, bool *fence_sync,
+                                      bool *client_wait_sync, bool *delete_sync) {
+    EAGLContext *context = EAGLContext.currentContext;
+    if (!context || context.API != surface_api(producer))
+        return false;
+    *advertised = has_apple_sync((const char *)glGetString(GL_EXTENSIONS));
+    *fence_sync = dlsym(RTLD_DEFAULT, "glFenceSyncAPPLE") != NULL;
+    *client_wait_sync = dlsym(RTLD_DEFAULT, "glClientWaitSyncAPPLE") != NULL;
+    *delete_sync = dlsym(RTLD_DEFAULT, "glDeleteSyncAPPLE") != NULL;
+    return true;
+}
 
 static void release_view(TextureView *view) {
     if (view->texture)
@@ -62,9 +94,7 @@ uint32_t touchhle_ios_surface_texture(void *ptr, bool producer, int32_t *status_
     @autoreleasepool {
         PresentSurface *surface = ptr;
         EAGLContext *context = EAGLContext.currentContext;
-        EAGLRenderingAPI required_api = producer ? kEAGLRenderingAPIOpenGLES2
-                                                 : kEAGLRenderingAPIOpenGLES1;
-        if (!context || context.API != required_api) {
+        if (!context || context.API != surface_api(producer)) {
             *status_out = kCVReturnInvalidArgument;
             return 0;
         }

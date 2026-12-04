@@ -262,6 +262,9 @@ pub(super) fn copy_es2_surface_to_layer(
         };
         let texture = {
             let mut compositor = env.window.as_mut().unwrap().make_internal_gl_ctx_current();
+            if profile {
+                crate::ios_surface_present::log_sync_support_once(false);
+            }
             if reused {
                 // The last composite may still be sampling the surface.
                 timing.consumer_sync =
@@ -279,6 +282,9 @@ pub(super) fn copy_es2_surface_to_layer(
         ) else {
             return Err("lost GLES2 context".to_owned());
         };
+        if profile {
+            crate::ios_surface_present::log_sync_support_once(true);
+        }
         let producer_texture = surface
             .texture(true)
             .map_err(|status| format!("GLES2 texture cache status {status}"))?;
