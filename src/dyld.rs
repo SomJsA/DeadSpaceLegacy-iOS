@@ -25,7 +25,7 @@ use crate::abi::{CallFromGuest, GuestFunction};
 use crate::bundle;
 use crate::cpu::Cpu;
 #[cfg(feature = "cpu-aot-strict")]
-use crate::cpu::aot::{read_word, HostThunk};
+use crate::cpu::aot::{read_halfword, read_word, HostThunk};
 use crate::frameworks::foundation::ns_string;
 use crate::mach_o::{MachO, SectionType};
 use crate::mem::{ConstVoidPtr, GuestUSize, Mem, MutPtr, Ptr};
@@ -290,14 +290,14 @@ fn link_cxxabi_typeinfo(
 /// first `bne`). The patch is verified against the expected instruction
 /// encodings and skipped (with a warning) if the library doesn't match, so an
 /// unexpected libstdc++ build can never be silently mis-patched.
-fn patch_string_s_construct_null(dylib: &MachO, mem: &mut Mem) {
+fn patch_string_s_construct_null(dylib: &MachO, mem: &mut Mem) -> Option<(u32, u16, u32)> {
     const SYM: &str = "__ZNSs12_S_constructIPKcEEPcT_S3_RKSaIcESt20forward_iterator_tag";
     let Some(&entry_with_thumb_bit) = dylib.exported_symbols.get(SYM) else {
-        return;
+        return None;
     };
     // This patch only understands the Thumb encoding shipped with touchHLE.
     if entry_with_thumb_bit & 1 == 0 {
-        return;
+        return None;
     }
     let entry = entry_with_thumb_bit & !1;
 
@@ -330,7 +330,7 @@ fn patch_string_s_construct_null(dylib: &MachO, mem: &mut Mem) {
              block in {}; skipping NULL-construction patch.",
             dylib.name
         );
-        return;
+        return None;
     };
 
     // Find the `cmp r0,#0` (0x2800), `bne` (0xD1xx), `b` (0xE7xx) triple that
@@ -360,7 +360,7 @@ fn patch_string_s_construct_null(dylib: &MachO, mem: &mut Mem) {
             b,
             new_b
         );
-        return;
+        return Some((b_addr, new_b, empty_block));
     }
 
     log!(
@@ -368,6 +368,7 @@ fn patch_string_s_construct_null(dylib: &MachO, mem: &mut Mem) {
          skipping NULL-construction patch.",
         dylib.name
     );
+    None
 }
 
 fn write_return_to_host_routine(mem: &mut Mem, svc: u32) -> GuestFunction {
@@ -462,9 +463,14 @@ impl Dyld {
     }
 
     #[cfg(feature = "cpu-aot-strict")]
-    pub(crate) fn aot_thunk_at(&self, mem: &Mem, pc: u32) -> Option<HostThunk> {
-        let &(encoding, thunk) = self.aot_thunks.get(&pc)?;
-        let actual = read_word(mem, pc);
+    pub(crate) fn aot_thunk_at(&self, mem: &Mem, key: u32) -> Option<HostThunk> {
+        let &(encoding, thunk) = self.aot_thunks.get(&key)?;
+        let pc = key & !1;
+        let actual = if key & 1 != 0 {
+            read_halfword(mem, pc).map(u32::from)
+        } else {
+            read_word(mem, pc)
+        };
         Some(if actual == Some(encoding) { thunk } else { HostThunk::Corrupt(actual) })
     }
 
@@ -578,10 +584,17 @@ impl Dyld {
                     // valid if execution somehow falls through.
                     let function_ptr: MutPtr<u32> = Ptr::from_bits(entry);
                     mem.write(function_ptr, 0x46C0_4770);
+                    #[cfg(feature = "cpu-aot-strict")]
+                    {
+                        self.aot_thunks.insert(entry | 1, (0x4770, HostThunk::Return));
+                        self.aot_thunks.insert((entry + 2) | 1, (0x46c0, HostThunk::ThumbNop));
+                    }
                 } else {
                     // ARM `BX LR` = 0xE12FFF1E.
                     let function_ptr: MutPtr<u32> = Ptr::from_bits(entry);
                     mem.write(function_ptr, 0xE12FFF1E);
+                    #[cfg(feature = "cpu-aot-strict")]
+                    self.aot_thunks.insert(entry, (encode_a32_ret(), HostThunk::Return));
                 }
                 patch_count += 1;
                 log_dbg!(
@@ -619,7 +632,13 @@ impl Dyld {
             // `_S_construct` so it jumps to the function's existing
             // "empty string" path (which returns `_S_empty_rep()._M_refdata()`)
             // instead of the throw / over-sized-copy path.
-            patch_string_s_construct_null(dylib, mem);
+            let patched = patch_string_s_construct_null(dylib, mem);
+            #[cfg(feature = "cpu-aot-strict")]
+            if let Some((address, instruction, target)) = patched {
+                self.aot_thunks.insert(address | 1, (u32::from(instruction), HostThunk::BranchTo(target | 1)));
+            }
+            #[cfg(not(feature = "cpu-aot-strict"))]
+            let _ = patched;
         }
     }
 
@@ -827,6 +846,8 @@ impl Dyld {
                 // This is preceded by a return instruction, so if we do execute
                 // it, something has gone wrong.
                 mem.write(ptr + 2, encode_a32_trap());
+                #[cfg(feature = "cpu-aot-strict")]
+                self.aot_thunks.insert((ptr + 2).to_bits(), (encode_a32_trap(), HostThunk::Trap));
             }
             // Leave the __la_symbol_ptr intact in case we want to link it to
             // a real symbol later.

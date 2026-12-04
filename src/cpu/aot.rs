@@ -72,6 +72,9 @@ pub(crate) enum HostThunk {
     /// An ARM SVC whose exact address and immediate were registered by dyld.
     Service(u32),
     Return,
+    ThumbNop,
+    BranchTo(u32),
+    Trap,
     // Original dyld stubs, verified when the loader restored the stub.
     LoadIpLiteral(u32),
     AddPcToIp,
@@ -230,13 +233,14 @@ impl AotCpu {
             if pc & alignment_mask != 0 {
                 break fault(pc, thumb, None, "misaligned entry address");
             }
-            if !thumb {
-                if let Some(thunk) = host_thunk(mem, pc) {
-                    match run_host_thunk(&mut frame, mem, pc, thunk) {
-                        CpuState::Normal => continue,
-                        exit => break exit,
-                    }
+            let key = pc | u32::from(thumb);
+            if let Some(thunk) = host_thunk(mem, key) {
+                match run_host_thunk(&mut frame, mem, pc, thumb, thunk) {
+                    CpuState::Normal => continue,
+                    exit => break exit,
                 }
+            }
+            if !thumb {
                 if let Some(&instruction) = self.arm_patches.get(&pc) {
                     if read_word(mem, pc) != Some(instruction) {
                         break fault(pc, false, read_word(mem, pc), "host ARM patch differs");
@@ -254,7 +258,7 @@ impl AotCpu {
             frame.fault_encoding = 0;
             // SAFETY: this function is linked at build time. Callbacks borrow
             // the guest memory only inside the synchronous native invocation.
-            let status = unsafe { dispatch(&mut frame, pc | u32::from(thumb)) };
+            let status = unsafe { dispatch(&mut frame, key) };
             if frame.ticks_left > before {
                 frame.ticks_left = before;
                 break fault(pc, thumb, None, "native dispatch increased its tick budget");
@@ -325,23 +329,32 @@ pub(crate) fn read_word(mem: &Mem, address: u32) -> Option<u32> {
     Some(u32::from_le_bytes(bytes.try_into().ok()?))
 }
 
+pub(crate) fn read_halfword(mem: &Mem, address: u32) -> Option<u16> {
+    let bytes = mem.get_bytes_fallible(ConstVoidPtr::from_bits(address), 2)?;
+    Some(u16::from_le_bytes(bytes.try_into().ok()?))
+}
+
 fn instruction_word(mem: &Mem, address: u32, thumb: bool) -> Option<u32> {
     if !thumb {
         return read_word(mem, address);
     }
-    let first = mem.get_bytes_fallible(ConstVoidPtr::from_bits(address), 2)?;
-    let first = u16::from_le_bytes(first.try_into().ok()?);
+    let first = read_halfword(mem, address)?;
     if (first >> 11) >= 0b11101 {
         let next = address.checked_add(2)?;
-        let second = mem.get_bytes_fallible(ConstVoidPtr::from_bits(next), 2)?;
-        let second = u16::from_le_bytes(second.try_into().ok()?);
+        let second = read_halfword(mem, next)?;
         Some((u32::from(first) << 16) | u32::from(second))
     } else {
         Some(u32::from(first))
     }
 }
 
-fn run_host_thunk(frame: &mut Frame, mem: &Mem, pc: u32, thunk: HostThunk) -> CpuState {
+fn run_host_thunk(
+    frame: &mut Frame,
+    mem: &Mem,
+    pc: u32,
+    thumb: bool,
+    thunk: HostThunk,
+) -> CpuState {
     match thunk {
         HostThunk::Service(service) => {
             frame.ticks_left -= 1;
@@ -352,6 +365,22 @@ fn run_host_thunk(frame: &mut Frame, mem: &Mem, pc: u32, thunk: HostThunk) -> Cp
             frame.ticks_left -= 1;
             let target = frame.regs[Cpu::LR];
             branch(frame, target);
+        }
+        HostThunk::ThumbNop => {
+            frame.regs[Cpu::PC] = pc.wrapping_add(2);
+            frame.ticks_left -= 1;
+        }
+        HostThunk::BranchTo(target) => {
+            branch(frame, target);
+            frame.ticks_left -= 1;
+        }
+        HostThunk::Trap => {
+            return fault(
+                pc,
+                thumb,
+                instruction_word(mem, pc, thumb),
+                "host linker trap",
+            );
         }
         HostThunk::LoadIpLiteral(pointer) => {
             let Some(value) = read_word(mem, pointer) else {
@@ -378,7 +407,7 @@ fn run_host_thunk(frame: &mut Frame, mem: &Mem, pc: u32, thunk: HostThunk) -> Cp
             frame.ticks_left -= 1;
         }
         HostThunk::Corrupt(encoding) => {
-            return fault(pc, false, encoding, "registered linker thunk differs");
+            return fault(pc, thumb, encoding, "registered linker thunk differs");
         }
     }
     CpuState::Normal
@@ -520,6 +549,22 @@ mod tests {
         assert_eq!(cpu.context.cpsr & Cpu::CPSR_THUMB, Cpu::CPSR_THUMB);
         assert_eq!(cpu.run(&mut mem, None, thunk), CpuState::Normal);
         assert_eq!(cpu.context.regs[Cpu::PC], 0x1006);
+    }
+
+    #[test]
+    fn known_thumb_trampoline_does_not_run_in_arm_mode() {
+        let mut cpu = AotCpu::new();
+        let mut mem = Mem::new();
+        let thunk = |_: &Mem, key| (key == 0x2001).then_some(HostThunk::BranchTo(0x1005));
+        cpu.context.regs[Cpu::PC] = 0x2000;
+        assert!(matches!(
+            cpu.run(&mut mem, None, thunk),
+            CpuState::Error(CpuError::AotStrictFault { thumb: false, .. })
+        ));
+        cpu.context.cpsr |= Cpu::CPSR_THUMB;
+        assert_eq!(cpu.run(&mut mem, None, thunk), CpuState::Normal);
+        assert_eq!(cpu.context.regs[Cpu::PC], 0x1004);
+        assert_eq!(cpu.context.cpsr & Cpu::CPSR_THUMB, Cpu::CPSR_THUMB);
     }
 
     #[test]
