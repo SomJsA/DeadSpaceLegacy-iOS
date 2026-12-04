@@ -1,6 +1,7 @@
 # This Source Code Form is subject to the Mozilla Public License, v. 2.0.
 """Validate generated sources and write local iPhoneOS AOT link inputs."""
 
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -106,6 +107,13 @@ def assert_native_dispatch(nm_output):
         raise ValueError("Interpreter or JIT symbols found in the strict AOT host")
 
 
+def header_digests(path):
+    # Git may check out the same header with CRLF on the Windows builder.
+    normalized = path.read_bytes().replace(b"\r\n", b"\n")
+    return {hashlib.sha256(data).hexdigest()
+            for data in (normalized, normalized.replace(b"\n", b"\r\n"))}
+
+
 def accept_precompiled_objects(directory, receipt, root, output):
     # Import lazily: the standalone compiler uses the source-list helpers above.
     from compile_aot_objects import OPTIMIZATION_LEVELS, TARGET, check_object, compile_flags
@@ -117,11 +125,11 @@ def accept_precompiled_objects(directory, receipt, root, output):
     ]:
         raise ValueError("AOT object set has the wrong target or compiler flags")
     expected = {
-        "abi_sha256": digest(root / "src/cpu/aot_abi.h"),
-        "helper_sha256": digest(root / "tools/ios-ci/guest_aot/native.h"),
-        "coverage_sha256": receipt["coverage_sha256"],
+        "abi_sha256": header_digests(root / "src/cpu/aot_abi.h"),
+        "helper_sha256": header_digests(root / "tools/ios-ci/guest_aot/native.h"),
+        "coverage_sha256": {receipt["coverage_sha256"]},
     }
-    if any(manifest.get(key) != value for key, value in expected.items()):
+    if any(manifest.get(key) not in values for key, values in expected.items()):
         raise ValueError("AOT objects were compiled from a different ABI, header or coverage")
     objects = manifest["objects"]
     if len(objects) != len(receipt["compiled_inputs"]):
