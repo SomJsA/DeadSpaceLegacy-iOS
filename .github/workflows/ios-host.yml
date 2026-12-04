@@ -12,6 +12,7 @@
             "check",
             "device-library",
             "device-host",
+            "device-perf",
             "integrated",
             "simulator",
             "review-image",

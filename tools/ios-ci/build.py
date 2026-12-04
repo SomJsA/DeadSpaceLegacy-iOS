@@ -15,6 +15,7 @@ DEVICE_TARGET = ('aarch64-apple-ios', 'iphoneos')
 SIMULATOR_TARGET = ('aarch64-apple-ios-sim', 'iphonesimulator')
 HOST_TARGETS = {
     'device-host': (DEVICE_TARGET,),
+    'device-perf': (DEVICE_TARGET,),
     'integrated': (DEVICE_TARGET, SIMULATOR_TARGET),
     'simulator': (SIMULATOR_TARGET,),
 }
@@ -85,13 +86,27 @@ if args.stage in HOST_TARGETS:
         compilerxx=subprocess.check_output(['xcrun','--sdk',sdk_name,'--find','clang++'],text=True).strip()
         key=target.replace('-','_')
         active['CC_'+key]=compiler;active['CXX_'+key]=compilerxx
-        run(['cargo','build','--locked','--bin','touchHLE','--profile','ios-integration','--target',target,
-             '--no-default-features','--features','static,cpu-interpreter'],target+'-full-host',active)
+        performance = args.stage == 'device-perf'
+        profile = 'ios-performance' if performance else 'ios-integration'
+        features = 'static,cpu-interpreter,ios-perf-capture' if performance else 'static,cpu-interpreter'
+        run(['cargo','build','--locked','--bin','touchHLE','--profile',profile,'--target',target,
+             '--no-default-features','--features',features],target+'-full-host',active)
+        binary = ROOT / 'apple-target' / target / profile / 'touchHLE'
+        if performance:
+            import shutil
+            dsym = OUT / 'iOS-Performance.dSYM'
+            run(['xcrun', 'dsymutil', str(binary), '-o', str(dsym)], 'performance-symbols')
+            shutil.make_archive(str(dsym), 'zip', root_dir=dsym.parent, base_dir=dsym.name)
+            stripped = OUT / 'ios-perf-host'
+            run(['xcrun', 'strip', '-S', '-o', str(stripped), str(binary)], 'performance-strip')
+            run(['xcrun', 'dwarfdump', '--uuid', str(stripped), str(dsym)], 'performance-uuid')
+            binary = stripped
         app = package(
             ROOT,
-            ROOT / 'apple-target' / target / 'ios-integration/touchHLE',
+            binary,
             target.endswith('-sim'),
             device_family=args.device_family,
+            performance=performance,
         )
         if target.endswith('-sim'):
             try:

@@ -90,6 +90,16 @@ pub use ios_landing::show as show_ios_launcher;
 #[cfg(target_os = "ios")]
 pub use ios_settings::current_ios_fps_limit_argument;
 
+#[cfg(all(target_os = "ios", feature = "ios-perf-capture"))]
+pub fn ios_performance_present_counts() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    (
+        crate::window::DS_FRAME_COUNTER.load(Relaxed),
+        crate::window::DS_PERF_HOST_SWAPS.load(Relaxed),
+    )
+}
+
 /// JNI bridge used by the Android real-present FPS overlay.
 #[cfg(target_os = "android")]
 #[no_mangle]
@@ -607,6 +617,17 @@ pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
         let parse_result = options.parse_argument(&option_arg);
         assert!(parse_result == Ok(true));
     }
+
+    #[cfg(all(target_os = "ios", feature = "ios-perf-capture"))]
+    log!(
+        "[IOSPerf] effective_fps_limit={:?} force_composition={} fast_present={} texture_override={} screen_scale={:?} msaa_requested={:?}",
+        options.fps_limit,
+        options.force_composition,
+        options.fast_present,
+        std::env::var_os("TOUCHHLE_DS_TEX_OVERRIDE").is_some(),
+        std::env::var_os("TOUCHHLE_DS_SCREEN_SCALE"),
+        std::env::var_os("TOUCHHLE_DS_MSAA"),
+    );
 
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         Environment::new(bundle, fs, options.clone(), app_args.unwrap_or_default())

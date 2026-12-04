@@ -200,7 +200,12 @@ fn refresh(
         }
         None => "Import an original 1.3.34 IPA or vandal.marker.".to_owned(),
     };
-    let message = format!("Dead Space No-JIT Host 0.4.2\n\n{asset}\n{notice}");
+    let title = if cfg!(feature = "ios-perf-capture") {
+        "DSL Performance Capture"
+    } else {
+        "Dead Space No-JIT Host 0.4.2"
+    };
+    let message = format!("{title}\n\n{asset}\n{notice}");
     let message = CString::new(message.replace('\0', " ")).map_err(|e| e.to_string())?;
     let setting = current_fps_limit_setting();
     let subtitle = CString::new(setting.subtitle).map_err(|e| e.to_string())?;

@@ -1,0 +1,123 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. */
+//! Short, per-launch diagnostics for the opt-in iOS performance package.
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufWriter, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+extern "C" {
+    fn touchhle_ios_perf_memory(resident: *mut u64, footprint: *mut u64) -> bool;
+    fn touchhle_ios_perf_thermal_state() -> i32;
+}
+
+pub struct Capture {
+    stop: Arc<AtomicBool>,
+    sampler: Option<JoinHandle<io::Result<()>>>,
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(sampler) = self.sampler.take() {
+            sampler.thread().unpark();
+            match sampler.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => eprintln!("[IOSPerf] process sampler stopped: {error}"),
+                Err(_) => eprintln!("[IOSPerf] process sampler panicked"),
+            }
+        }
+        eprintln!("[IOSPerf] CAPTURE_END");
+    }
+}
+
+fn unix_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+}
+
+fn micros(value: libc::timeval) -> i64 {
+    value.tv_sec as i64 * 1_000_000 + i64::from(value.tv_usec)
+}
+
+fn write_sample(out: &mut BufWriter<File>, start: Instant) -> io::Result<()> {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    let mut rss = 0;
+    let mut footprint = 0;
+    let memory_ok = unsafe { touchhle_ios_perf_memory(&mut rss, &mut footprint) };
+    let (user, system) = if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } == 0 {
+        let usage = unsafe { usage.assume_init() };
+        (micros(usage.ru_utime), micros(usage.ru_stime))
+    } else {
+        (-1, -1)
+    };
+    let (presents, swaps) = touchHLE::ios_performance_present_counts();
+    let thermal = unsafe { touchhle_ios_perf_thermal_state() };
+    writeln!(
+        out,
+        "{},{},{},{},{},{},{},{},{}",
+        start.elapsed().as_millis(),
+        unix_ms(),
+        presents,
+        swaps,
+        user,
+        system,
+        if memory_ok { rss as i64 } else { -1 },
+        if memory_ok { footprint as i64 } else { -1 },
+        thermal,
+    )?;
+    out.flush()
+}
+
+pub fn start(documents: &Path) -> io::Result<Capture> {
+    let started_at = unix_ms();
+    let start = Instant::now();
+    let captures = documents.join("Performance");
+    fs::create_dir_all(&captures)?;
+    let folder = captures.join(format!("{}-{}", started_at, std::process::id()));
+    fs::create_dir(&folder)?;
+
+    let log_offset = fs::metadata(documents.join("host-log.txt"))?.len();
+    let metadata = format!(
+        "format=1\nstarted_unix_ms={}\npid={}\nhost_log_offset={}\nsource_commit={}\nthermal_state=0:nominal,1:fair,2:serious,3:critical\n",
+        started_at, std::process::id(), log_offset,
+        option_env!("GITHUB_SHA").unwrap_or("local-build"),
+    );
+    fs::write(folder.join("capture.txt"), metadata)?;
+    let cpu_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(folder.join("process.csv"))?;
+    let mut cpu = BufWriter::new(cpu_file);
+    writeln!(cpu, "elapsed_ms,unix_ms,guest_present_attempts,host_swap_calls,user_cpu_us,system_cpu_us,resident_bytes,physical_footprint_bytes,thermal_state")?;
+    cpu.flush()?;
+
+    std::env::set_var("TOUCHHLE_DS_FRAME_TIMES", folder.join("frames.csv"));
+    std::env::set_var("TOUCHHLE_DS_EXECUTION_PROFILE", "1");
+    std::env::set_var("TOUCHHLE_DS_EXECUTION_PROFILE_SAMPLE_SHIFT", "6");
+    std::env::set_var("TOUCHHLE_DS_TEXTURE_CAPS", "1");
+    eprintln!("[IOSPerf] CAPTURE_BEGIN {}", folder.display());
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop);
+    let sampler = thread::Builder::new()
+        .name("ios-perf".into())
+        .spawn(move || {
+            for _ in 0..600 {
+                write_sample(&mut cpu, start)?;
+                if thread_stop.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                thread::park_timeout(Duration::from_secs(1));
+            }
+            Ok(())
+        })?;
+    Ok(Capture {
+        stop,
+        sampler: Some(sampler),
+    })
+}

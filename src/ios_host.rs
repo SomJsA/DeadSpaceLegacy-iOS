@@ -113,8 +113,10 @@ unsafe extern "C" fn run_core(_: i32, _: *mut *mut c_char) -> i32 {
             eprintln!("[IOSHost] applying system settings preference {argument}");
             args.push(argument.to_owned());
         }
-        let result = touchHLE::main(args.into_iter());
-        result
+        #[cfg(feature = "ios-perf-capture")]
+        let _capture = crate::ios_perf_capture::start(&docs)
+            .map_err(|error| format!("Could not start performance capture: {error}"))?;
+        touchHLE::main(args.into_iter())
     }));
     let code = match outcome {
         Ok(Ok(())) => {

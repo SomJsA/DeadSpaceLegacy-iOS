@@ -6613,7 +6613,12 @@ fn glCompressedTexImage2D(
                             .join("png")
                             .join(format!("{}.png", stem)),
                     ] {
-                        if let Ok(bytes) = std::fs::read(&cand) {
+                        #[cfg(feature = "ios-perf-capture")]
+                        let read_timing = crate::ds_execution_profile::begin_exact();
+                        let bytes = std::fs::read(&cand);
+                        #[cfg(feature = "ios-perf-capture")]
+                        crate::ds_execution_profile::end_host("<HD-file-read>", read_timing);
+                        if let Ok(bytes) = bytes {
                             #[cfg(target_os = "ios")]
                             {
                                 let mut max_size = 0;
@@ -6628,7 +6633,11 @@ fn glCompressedTexImage2D(
                                     }
                                 }
                             }
+                            #[cfg(feature = "ios-perf-capture")]
+                            let decode_timing = crate::ds_execution_profile::begin_exact();
                             let decoded = crate::image::Image::from_bytes(&bytes);
+                            #[cfg(feature = "ios-perf-capture")]
+                            crate::ds_execution_profile::end_host("<HD-PNG-decode>", decode_timing);
                             drop(bytes);
                             match decoded {
                                 Ok(img) => {
@@ -6656,6 +6665,8 @@ fn glCompressedTexImage2D(
                                             log!("[DSTEX verify-prior] key={:08x} gl_error=0x{:x}", tex_key, error);
                                         }
                                     }
+                                    #[cfg(feature = "ios-perf-capture")]
+                                    let upload_timing = crate::ds_execution_profile::begin_exact();
                                     gles.TexImage2D(
                                         target,
                                         level,
@@ -6667,6 +6678,8 @@ fn glCompressedTexImage2D(
                                         gles11::UNSIGNED_BYTE,
                                         pixels.as_ptr() as *const _,
                                     );
+                                    #[cfg(feature = "ios-perf-capture")]
+                                    crate::ds_execution_profile::end_host("<HD-GL-upload>", upload_timing);
                                     if level == 0 {
                                         ds_apply_anisotropy(gles);
                                     }
@@ -6677,6 +6690,8 @@ fn glCompressedTexImage2D(
                                     // chain from our replacement; otherwise stay
                                     // non-mipmapped (and complete) as before.
                                     if std::env::var_os("TOUCHHLE_DS_TEX_MIP").is_some() {
+                                        #[cfg(feature = "ios-perf-capture")]
+                                        let _timing = crate::ds_execution_profile::exact_host_scope("<HD-mipmap>");
                                         ds_hd_make_mips_for_key(gles, target, tex_key, iw, ih, pixels);
                                     } else {
                                         gles.TexParameteri(

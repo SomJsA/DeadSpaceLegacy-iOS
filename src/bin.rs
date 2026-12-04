@@ -79,5 +79,7 @@ fn main() -> Result<(), String> {
 mod host_resource_cache;
 #[cfg(target_os = "ios")]
 mod ios_host;
+#[cfg(all(target_os = "ios", feature = "ios-perf-capture"))]
+mod ios_perf_capture;
 #[cfg(target_os = "ios")]
 fn main() { ios_host::main(); }

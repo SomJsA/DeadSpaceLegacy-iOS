@@ -9,6 +9,26 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <mach/mach.h>
+#include <stddef.h>
+
+bool touchhle_ios_perf_memory(uint64_t *resident, uint64_t *footprint) {
+    task_vm_info_data_t info = {0};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    kern_return_t result = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count);
+    size_t required_bytes = offsetof(task_vm_info_data_t, phys_footprint) + sizeof(info.phys_footprint);
+    if (result != KERN_SUCCESS || count * sizeof(integer_t) < required_bytes)
+        return false;
+    *resident = info.resident_size;
+    *footprint = info.phys_footprint;
+    return true;
+}
+
+int32_t touchhle_ios_perf_thermal_state(void) {
+    @autoreleasepool {
+        return (int32_t)NSProcessInfo.processInfo.thermalState;
+    }
+}
 
 int32_t touchhle_ios_fps_limit_preference(void) {
     @autoreleasepool {

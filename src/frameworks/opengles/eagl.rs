@@ -1225,6 +1225,8 @@ pub const CLASSES: ClassExports = objc_classes! {
             .readback_fbo;
         // re-borrow
         let read_result = {
+            #[cfg(feature = "ios-perf-capture")]
+            let _timing = crate::ds_execution_profile::exact_host_scope("<EAGL-readback>");
             let maybe_gles = super::sync_context(
                 &mut env.framework_state.opengles,
                 &mut env.objc,
@@ -1278,6 +1280,8 @@ pub const CLASSES: ClassExports = objc_classes! {
         // so the compositor's 60Hz throttle doesn't suppress this tick;
         // recomposite_if_necessary still updates its internal scheduler so
         // NSRunLoop-driven ticks remain rate-limited.
+        #[cfg(feature = "ios-perf-capture")]
+        let _timing = crate::ds_execution_profile::exact_host_scope("<EAGL-composition>");
         crate::frameworks::core_animation::recomposite_if_necessary(env, true);
     }
 
@@ -1313,6 +1317,8 @@ pub const CLASSES: ClassExports = objc_classes! {
 mod frame_pacing;
 
 fn finish_present_pacing(env: &mut Environment, deadline: Option<Instant>) {
+    #[cfg(feature = "ios-perf-capture")]
+    let _timing = crate::ds_execution_profile::exact_host_scope("<present-pacing>");
     if let Some(remaining) = frame_pacing::remaining(deadline, Instant::now()) {
         env.sleep(remaining);
     }

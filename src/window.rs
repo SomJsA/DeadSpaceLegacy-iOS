@@ -600,6 +600,8 @@ pub fn host_screen_size() -> Option<(u32, u32)> {
 /// Frames presented so far (bumped in the EAGL present path). Used as the clock
 /// for the scripted-input executor below.
 pub static DS_FRAME_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(all(target_os = "ios", feature = "ios-perf-capture"))]
+pub static DS_PERF_HOST_SWAPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 struct DsFrameHistory {
     last_present: Option<std::time::Instant>,
@@ -4069,7 +4071,11 @@ impl Window {
         #[cfg(target_os = "ios")]
         {
             crate::ios_text::present(self.window.raw());
+            #[cfg(feature = "ios-perf-capture")]
+            let _swap_timing = crate::ds_execution_profile::exact_host_scope("<SDL-swap>");
             crate::ios_sdl::swap_window(self.window.raw());
+            #[cfg(feature = "ios-perf-capture")]
+            DS_PERF_HOST_SWAPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         #[cfg(not(target_os = "ios"))]
         self.window.gl_swap_window();
