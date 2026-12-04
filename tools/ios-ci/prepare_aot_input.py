@@ -166,7 +166,10 @@ def describe_macho(data):
             for address, modes in sorted(isa_modes.items())
         ],
         "data_in_code": exclusions,
-        "initializers": initializers,
+        "initializers": [
+            {"address": address & ~1, "isa": "thumb" if address & 1 else "arm"}
+            for address in initializers
+        ],
         "stub_sections": stub_sections,
     }
 
