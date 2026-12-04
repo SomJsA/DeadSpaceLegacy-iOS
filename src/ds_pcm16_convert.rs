@@ -10,7 +10,7 @@ use crate::cpu::Cpu;
 use crate::ds_signal_filter::checked_bytes;
 use crate::ds_skin_math::{
     bounds::{overlap, span},
-    policy::{choose, Action, Mode},
+    policy::{choose, interpreter_kernel_fpscr, Action, Mode},
 };
 use crate::mem::{ConstVoidPtr, Mem, MutPtr};
 use crate::Environment;
@@ -20,7 +20,6 @@ use std::time::Instant;
 const ENTRY: u32 = 0x0052_9440;
 const PUSH: u32 = 0xe92d_40f0;
 const BKPT: u32 = 0xe120_0070;
-const FP_FLAGS: u32 = 0x9f;
 const ORIGINAL_SHA256: [u8; 32] = [
     0x33, 0x00, 0xac, 0x2e, 0xc9, 0xc9, 0x3c, 0x7f, 0xaf, 0x45, 0x54, 0x1e, 0x2c, 0x65, 0x5a, 0x5b,
     0x96, 0x5d, 0xcf, 0xf2, 0xd1, 0x6d, 0xfa, 0xae, 0x0a, 0x87, 0xd7, 0x7d, 0xb0, 0xdd, 0xb7, 0x5b,
@@ -53,6 +52,7 @@ pub(crate) fn prime(env: &mut Environment) {
     let mode = Mode::parse(requested.as_deref());
     if !cfg!(target_arch = "aarch64")
         || mode == Mode::Off
+        || env.cpu.backend_name() != "interpreter"
         || env.bundle.bundle_identifier() != "com.ea.deadspace.bv"
         || env.bundle.bundle_version() != "1.3.34"
     {
@@ -115,12 +115,13 @@ impl Conversion {
                 samples.as_mut_ptr(),
             )
         };
-        (flags != u32::MAX).then_some(Self {
+        let fpscr = interpreter_kernel_fpscr(fpscr, flags)?;
+        Some(Self {
             output,
             step_bytes: output_stride as usize * 2,
             output_size,
             samples,
-            fpscr: fpscr | (flags & FP_FLAGS),
+            fpscr,
         })
     }
 

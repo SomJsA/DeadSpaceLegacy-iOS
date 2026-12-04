@@ -9,7 +9,7 @@ use crate::abi::GuestFunction;
 use crate::cpu::Cpu;
 use crate::ds_skin_math::{
     bounds::{overlap, span},
-    policy::{choose, Action, Mode},
+    policy::{choose, interpreter_kernel_fpscr, Action, Mode},
 };
 use crate::mem::{ConstVoidPtr, Mem, MutPtr};
 use crate::Environment;
@@ -19,7 +19,6 @@ use std::time::Instant;
 const ENTRY: u32 = 0x0005_d698;
 const PUSH: u32 = 0xe92d_40f0;
 const BKPT: u32 = 0xe120_0070;
-const FP_FLAGS: u32 = 0x9f;
 const MAX_TAPS: u32 = 128;
 const ORIGINAL_SHA256: [u8; 32] = [
     0xaa, 0x07, 0x45, 0x7f, 0x18, 0x9a, 0x65, 0x14, 0x79, 0xe5, 0x08, 0x0d, 0x40, 0x73, 0x81, 0x65,
@@ -58,6 +57,7 @@ pub(crate) fn prime(env: &mut Environment) {
     let mode = Mode::parse(requested.as_deref());
     if !cfg!(target_arch = "aarch64")
         || mode == Mode::Off
+        || env.cpu.backend_name() != "interpreter"
         || env.bundle.bundle_identifier() != "com.ea.deadspace.bv"
         || env.bundle.bundle_version() != "1.3.34"
     {
@@ -229,10 +229,8 @@ pub(crate) fn handle_breakpoint(env: &mut Environment) -> bool {
     let candidate = if action != Action::Native {
         Filter::read(&env.mem, env.cpu.regs()[0]).and_then(|filter| {
             let (output, flags) = filter.calculate(&env.mem)?;
-            Some((
-                filter.result_words(output),
-                original_fpscr | (flags & FP_FLAGS),
-            ))
+            let fpscr = interpreter_kernel_fpscr(original_fpscr, flags)?;
+            Some((filter.result_words(output), fpscr))
         })
     } else {
         None
