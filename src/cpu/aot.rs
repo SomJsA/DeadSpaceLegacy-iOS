@@ -200,6 +200,7 @@ impl AccessCounts {
 struct AotProfile {
     window_start: Option<(Instant, u64)>,
     counters: AotCounters,
+    native_pages: Option<NativePageProfile>,
 }
 
 impl AotProfile {
@@ -207,6 +208,9 @@ impl AotProfile {
         let Some((start, start_frame)) = self.window_start else {
             self.window_start = Some((now, frame));
             self.counters = AotCounters::default();
+            if let Some(profile) = &mut self.native_pages {
+                profile.pages.clear();
+            }
             return;
         };
         let elapsed = now.saturating_duration_since(start);
@@ -228,6 +232,86 @@ impl AotProfile {
             counts.reads.failures,
             counts.writes.failures,
         );
+        if let Some(profile) = &mut self.native_pages {
+            profile.present(start_frame, frame);
+        }
+    }
+}
+
+#[derive(Default)]
+struct NativePageSample {
+    calls: u64,
+    ticks: u64,
+    wall_ns: u128,
+    peak_key: u32,
+    peak_ns: u128,
+}
+
+struct NativePageProfile {
+    random: u32,
+    pages: BTreeMap<u32, NativePageSample>,
+}
+
+impl NativePageProfile {
+    const SAMPLE_MASK: u32 = 63;
+    const TOP_PAGES: usize = 12;
+
+    fn new() -> Self {
+        Self {
+            random: 0x9586_f924,
+            pages: BTreeMap::new(),
+        }
+    }
+
+    fn should_sample(&mut self) -> bool {
+        // Vary the interval so regular guest loops do not align with the sampler.
+        self.random ^= self.random << 13;
+        self.random ^= self.random >> 17;
+        self.random ^= self.random << 5;
+        self.random & Self::SAMPLE_MASK == 0
+    }
+
+    fn record(&mut self, key: u32, ticks: u64, elapsed: Duration) {
+        let sample = self.pages.entry(key & !0x3ff).or_default();
+        let wall_ns = elapsed.as_nanos();
+        sample.calls += 1;
+        sample.ticks += ticks;
+        sample.wall_ns += wall_ns;
+        if wall_ns > sample.peak_ns {
+            sample.peak_key = key;
+            sample.peak_ns = wall_ns;
+        }
+    }
+
+    fn present(&mut self, start_frame: u64, frame: u64) {
+        let mut pages: Vec<_> = std::mem::take(&mut self.pages).into_iter().collect();
+        pages.sort_unstable_by_key(|(page, sample)| (std::cmp::Reverse(sample.wall_ns), *page));
+        let (calls, ticks, wall_ns) =
+            pages
+                .iter()
+                .fold((0, 0, 0), |(calls, ticks, wall), (_, sample)| {
+                    (
+                        calls + sample.calls,
+                        ticks + sample.ticks,
+                        wall + sample.wall_ns,
+                    )
+                });
+        log!(
+            "[DSAOT-pages] first_frame_exclusive={start_frame} last_frame={frame} sample_mean_period={} page_bytes=1024 sampled_dispatches={calls} sampled_ticks={ticks} sampled_native_wall_ns={wall_ns} pages={} reported_pages={}",
+            Self::SAMPLE_MASK + 1,
+            pages.len(),
+            pages.len().min(Self::TOP_PAGES),
+        );
+        for (page, sample) in pages.into_iter().take(Self::TOP_PAGES) {
+            log!(
+                "[DSAOT-page] last_frame={frame} page={page:#010x} sampled_dispatches={} sampled_ticks={} sampled_native_wall_ns={} peak_entry_key={:#010x} peak_native_wall_ns={}",
+                sample.calls,
+                sample.ticks,
+                sample.wall_ns,
+                sample.peak_key,
+                sample.peak_ns,
+            );
+        }
     }
 }
 
@@ -245,14 +329,20 @@ pub(super) struct AotCpu {
 
 impl AotCpu {
     pub fn new() -> Self {
+        let sample_pages = std::env::var("TOUCHHLE_DS_AOT_PAGE_PROFILE").as_deref() == Ok("1");
+        let profile = sample_pages || std::env::var("TOUCHHLE_DS_AOT_PROFILE").as_deref() == Ok("1");
         Self {
             context: AotContext::new(),
             abi_version: linked_abi_version(),
             arm_patches: BTreeMap::new(),
             reported_translation: false,
             reservation: None,
-            profile: (std::env::var("TOUCHHLE_DS_AOT_PROFILE").as_deref() == Ok("1"))
-                .then(|| Box::new(AotProfile::default())),
+            profile: profile.then(|| {
+                Box::new(AotProfile {
+                    native_pages: sample_pages.then(NativePageProfile::new),
+                    ..AotProfile::default()
+                })
+            }),
         }
     }
 
@@ -392,16 +482,26 @@ impl AotCpu {
                 reservation: &mut self.reservation,
             };
             let status = if COUNT {
-                let counters = &mut self.profile.as_mut().unwrap().counters;
+                let profile = self.profile.as_mut().unwrap();
+                let sample = profile
+                    .native_pages
+                    .as_mut()
+                    .is_some_and(NativePageProfile::should_sample);
                 let mut memory = CountedMemoryBridge {
                     base: bridge,
-                    counters,
+                    counters: &mut profile.counters,
                 };
                 frame.memory = std::ptr::from_mut(&mut memory).cast();
+                let start = sample.then(Instant::now);
                 let status = unsafe { dispatch(&mut frame, key) };
+                let elapsed = start.map(|start| start.elapsed());
                 frame.memory = std::ptr::null_mut();
+                let ticks_used = before.saturating_sub(frame.ticks_left);
                 memory.counters.native_dispatches += 1;
-                memory.counters.native_ticks += before.saturating_sub(frame.ticks_left);
+                memory.counters.native_ticks += ticks_used;
+                if let (Some(elapsed), Some(pages)) = (elapsed, &mut profile.native_pages) {
+                    pages.record(key, ticks_used, elapsed);
+                }
                 status
             } else {
                 let mut memory = bridge;
@@ -890,6 +990,46 @@ mod tests {
         assert_eq!(cpu.run_or_step(&mut memory, None), CpuState::Normal);
         assert_eq!(cpu.regs()[0], 1);
         assert_eq!(read_word(&memory, 0x3000), Some(0xaabb_ccdd));
+    }
+
+    #[test]
+    fn page_profile_samples_and_buckets_without_changing_guest_dispatch() {
+        let mut pages = NativePageProfile::new();
+        let hits = (0..65_536).filter(|_| pages.should_sample()).count();
+        assert!((900..1150).contains(&hits));
+
+        pages.record(0x6001, 7, Duration::from_nanos(45));
+        pages.record(0x63fc, 9, Duration::from_nanos(65));
+        pages.record(0x6400, 1, Duration::from_nanos(120));
+        let page = &pages.pages[&0x6000];
+        assert_eq!((page.calls, page.ticks, page.wall_ns), (2, 16, 110));
+        assert_eq!((page.peak_key, page.peak_ns), (0x63fc, 65));
+        assert_eq!(pages.pages.len(), 2);
+
+        // Arrange for the very first translated call to be sampled.
+        let random = (1..2048)
+            .find(|&seed| {
+                pages.random = seed;
+                pages.should_sample()
+            })
+            .unwrap();
+        pages.random = random;
+        let mut cpu = AotCpu::new();
+        cpu.profile = Some(Box::new(AotProfile {
+            native_pages: Some(pages),
+            ..AotProfile::default()
+        }));
+        let mut memory = Mem::new();
+        cpu.context.regs[Cpu::PC] = 0x1000;
+        assert_eq!(
+            cpu.run(&mut memory, None, |_, _| None, |_| None),
+            CpuState::Normal
+        );
+        assert_eq!(cpu.context.regs[Cpu::PC], 0x1004);
+        let profile = cpu.profile.as_ref().unwrap();
+        assert_eq!(profile.counters.native_ticks, 1);
+        let sample = &profile.native_pages.as_ref().unwrap().pages[&0x1000];
+        assert_eq!((sample.calls, sample.ticks), (1, 1));
     }
 
     #[test]
