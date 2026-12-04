@@ -217,9 +217,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         Ok(guest_func) => guest_func.addr_with_thumb_bit(),
         Err(_) => {
             log!("Error: _objc_msgSend not found! Returning dummy IMP.");
-            let ptr: crate::mem::MutPtr<u16> = mem.alloc(2).cast();
-            mem.write(ptr, 0x4770);
-            ptr.to_bits() | 1
+            dyld.create_thumb_return_stub(mem).addr_with_thumb_bit()
         }
     }
 }
@@ -527,9 +525,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         Ok(guest_func) => guest_func.addr_with_thumb_bit(),
         Err(_) => {
             log!("Error: _objc_msgSend not found! Returning dummy IMP.");
-            let ptr: crate::mem::MutPtr<u16> = mem.alloc(2).cast();
-            mem.write(ptr, 0x4770);
-            ptr.to_bits() | 1
+            dyld.create_thumb_return_stub(mem).addr_with_thumb_bit()
         }
     }
 }

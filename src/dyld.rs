@@ -1818,6 +1818,17 @@ impl Dyld {
         Ok(function_ptr)
     }
 
+    pub fn create_thumb_return_stub(&mut self, mem: &mut Mem) -> GuestFunction {
+        const BX_LR: u16 = 0x4770;
+        let ptr: MutPtr<u16> = mem.alloc(2).cast();
+        mem.write(ptr, BX_LR);
+        let address = ptr.to_bits() | 1;
+        #[cfg(feature = "cpu-aot-strict")]
+        self.aot_thunks
+            .insert(address, (u32::from(BX_LR), HostThunk::Return));
+        GuestFunction::from_addr_with_thumb_bit(address)
+    }
+
     pub fn create_guest_function(
         &mut self,
         mem: &mut Mem,
