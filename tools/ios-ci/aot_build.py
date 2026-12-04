@@ -108,10 +108,13 @@ def assert_native_dispatch(nm_output):
 
 def accept_precompiled_objects(directory, receipt, root, output):
     # Import lazily: the standalone compiler uses the source-list helpers above.
-    from compile_aot_objects import FLAGS, TARGET, check_object
+    from compile_aot_objects import OPTIMIZATION_LEVELS, TARGET, check_object, compile_flags
 
     manifest = json.loads((directory / "aot-objects.json").read_text(encoding="utf-8"))
-    if (manifest.get("schema"), manifest.get("target"), manifest.get("flags")) != (1, TARGET, list(FLAGS)):
+    flags = manifest.get("flags")
+    if (manifest.get("schema"), manifest.get("target")) != (1, TARGET) or flags not in [
+        list(compile_flags(level)) for level in OPTIMIZATION_LEVELS
+    ]:
         raise ValueError("AOT object set has the wrong target or compiler flags")
     expected = {
         "abi_sha256": digest(root / "src/cpu/aot_abi.h"),
@@ -139,5 +142,6 @@ def accept_precompiled_objects(directory, receipt, root, output):
     with list_path.open("w", encoding="utf-8", newline="\n") as links:
         links.write("\n".join(item["path"] for item in added) + "\n")
     receipt["cross_compiler"] = manifest["compiler"]
+    receipt["cross_compiler_optimization"] = flags[-1]
     receipt["compiled_inputs"].extend(added)
     return list_path

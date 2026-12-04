@@ -14,10 +14,15 @@ from aot_build import assert_link_inputs, digest, write_link_inputs
 
 
 TARGET = "arm64-apple-ios15.0"
-FLAGS = (
+REQUIRED_FLAGS = (
     f"--target={TARGET}", "-std=c11", "-ffreestanding", "-ffp-contract=off",
-    "-fno-fast-math", "-Werror", "-O2",
+    "-fno-fast-math", "-Werror",
 )
+OPTIMIZATION_LEVELS = (1, 2)
+
+
+def compile_flags(level):
+    return (*REQUIRED_FLAGS, f"-O{level}")
 
 
 def check_object(path):
@@ -43,17 +48,18 @@ def check_object(path):
         raise ValueError(f"Expected iPhoneOS 15.0 device object: {path.name}")
 
 
-def compile_objects(clang, code, output, abi, helpers, jobs, reuse=()):
+def compile_objects(clang, code, output, abi, helpers, jobs, reuse=(), opt_level=2):
     if output.exists():
         raise ValueError("AOT object output already exists")
     if jobs < 1:
         raise ValueError("AOT compile jobs must be positive")
+    flags = compile_flags(opt_level)
     fingerprint = {
         "schema": 1,
         "target": TARGET,
         "compiler": subprocess.check_output([str(clang), "--version"], text=True).splitlines()[0],
         "compiler_sha256": digest(clang),
-        "flags": list(FLAGS),
+        "flags": list(flags),
         "abi_sha256": digest(abi / "aot_abi.h"),
         "helper_sha256": digest(helpers / "native.h"),
     }
@@ -87,7 +93,7 @@ def compile_objects(clang, code, output, abi, helpers, jobs, reuse=()):
                     shutil.copyfile(candidate, obj)
                     reused = digest(obj) == artifact["sha256"]
             if not reused:
-                subprocess.run([str(clang), *FLAGS, "-I", str(abi), "-I", str(helpers),
+                subprocess.run([str(clang), *flags, "-I", str(abi), "-I", str(helpers),
                                 "-c", str(to_compile), "-o", str(obj)], check=True)
             check_object(obj)
             return {"name": obj.name, "size": obj.stat().st_size, "sha256": digest(obj),
@@ -116,12 +122,13 @@ def main():
     parser.add_argument("--aot-code", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument("--opt-level", type=int, choices=OPTIMIZATION_LEVELS, default=2)
     parser.add_argument("--reuse", type=Path, action="append", default=[],
                         help="previous verified object directory (repeatable)")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[2]
     compile_objects(args.clang, args.aot_code, args.output, root / "src/cpu",
-                    root / "tools/ios-ci/guest_aot", args.jobs, args.reuse)
+                    root / "tools/ios-ci/guest_aot", args.jobs, args.reuse, args.opt_level)
 
 
 if __name__ == "__main__":
