@@ -76,6 +76,12 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
     if env.window.is_none() {
         return None;
     }
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    if let Some(deadline) =
+        crate::ios_surface_present::live_direct_compositor_deadline(force, Instant::now())
+    {
+        return Some(deadline);
+    }
 
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     {

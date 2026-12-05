@@ -7,7 +7,7 @@ use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Once, OnceLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::ios_surface_metrics::{Aggregate, DropReason, Event};
 use crate::ios_surface_queue::SurfaceQueue;
@@ -175,9 +175,11 @@ struct LiveDirectFrame {
     generation: u64,
     previous_present: u64,
     draws: u64,
+    accepted_at: Instant,
     sealed: bool,
     composing: bool,
     publication: Submission,
+    compositor_defer_until: Option<Instant>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -353,6 +355,7 @@ pub(crate) fn begin_live_direct_frame(
     {
         return false;
     }
+    let prepare_started = Instant::now();
     let Some(surface) = Surface::new((960, 1440)) else {
         log!("[IOSPerf] IOSurface live event=rejected reason=allocation accepted=0 retired=0 aborted=0");
         return false;
@@ -371,6 +374,13 @@ pub(crate) fn begin_live_direct_frame(
     };
     match status {
         1 => {
+            static DEFER_UNFORCED: OnceLock<bool> = OnceLock::new();
+            let accepted_at = Instant::now();
+            let compositor_defer_until = DEFER_UNFORCED
+                .get_or_init(|| {
+                    std::env::var("TOUCHHLE_IOS_SURFACE_LIVE_DEFER_UNFORCED").as_deref() == Ok("1")
+                })
+                .then(|| accepted_at + Duration::from_millis(200));
             LIVE_DIRECT_FRAME.with(|active| {
                 *active.borrow_mut() = Some(LiveDirectFrame {
                     surface,
@@ -380,14 +390,17 @@ pub(crate) fn begin_live_direct_frame(
                     generation,
                     previous_present,
                     draws: 0,
+                    accepted_at,
                     sealed: false,
                     composing: false,
                     publication: Submission::default(),
+                    compositor_defer_until,
                 });
             });
             DIRECT_FRAME_OPEN.store(true, Ordering::Relaxed);
             log!("[IOSPerf] IOSurface live event=accepted accepted=1 retired=0 aborted=0 \
-                 generation={generation} previous_present={previous_present} fbo={framebuffer} color_rb={color}");
+                 generation={generation} previous_present={previous_present} fbo={framebuffer} \
+                 color_rb={color} prepare_us={}", (accepted_at - prepare_started).as_micros());
             true
         }
         0xd502 | 0xd504 => {
@@ -400,6 +413,25 @@ pub(crate) fn begin_live_direct_frame(
             false
         }
     }
+}
+
+/// One deadline per accepted producer frame. Repeated unforced calls cannot
+/// extend it, and a forced composition always takes its normal path.
+pub(crate) fn live_direct_compositor_deadline(force: bool, now: Instant) -> Option<Instant> {
+    if force || !DIRECT_FRAME_OPEN.load(Ordering::Relaxed) || !gl_context_trusted() {
+        return None;
+    }
+    let deadline =
+        LIVE_DIRECT_FRAME.with(|active| active.borrow().as_ref()?.compositor_defer_until)?;
+    if now >= deadline {
+        log_once!("[IOSPerf] IOSurface live unforced composition hold expired");
+        return None;
+    }
+    if !unsafe { touchhle_ios_surface_direct_frame_current() } {
+        return None;
+    }
+    log_once!("[IOSPerf] IOSurface live deferred unforced composition for the accepted frame (200 ms limit)");
+    Some(deadline)
 }
 
 pub(crate) fn live_direct_draw(context: u32, framebuffer: Option<u32>) {
@@ -685,8 +717,9 @@ fn finish_live_direct_frame(reason: &str, present_owner: Option<u32>) -> bool {
                     "[IOSPerf] IOSurface live event=restored reason={reason} accepted=1 \
                      retired={retired} aborted={aborted} generation={generation} \
                      previous_present={previous_present} draws={draws} \
-                     copy_fbo={:#x} context_restored={}",
+                     copy_fbo={:#x} context_restored={} held_us={}",
                     proof.destination_fbo, proof.prior_context_verified,
+                    (started - frame.accepted_at).as_micros(),
                 );
                 *active = None;
                 DIRECT_FRAME_OPEN.store(false, Ordering::Relaxed);
