@@ -35,6 +35,12 @@ int32_t touchhle_ios_perf_thermal_state(void) {
     }
 }
 
+bool touchhle_ios_perf_low_power_mode_enabled(void) {
+    @autoreleasepool {
+        return [NSProcessInfo.processInfo isLowPowerModeEnabled];
+    }
+}
+
 static NSString *const nativeEffectsKey = @"DSHostAdvancedLighting";
 
 bool touchhle_ios_advanced_lighting_preference(void) {

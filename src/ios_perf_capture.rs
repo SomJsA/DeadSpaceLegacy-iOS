@@ -13,6 +13,7 @@ use touchHLE::ios_frame_stages::{self, FrameStageSample};
 extern "C" {
     fn touchhle_ios_perf_memory(resident: *mut u64, footprint: *mut u64) -> bool;
     fn touchhle_ios_perf_thermal_state() -> i32;
+    fn touchhle_ios_perf_low_power_mode_enabled() -> bool;
 }
 
 pub struct Capture {
@@ -46,7 +47,11 @@ fn micros(value: libc::timeval) -> i64 {
     value.tv_sec as i64 * 1_000_000 + i64::from(value.tv_usec)
 }
 
-fn write_sample(out: &mut BufWriter<File>, start: Instant) -> io::Result<()> {
+fn write_sample(
+    out: &mut BufWriter<File>,
+    start: Instant,
+    previous_low_power_mode: &mut Option<bool>,
+) -> io::Result<()> {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
     let mut rss = 0;
     let mut footprint = 0;
@@ -59,11 +64,13 @@ fn write_sample(out: &mut BufWriter<File>, start: Instant) -> io::Result<()> {
     };
     let (presents, swaps) = touchHLE::ios_performance_present_counts();
     let thermal = unsafe { touchhle_ios_perf_thermal_state() };
+    let low_power_mode = unsafe { touchhle_ios_perf_low_power_mode_enabled() };
+    let sampled_at = unix_ms();
     writeln!(
         out,
         "{},{},{},{},{},{},{},{},{}",
         start.elapsed().as_millis(),
-        unix_ms(),
+        sampled_at,
         presents,
         swaps,
         user,
@@ -72,7 +79,14 @@ fn write_sample(out: &mut BufWriter<File>, start: Instant) -> io::Result<()> {
         if memory_ok { footprint as i64 } else { -1 },
         thermal,
     )?;
-    out.flush()
+    out.flush()?;
+    if previous_low_power_mode.replace(low_power_mode) != Some(low_power_mode) {
+        eprintln!(
+            "[IOSPerf] POWER_STATE pid={} unix_ms={sampled_at} thermal_state={thermal} low_power_mode={low_power_mode}",
+            std::process::id(),
+        );
+    }
+    Ok(())
 }
 
 fn start_frame_stages(
@@ -156,8 +170,9 @@ pub fn start(documents: &Path) -> io::Result<Capture> {
     let sampler = thread::Builder::new()
         .name("ios-perf".into())
         .spawn(move || {
+            let mut previous_low_power_mode = None;
             for _ in 0..600 {
-                write_sample(&mut cpu, start)?;
+                write_sample(&mut cpu, start, &mut previous_low_power_mode)?;
                 if let Some((out, receiver)) = frame_stages.as_mut() {
                     if let Err(error) = write_frame_stages(out, receiver) {
                         eprintln!("[IOSPerf] frame stage capture stopped: {error}");
