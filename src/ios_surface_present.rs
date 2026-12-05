@@ -5,7 +5,7 @@ use std::ffi::c_void;
 use std::num::NonZeroU32;
 use std::ptr::NonNull;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Once, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -18,7 +18,8 @@ mod submission;
 use submission::{DrawnSurface, Submission};
 #[path = "ios_live_draw_timing.rs"]
 mod draw_timing;
-use draw_timing::{ContextCheck, DrawCall, DrawTiming};
+use draw_timing::{ContextCheck, DrawCall, DrawTiming, StockDrawFrame, Summary};
+pub(crate) use draw_timing::StockDrawTarget;
 
 extern "C" {
     fn touchhle_ios_surface_create(width: u32, height: u32) -> *mut c_void;
@@ -168,7 +169,14 @@ static FBO_VERIFIED: AtomicBool = AtomicBool::new(false);
 static COPYBACK_VERIFIED: AtomicBool = AtomicBool::new(false);
 static ATTACHMENT_PROBED: Once = Once::new();
 static DIRECT_FRAME_ATTEMPTED: AtomicBool = AtomicBool::new(false);
-static DIRECT_FRAME_OPEN: AtomicBool = AtomicBool::new(false);
+const NO_DRAW_PROBE: u8 = 0;
+const DIRECT_DRAW_PROBE: u8 = 1;
+const STOCK_DRAW_PROBE: u8 = 2;
+static DRAW_PROBE: AtomicU8 = AtomicU8::new(NO_DRAW_PROBE);
+
+fn direct_frame_open() -> bool {
+    DRAW_PROBE.load(Ordering::Relaxed) == DIRECT_DRAW_PROBE
+}
 
 struct LiveDirectFrame {
     surface: Rc<Surface>,
@@ -192,29 +200,46 @@ impl LiveDirectFrame {
             return;
         }
         let Some(timing) = &self.draw_timing else { return };
-        let timing = timing.summary(self.accepted_at, until);
-        let slowest = timing.slowest;
-        log!(
-            "[IOSPerf] IOSurface live native-draw timing reason={reason} status={status:#x} \
-             generation={} previous_present={} tracked_draws={} native_calls={} hold_us={} \
-             first_start_us={:?} last_start_us={:?} last_end_us={:?} draw_total_us={} draw_max_us={} \
-             between_calls_us={} after_last_us={:?} outside_draw_us={} scope=gles2-call-wall \
-             before_context_calls={} before_context_rejected={} before_context_total_us={} before_context_max_us={} \
-             before_bind_calls={} before_bind_rejected={} before_bind_total_us={} before_bind_max_us={} \
-             slowest_ordinal={:?} slowest_start_us={:?} slowest_call={:?} slowest_mode={:x?} \
-             slowest_count={:?} slowest_index_type={:x?} slowest_guest_lr={:x?}",
-            self.generation, self.previous_present, self.draws, timing.calls, timing.hold_us,
-            timing.first_start_us, timing.last_start_us, timing.last_end_us, timing.draw_total_us,
-            timing.draw_max_us, timing.between_calls_us, timing.after_last_us, timing.outside_draw_us,
-            timing.before_context.calls, timing.before_context.rejected, timing.before_context.total_us,
-            timing.before_context.max_us, timing.before_bind.calls, timing.before_bind.rejected,
-            timing.before_bind.total_us, timing.before_bind.max_us,
-            slowest.map(|draw| draw.ordinal), slowest.map(|draw| draw.start_offset.as_micros()),
-            slowest.map(|draw| draw.call.name()), slowest.map(|draw| draw.call.mode),
-            slowest.map(|draw| draw.call.count), slowest.and_then(|draw| draw.call.index_type),
-            slowest.map(|draw| draw.call.guest_lr),
+        log_native_draw_timing(
+            "IOSurface live",
+            reason,
+            status,
+            (self.generation, self.previous_present),
+            self.draws,
+            timing.summary(self.accepted_at, until),
         );
     }
+}
+
+fn log_native_draw_timing(
+    source: &str,
+    reason: &str,
+    status: u32,
+    (generation, previous_present): (u64, u64),
+    draws: u64,
+    timing: Summary,
+) {
+    let slowest = timing.slowest;
+    log!(
+        "[IOSPerf] {source} native-draw timing reason={reason} status={status:#x} \
+         generation={} previous_present={} tracked_draws={} native_calls={} hold_us={} \
+         first_start_us={:?} last_start_us={:?} last_end_us={:?} draw_total_us={} draw_max_us={} \
+         between_calls_us={} after_last_us={:?} outside_draw_us={} scope=gles2-call-wall \
+         before_context_calls={} before_context_rejected={} before_context_total_us={} before_context_max_us={} \
+         before_bind_calls={} before_bind_rejected={} before_bind_total_us={} before_bind_max_us={} \
+         slowest_ordinal={:?} slowest_start_us={:?} slowest_call={:?} slowest_mode={:x?} \
+         slowest_count={:?} slowest_index_type={:x?} slowest_guest_lr={:x?}",
+        generation, previous_present, draws, timing.calls, timing.hold_us,
+        timing.first_start_us, timing.last_start_us, timing.last_end_us, timing.draw_total_us,
+        timing.draw_max_us, timing.between_calls_us, timing.after_last_us, timing.outside_draw_us,
+        timing.before_context.calls, timing.before_context.rejected, timing.before_context.total_us,
+        timing.before_context.max_us, timing.before_bind.calls, timing.before_bind.rejected,
+        timing.before_bind.total_us, timing.before_bind.max_us,
+        slowest.map(|draw| draw.ordinal), slowest.map(|draw| draw.start_offset.as_micros()),
+        slowest.map(|draw| draw.call.name()), slowest.map(|draw| draw.call.mode),
+        slowest.map(|draw| draw.call.count), slowest.and_then(|draw| draw.call.index_type),
+        slowest.map(|draw| draw.call.guest_lr),
+    );
 }
 
 static LIVE_DRAW_TIMING: AtomicBool = AtomicBool::new(false);
@@ -229,7 +254,87 @@ struct DirectAttachmentKey {
 
 thread_local! {
     static LIVE_DIRECT_FRAME: RefCell<Option<LiveDirectFrame>> = const { RefCell::new(None) };
+    static STOCK_DRAW_FRAME: RefCell<Option<StockDrawFrame>> = const { RefCell::new(None) };
     static VERIFIED_DIRECT_ATTACHMENT: Cell<Option<DirectAttachmentKey>> = const { Cell::new(None) };
+}
+
+pub(crate) fn stock_draw_timing_requested(previous_present: u64) -> bool {
+    static ANCHOR: OnceLock<Option<u64>> = OnceLock::new();
+    let anchor = ANCHOR.get_or_init(|| {
+        let anchor = std::env::var("TOUCHHLE_IOS_STOCK_RB_DRAW_AFTER_PRESENT")
+            .ok()?
+            .parse::<u64>()
+            .ok()?;
+        let other_surface_path = std::env::var_os("TOUCHHLE_IOS_SURFACE_LIVE_DIRECT_AFTER_PRESENT")
+            .is_some()
+            || [
+                "TOUCHHLE_IOS_SURFACE_PRESENT",
+                "TOUCHHLE_IOS_GPU_LAYER_PRESENT",
+                "TOUCHHLE_IOS_SURFACE_FBO_PROBE",
+                "TOUCHHLE_IOS_SURFACE_COPYBACK_PROBE",
+                "TOUCHHLE_IOS_SURFACE_DIRECT_ATTACHMENT_PROBE",
+            ]
+            .iter()
+            .any(|name| std::env::var(name).as_deref() == Ok("1"));
+        (anchor != 0 && !other_surface_path).then_some(anchor)
+    });
+    *anchor == Some(previous_present) && gl_context_trusted() && async_foreground()
+}
+
+pub(crate) fn begin_stock_draw_timing(target: StockDrawTarget, previous_present: u64) {
+    static ATTEMPTED: AtomicBool = AtomicBool::new(false);
+    if DRAW_PROBE.load(Ordering::Relaxed) != NO_DRAW_PROBE
+        || ATTEMPTED.swap(true, Ordering::Relaxed)
+    {
+        return;
+    }
+    STOCK_DRAW_FRAME.with(|active| {
+        *active.borrow_mut() = Some(StockDrawFrame::new(target, previous_present, Instant::now()));
+    });
+    DRAW_PROBE.store(STOCK_DRAW_PROBE, Ordering::Relaxed);
+    LIVE_DRAW_TIMING.store(true, Ordering::Relaxed);
+}
+
+fn with_stock_draw_frame<R>(f: impl FnOnce(&mut StockDrawFrame) -> R) -> Option<R> {
+    STOCK_DRAW_FRAME.with(|active| active.borrow_mut().as_mut().map(f))
+}
+
+fn finish_stock_draw_timing(reason: &str, present: bool) {
+    let Some(frame) = STOCK_DRAW_FRAME.with(|active| active.borrow_mut().take()) else {
+        return;
+    };
+    DRAW_PROBE.store(NO_DRAW_PROBE, Ordering::Relaxed);
+    LIVE_DRAW_TIMING.store(false, Ordering::Relaxed);
+    log_native_draw_timing(
+        "stock renderbuffer",
+        reason,
+        u32::from(present),
+        (frame.target.generation, frame.previous_present),
+        frame.draws,
+        frame
+            .timing
+            .summary(frame.started, frame.present_entry.unwrap_or_else(Instant::now)),
+    );
+}
+
+pub(crate) fn observe_stock_draw_present(target: Option<StockDrawTarget>, frame_number: u64) {
+    if DRAW_PROBE.load(Ordering::Relaxed) != STOCK_DRAW_PROBE {
+        return;
+    }
+    let valid = with_stock_draw_frame(|frame| {
+        target.is_some_and(|target| frame.matches_present(target, frame_number))
+    }) == Some(true);
+    if valid && async_foreground() && gl_context_trusted() {
+        finish_stock_draw_timing("present", true);
+    } else {
+        finish_stock_draw_timing("present-mismatch", false);
+    }
+}
+
+pub(crate) fn cancel_stock_draw_on_background() {
+    if DRAW_PROBE.load(Ordering::Relaxed) == STOCK_DRAW_PROBE {
+        finish_stock_draw_timing("background", false);
+    }
 }
 
 fn fbo_probes() -> (bool, bool) {
@@ -377,6 +482,7 @@ pub(crate) fn begin_live_direct_frame(
             .and_then(|value| value.parse().ok())
     });
     if !after.is_some_and(|minimum| previous_present >= minimum)
+        || DRAW_PROBE.load(Ordering::Relaxed) != NO_DRAW_PROBE
         || !VERIFIED_DIRECT_ATTACHMENT.with(|verified| {
             verified.get()
                 == Some(DirectAttachmentKey {
@@ -438,7 +544,7 @@ pub(crate) fn begin_live_direct_frame(
                 });
             });
             LIVE_DRAW_TIMING.store(time_draws, Ordering::Relaxed);
-            DIRECT_FRAME_OPEN.store(true, Ordering::Relaxed);
+            DRAW_PROBE.store(DIRECT_DRAW_PROBE, Ordering::Relaxed);
             log!("[IOSPerf] IOSurface live event=accepted accepted=1 retired=0 aborted=0 \
                  generation={generation} previous_present={previous_present} fbo={framebuffer} \
                  color_rb={color} prepare_us={}", (accepted_at - prepare_started).as_micros());
@@ -459,7 +565,7 @@ pub(crate) fn begin_live_direct_frame(
 /// One deadline per accepted producer frame. Repeated unforced calls cannot
 /// extend it, and a forced composition always takes its normal path.
 pub(crate) fn live_direct_compositor_deadline(force: bool, now: Instant) -> Option<Instant> {
-    if force || !DIRECT_FRAME_OPEN.load(Ordering::Relaxed) || !gl_context_trusted() {
+    if force || !direct_frame_open() || !gl_context_trusted() {
         return None;
     }
     let deadline =
@@ -480,6 +586,14 @@ pub(crate) fn live_direct_draw_timing_pending() -> bool {
 }
 
 pub(crate) fn arm_live_direct_draw_timing(context: u32, framebuffer: Option<u32>, guest_lr: u32) {
+    if DRAW_PROBE.load(Ordering::Relaxed) == STOCK_DRAW_PROBE {
+        with_stock_draw_frame(|frame| {
+            if frame.tracks_draw(context, framebuffer) {
+                frame.timing.armed_guest_lr = Some(guest_lr);
+            }
+        });
+        return;
+    }
     LIVE_DIRECT_FRAME.with(|active| {
         let mut active = active.borrow_mut();
         if let Some(frame) = active.as_mut().filter(|frame| {
@@ -492,16 +606,39 @@ pub(crate) fn arm_live_direct_draw_timing(context: u32, framebuffer: Option<u32>
     });
 }
 
+fn with_native_draw_timing<R>(
+    probe: u8,
+    f: impl FnOnce(Instant, &mut DrawTiming) -> R,
+) -> Option<R> {
+    match probe {
+        DIRECT_DRAW_PROBE => LIVE_DIRECT_FRAME.with(|active| {
+            let mut active = active.borrow_mut();
+            let frame = active.as_mut()?;
+            Some(f(frame.accepted_at, frame.draw_timing.as_mut()?))
+        }),
+        STOCK_DRAW_PROBE => with_stock_draw_frame(|frame| {
+            frame
+                .present_entry
+                .is_none()
+                .then(|| f(frame.started, &mut frame.timing))
+        })
+        .flatten(),
+        _ => None,
+    }
+}
+
 pub(crate) fn live_direct_native_draw_start() -> Option<(Instant, u32)> {
     if !live_direct_draw_timing_pending() {
         return None;
     }
-    let guest_lr = LIVE_DIRECT_FRAME.with(|active| {
-        let mut active = active.borrow_mut();
-        let timing = active.as_mut()?.draw_timing.as_mut()?;
-        timing.armed_guest_lr.take()
-    })?;
-    Some((Instant::now(), guest_lr))
+    let probe = DRAW_PROBE.load(Ordering::Relaxed);
+    let guest_lr = with_native_draw_timing(probe, |_, timing| timing.armed_guest_lr.take())??;
+    let start = Instant::now();
+    if probe == STOCK_DRAW_PROBE && stock_draw_expired(start) {
+        finish_stock_draw_timing("deadline", false);
+        return None;
+    }
+    Some((start, guest_lr))
 }
 
 pub(crate) fn live_direct_native_draw_end(
@@ -512,27 +649,32 @@ pub(crate) fn live_direct_native_draw_end(
 ) {
     let Some((start, guest_lr)) = start else { return };
     let end = Instant::now();
-    LIVE_DIRECT_FRAME.with(|active| {
-        if let Some(frame) = active.borrow_mut().as_mut() {
-            if let Some(timing) = &mut frame.draw_timing {
-                timing.record(
-                    frame.accepted_at,
-                    start,
-                    end,
-                    DrawCall {
-                        mode,
-                        count,
-                        index_type,
-                        guest_lr,
-                    },
-                );
-            }
-        }
+    let probe = DRAW_PROBE.load(Ordering::Relaxed);
+    with_native_draw_timing(probe, |accepted, timing| {
+        timing.record(
+            accepted,
+            start,
+            end,
+            DrawCall {
+                mode,
+                count,
+                index_type,
+                guest_lr,
+            },
+        );
     });
+    if probe == STOCK_DRAW_PROBE && stock_draw_expired(end) {
+        finish_stock_draw_timing("deadline", false);
+    }
+}
+
+fn stock_draw_expired(now: Instant) -> bool {
+    with_stock_draw_frame(|frame| frame.expired(now)) == Some(true)
 }
 
 pub(crate) fn live_direct_draw(context: u32, framebuffer: Option<u32>) {
-    if DIRECT_FRAME_OPEN.load(Ordering::Relaxed) {
+    let probe = DRAW_PROBE.load(Ordering::Relaxed);
+    if probe == DIRECT_DRAW_PROBE {
         LIVE_DIRECT_FRAME.with(|active| {
             if let Some(frame) = active.borrow_mut().as_mut() {
                 if frame.context == context && Some(frame.framebuffer) == framebuffer {
@@ -543,17 +685,24 @@ pub(crate) fn live_direct_draw(context: u32, framebuffer: Option<u32>) {
                 }
             }
         });
+    } else if probe == STOCK_DRAW_PROBE {
+        with_stock_draw_frame(|frame| {
+            if frame.tracks_draw(context, framebuffer) {
+                frame.timing.armed_guest_lr = None;
+                frame.draws += 1;
+            }
+        });
     }
 }
 
 fn direct_frame_is_sealed() -> bool {
-    DIRECT_FRAME_OPEN.load(Ordering::Relaxed)
+    direct_frame_open()
         && LIVE_DIRECT_FRAME.with(|active| active.borrow().as_ref().is_some_and(|f| f.sealed))
 }
 
 pub(crate) fn live_direct_can_publish(context: u32) -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    DIRECT_FRAME_OPEN.load(Ordering::Relaxed)
+    direct_frame_open()
         && *ENABLED.get_or_init(|| {
             std::env::var("TOUCHHLE_IOS_SURFACE_SEALED_PUBLISH").as_deref() == Ok("1")
         })
@@ -629,7 +778,7 @@ pub(crate) fn seal_live_direct_frame(context: u32, color: u32) -> Option<SealedF
 }
 
 pub(crate) fn live_direct_before_compositor() -> bool {
-    let composing = DIRECT_FRAME_OPEN.load(Ordering::Relaxed)
+    let composing = direct_frame_open()
         && LIVE_DIRECT_FRAME.with(|active| active.borrow().as_ref().is_some_and(|f| f.composing));
     if composing {
         gl_context_trusted()
@@ -641,7 +790,7 @@ pub(crate) fn live_direct_before_compositor() -> bool {
 pub(crate) type LiveDirectDraw = DrawnSurface<Surface>;
 
 pub(crate) fn live_direct_compositor_draw(surface: &Rc<Surface>) -> Option<LiveDirectDraw> {
-    if !DIRECT_FRAME_OPEN.load(Ordering::Relaxed) {
+    if !direct_frame_open() {
         return None;
     }
     LIVE_DIRECT_FRAME.with(|active| {
@@ -764,7 +913,7 @@ pub(crate) fn consume_sealed_clear(context: u32, fbo: u32, generation: u64, mask
                 frame.previous_present,
             );
             *active = None;
-            DIRECT_FRAME_OPEN.store(false, Ordering::Relaxed);
+            DRAW_PROBE.store(NO_DRAW_PROBE, Ordering::Relaxed);
         }
         status
     });
@@ -779,9 +928,6 @@ pub(crate) fn consume_sealed_clear(context: u32, fbo: u32, generation: u64, mask
 }
 
 fn finish_live_direct_frame(reason: &str, present_owner: Option<u32>) -> bool {
-    if !DIRECT_FRAME_OPEN.load(Ordering::Relaxed) {
-        return gl_context_trusted();
-    }
     LIVE_DIRECT_FRAME.with(|active| {
         let mut active = active.borrow_mut();
         let Some(frame) = active.as_ref() else {
@@ -825,7 +971,7 @@ fn finish_live_direct_frame(reason: &str, present_owner: Option<u32>) -> bool {
                 );
                 frame.report_draw_timing(started, reason, status);
                 *active = None;
-                DIRECT_FRAME_OPEN.store(false, Ordering::Relaxed);
+                DRAW_PROBE.store(NO_DRAW_PROBE, Ordering::Relaxed);
                 true
             }
             0xd503 => {
@@ -848,21 +994,59 @@ fn finish_live_direct_frame(reason: &str, present_owner: Option<u32>) -> bool {
 }
 
 pub(crate) fn live_direct_before_change(reason: &str) -> bool {
-    finish_live_direct_frame(reason, None)
+    match DRAW_PROBE.load(Ordering::Relaxed) {
+        DIRECT_DRAW_PROBE => return finish_live_direct_frame(reason, None),
+        // An unforced UIKit composite can temporarily select the internal
+        // host context. The unchanged guest drawable has no IOSurface lease.
+        STOCK_DRAW_PROBE if reason != "compositor" => finish_stock_draw_timing(reason, false),
+        _ => {}
+    }
+    gl_context_trusted()
 }
 
 pub(crate) fn live_direct_before_present(context: u32) -> bool {
-    finish_live_direct_frame("present", Some(context))
+    match DRAW_PROBE.load(Ordering::Relaxed) {
+        DIRECT_DRAW_PROBE => return finish_live_direct_frame("present", Some(context)),
+        STOCK_DRAW_PROBE => {
+            let now = Instant::now();
+            let invalid = with_stock_draw_frame(|frame| {
+                if frame.target.context != context {
+                    return Some("present-context");
+                }
+                if frame.expired(now) {
+                    return Some("deadline");
+                }
+                frame.present_entry.get_or_insert(now);
+                None
+            })
+            .unwrap_or(Some("present-mismatch"));
+            LIVE_DRAW_TIMING.store(false, Ordering::Relaxed);
+            if let Some(reason) = invalid {
+                finish_stock_draw_timing(reason, false);
+            }
+        }
+        _ => {}
+    }
+    gl_context_trusted()
 }
 
 pub(crate) fn live_direct_before_context(context: u32) -> bool {
-    let same = DIRECT_FRAME_OPEN.load(Ordering::Relaxed)
-        && LIVE_DIRECT_FRAME.with(|active| {
-            active
-                .borrow()
-                .as_ref()
-                .is_some_and(|f| f.context == context)
-        });
+    let probe = DRAW_PROBE.load(Ordering::Relaxed);
+    if probe == STOCK_DRAW_PROBE {
+        let same = with_stock_draw_frame(|frame| frame.target.context == context) == Some(true);
+        if !same {
+            finish_stock_draw_timing("context", false);
+        }
+    }
+    if probe != DIRECT_DRAW_PROBE {
+        return gl_context_trusted();
+    }
+    let same = LIVE_DIRECT_FRAME.with(|active| {
+        active
+            .borrow()
+            .as_ref()
+            .is_some_and(|f| f.context == context)
+    });
     if same {
         gl_context_trusted()
             && unsafe {
@@ -873,13 +1057,23 @@ pub(crate) fn live_direct_before_context(context: u32) -> bool {
                 }
             }
     } else {
-        live_direct_before_change("context")
+        finish_live_direct_frame("context", None)
     }
 }
 
 pub(crate) fn live_direct_before_bind(target: u32, framebuffer: u32) -> bool {
+    let probe = DRAW_PROBE.load(Ordering::Relaxed);
+    if probe == STOCK_DRAW_PROBE {
+        let same = matches!(target, 0x8d40 | 0x8ca8 | 0x8ca9)
+            && with_stock_draw_frame(|frame| frame.target.framebuffer == framebuffer) == Some(true);
+        if !same {
+            finish_stock_draw_timing("bind", false);
+        }
+    }
+    if probe != DIRECT_DRAW_PROBE {
+        return gl_context_trusted();
+    }
     let same = target == 0x8d40
-        && DIRECT_FRAME_OPEN.load(Ordering::Relaxed)
         && LIVE_DIRECT_FRAME.with(|active| {
             active
                 .borrow()
@@ -896,7 +1090,7 @@ pub(crate) fn live_direct_before_bind(target: u32, framebuffer: u32) -> bool {
                 }
             }
     } else {
-        live_direct_before_change("bind")
+        finish_live_direct_frame("bind", None)
     }
 }
 

@@ -2,6 +2,54 @@
 
 use std::time::{Duration, Instant};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StockDrawTarget {
+    pub(crate) context: u32,
+    pub(crate) drawable: u32,
+    pub(crate) framebuffer: u32,
+    pub(crate) color: u32,
+    pub(crate) generation: u64,
+}
+
+/// Observation state only. It does not manage or require a native surface.
+pub(super) struct StockDrawFrame {
+    pub(super) target: StockDrawTarget,
+    pub(super) previous_present: u64,
+    pub(super) started: Instant,
+    pub(super) present_entry: Option<Instant>,
+    pub(super) draws: u64,
+    pub(super) timing: DrawTiming,
+}
+
+impl StockDrawFrame {
+    pub(super) fn new(target: StockDrawTarget, previous_present: u64, started: Instant) -> Self {
+        Self {
+            target,
+            previous_present,
+            started,
+            present_entry: None,
+            draws: 0,
+            timing: DrawTiming::default(),
+        }
+    }
+
+    pub(super) fn expired(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.started) >= Duration::from_secs(1)
+    }
+
+    pub(super) fn tracks_draw(&self, context: u32, framebuffer: Option<u32>) -> bool {
+        self.present_entry.is_none()
+            && self.target.context == context
+            && Some(self.target.framebuffer) == framebuffer
+    }
+
+    pub(super) fn matches_present(&self, target: StockDrawTarget, frame: u64) -> bool {
+        self.present_entry.is_some()
+            && self.target == target
+            && self.previous_present.checked_add(1) == Some(frame)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct DrawTiming {
     pub(super) armed_guest_lr: Option<u32>,
@@ -298,5 +346,49 @@ mod tests {
         let slowest = summary.slowest.unwrap();
         assert_eq!(slowest.ordinal, 1);
         assert_eq!(slowest.call, ELEMENTS);
+    }
+
+    #[test]
+    fn stock_draw_report_requires_matching_drawable_binding_and_next_present() {
+        let started = Instant::now();
+        let target = StockDrawTarget {
+            context: 1,
+            drawable: 2,
+            framebuffer: 3,
+            color: 4,
+            generation: 5,
+        };
+        let mut frame = StockDrawFrame::new(target, 6346, started);
+        assert!(frame.tracks_draw(1, Some(3)));
+        assert!(!frame.tracks_draw(6, Some(3)));
+        assert!(!frame.tracks_draw(1, Some(6)));
+        assert!(!frame.matches_present(target, 6347));
+        frame.present_entry = Some(started + Duration::from_millis(45));
+        assert!(!frame.tracks_draw(1, Some(3)));
+        assert!(frame.matches_present(target, 6347));
+        for changed in [
+            StockDrawTarget {
+                context: 6,
+                ..target
+            },
+            StockDrawTarget {
+                drawable: 6,
+                ..target
+            },
+            StockDrawTarget {
+                framebuffer: 6,
+                ..target
+            },
+            StockDrawTarget { color: 6, ..target },
+            StockDrawTarget {
+                generation: 6,
+                ..target
+            },
+        ] {
+            assert!(!frame.matches_present(changed, 6347));
+        }
+        assert!(!frame.matches_present(target, 6348));
+        assert!(!frame.expired(started + Duration::from_millis(999)));
+        assert!(frame.expired(started + Duration::from_secs(1)));
     }
 }

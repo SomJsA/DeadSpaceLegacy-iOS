@@ -2860,6 +2860,8 @@ impl Window {
                 }
                 E::AppWillEnterBackground { .. } => {
                     log!("Received app-will-resign-active event.");
+                    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+                    crate::ios_surface_present::cancel_stock_draw_on_background();
                     if self.high_priority_event.is_none() {
                         self.high_priority_event = Some(Event::AppWillResignActive);
                     }

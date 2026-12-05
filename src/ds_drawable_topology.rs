@@ -11,6 +11,8 @@ const READ_FRAMEBUFFER: u32 = 0x8ca8;
 const RENDERBUFFER: u32 = 0x8d41;
 const TEXTURE: u32 = 0x1702;
 const COLOR_ATTACHMENT0: u32 = 0x8ce0;
+#[cfg(target_os = "ios")]
+const CLEAR_BUFFER_BITS: u32 = 0x4000 | 0x0100 | 0x0400; // color, depth, stencil
 const QUERY_LIMIT: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -88,6 +90,7 @@ struct Topology {
     previous: Option<FirstColorOp>,
     scissor: Option<bool>,
     color_mask: Option<bool>,
+    stock_draw_timing: bool,
     frames: u64,
     first_counts: [u64; 6],
     direct_frame: DirectFrame,
@@ -226,6 +229,7 @@ impl Topology {
 mod ios {
     use super::*;
     use crate::gles::GLES;
+    use crate::ios_surface_present::StockDrawTarget;
     use crate::{objc::id, Environment};
     use std::cell::RefCell;
     use std::sync::OnceLock;
@@ -267,6 +271,10 @@ mod ios {
         ACTIVE.with(|active| {
             let mut state = active.borrow_mut();
             state.reset(context.to_bits(), drawable.to_bits(), rb, alias);
+            state.stock_draw_timing = dimensions == (960, 1440)
+                && env.options.scale_hack.get() == 3
+                && env.options.force_composition
+                && !env.options.fast_present;
             log!(
                 "[IODrawable] start gen={} context={:#x} drawable={:#x} rb={} host_alias_setup={} \
                  size={}x{} api=GLES2 msaa=1",
@@ -451,8 +459,23 @@ mod ios {
         with_context(context, |state| state.color_mask = Some(all));
     }
 
-    pub(crate) fn clear(context: Option<u32>, gles: &mut dyn GLES, mask: u32) -> bool {
+    fn stock_draw_target(state: &Topology, framebuffer: u32) -> StockDrawTarget {
+        StockDrawTarget {
+            context: state.context,
+            drawable: state.drawable,
+            framebuffer,
+            color: state.drawable_rb,
+            generation: state.generation,
+        }
+    }
+
+    pub(crate) fn clear(
+        context: Option<u32>,
+        gles: &mut dyn GLES,
+        mask: u32,
+    ) -> (bool, Option<(StockDrawTarget, u64)>) {
         let mut consumed = false;
+        let mut stock = None;
         with_context(context, |state| {
             if state.first.is_none() && state.is_drawable(state.draw) == Some(true) {
                 if state.scissor.is_none() || state.color_mask.is_none() {
@@ -475,28 +498,35 @@ mod ios {
                     state.note_color(state.clear_op());
                     return;
                 }
-                if crate::ios_surface_present::direct_attachment_probe_pending() {
-                    crate::ios_surface_present::probe_direct_attachment(
+                let previous_present =
+                    crate::window::DS_FRAME_COUNTER.load(std::sync::atomic::Ordering::Relaxed);
+                if state.stock_draw_timing
+                    && mask & !CLEAR_BUFFER_BITS == 0
+                    && crate::ios_surface_present::stock_draw_timing_requested(previous_present)
+                {
+                    stock = Some((stock_draw_target(state, fbo), previous_present));
+                } else {
+                    if crate::ios_surface_present::direct_attachment_probe_pending() {
+                        crate::ios_surface_present::probe_direct_attachment(
+                            state.context,
+                            fbo,
+                            state.drawable_rb,
+                            state.generation,
+                        );
+                    }
+                    consumed = crate::ios_surface_present::begin_live_direct_frame(
                         state.context,
                         fbo,
                         state.drawable_rb,
                         state.generation,
+                        previous_present,
+                        mask,
                     );
                 }
-                let previous_present =
-                    crate::window::DS_FRAME_COUNTER.load(std::sync::atomic::Ordering::Relaxed);
-                consumed = crate::ios_surface_present::begin_live_direct_frame(
-                    state.context,
-                    fbo,
-                    state.drawable_rb,
-                    state.generation,
-                    previous_present,
-                    mask,
-                );
             }
             state.note_color(state.clear_op());
         });
-        consumed
+        (consumed, stock)
     }
 
     pub(crate) fn arm_native_draw_timing(context: Option<u32>, guest_lr: Option<u32>) {
@@ -593,6 +623,7 @@ mod ios {
 
     pub(crate) fn present(context: id, drawable: id, rb: u32, frame: u64) {
         if enabled() {
+            let mut stock = None;
             with_context(Some(context.to_bits()), |state| {
                 if state.drawable != drawable.to_bits() || state.drawable_rb != rb {
                     log!(
@@ -604,6 +635,13 @@ mod ios {
                     return;
                 }
                 let direct = std::mem::take(&mut state.direct_frame).evidence();
+                if state.stock_draw_timing {
+                    if let DirectEvidence::ObservedFullClear(fbo) = direct {
+                        if state.draw == Some(fbo) && state.read == Some(fbo) {
+                            stock = Some(stock_draw_target(state, fbo));
+                        }
+                    }
+                }
                 if matches!(direct, DirectEvidence::ObservedFullClear(_)) {
                     state.direct_full_clear_frames += 1;
                 }
@@ -615,6 +653,7 @@ mod ios {
                         state.generation, state.read, state.draw, state.direct_full_clear_frames, state.frames, state.first_counts);
                 }
             });
+            crate::ios_surface_present::observe_stock_draw_present(stock, frame);
         }
     }
 }

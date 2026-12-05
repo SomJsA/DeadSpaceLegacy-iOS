@@ -5331,15 +5331,21 @@ fn glClear(env: &mut Environment, mask: GLbitfield) {
     let topology = if mask & gles11::COLOR_BUFFER_BIT != 0 { drawable_topology_context(env) } else { None };
     with_ctx_and_mem(env, |gles, _mem| unsafe {
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
-        {
-            if crate::ds_drawable_topology::clear(topology, gles, mask)
+        let stock = {
+            let (consumed, stock) = crate::ds_drawable_topology::clear(topology, gles, mask);
+            if consumed
                 || topology.is_some() && !crate::ios_surface_present::gl_context_trusted()
                 || !crate::ios_surface_present::live_direct_before_untracked_clear()
             {
                 return;
             }
+            stock
+        };
+        gles.Clear(mask);
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        if let Some((target, previous_present)) = stock {
+            crate::ios_surface_present::begin_stock_draw_timing(target, previous_present);
         }
-        gles.Clear(mask)
     });
 }
 fn glClearColor(
