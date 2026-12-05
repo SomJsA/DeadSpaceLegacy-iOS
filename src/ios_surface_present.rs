@@ -245,6 +245,22 @@ fn log_native_draw_timing(
         slowest.map(|draw| draw.call.guest_lr),
         slowest.and_then(|draw| draw.cpu_elapsed.map(|elapsed| elapsed.as_micros())),
     );
+    if let Some(first) = timing.first {
+        log!(
+            "[IOSPerf] {source} first native draw generation={generation} previous_present={previous_present} \
+             ordinal={} start_us={} wall_us={} thread_cpu_us={:?} call={} mode={:#x} count={} \
+             index_type={:x?} guest_lr={:#x}",
+            first.ordinal,
+            first.start_offset.as_micros(),
+            first.elapsed.as_micros(),
+            first.cpu_elapsed.map(|elapsed| elapsed.as_micros()),
+            first.call.name(),
+            first.call.mode,
+            first.call.count,
+            first.call.index_type,
+            first.call.guest_lr,
+        );
+    }
 }
 
 static LIVE_DRAW_TIMING: AtomicBool = AtomicBool::new(false);
