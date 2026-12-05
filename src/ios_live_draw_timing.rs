@@ -4,15 +4,42 @@ use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(super) struct DrawTiming {
-    pub(super) armed: bool,
+    pub(super) armed_guest_lr: Option<u32>,
     first_start: Option<Instant>,
     last_start: Option<Instant>,
     last_end: Option<Instant>,
     calls: u64,
     total: Duration,
-    max: Duration,
+    slowest: Option<SlowestDraw>,
     before_context: CheckTiming,
     before_bind: CheckTiming,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DrawCall {
+    pub(super) mode: u32,
+    pub(super) count: i32,
+    pub(super) index_type: Option<u32>,
+    // Guest return address as recorded, including the Thumb bit.
+    pub(super) guest_lr: u32,
+}
+
+impl DrawCall {
+    pub(super) fn name(self) -> &'static str {
+        if self.index_type.is_some() {
+            "DrawElements"
+        } else {
+            "DrawArrays"
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SlowestDraw {
+    pub(super) ordinal: u64,
+    pub(super) start_offset: Duration,
+    pub(super) elapsed: Duration,
+    pub(super) call: DrawCall,
 }
 
 pub(super) enum ContextCheck {
@@ -55,6 +82,7 @@ pub(super) struct Summary {
     pub(super) last_end_us: Option<u128>,
     pub(super) draw_total_us: u128,
     pub(super) draw_max_us: u128,
+    pub(super) slowest: Option<SlowestDraw>,
     pub(super) between_calls_us: u128,
     pub(super) after_last_us: Option<u128>,
     pub(super) hold_us: u128,
@@ -64,7 +92,13 @@ pub(super) struct Summary {
 }
 
 impl DrawTiming {
-    pub(super) fn record(&mut self, accepted: Instant, start: Instant, end: Instant) {
+    pub(super) fn record(
+        &mut self,
+        accepted: Instant,
+        start: Instant,
+        end: Instant,
+        call: DrawCall,
+    ) {
         if start < self.last_end.unwrap_or(accepted) || end < start {
             return;
         }
@@ -74,7 +108,14 @@ impl DrawTiming {
         self.last_end = Some(end);
         self.calls += 1;
         self.total += elapsed;
-        self.max = self.max.max(elapsed);
+        if self.slowest.is_none_or(|draw| elapsed > draw.elapsed) {
+            self.slowest = Some(SlowestDraw {
+                ordinal: self.calls,
+                start_offset: start.duration_since(accepted),
+                elapsed,
+                call,
+            });
+        }
     }
 
     pub(super) fn record_context_check(
@@ -111,7 +152,8 @@ impl DrawTiming {
                 .last_end
                 .map(|time| time.duration_since(accepted).as_micros()),
             draw_total_us: self.total.as_micros(),
-            draw_max_us: self.max.as_micros(),
+            draw_max_us: self.slowest.map_or(0, |draw| draw.elapsed.as_micros()),
+            slowest: self.slowest,
             between_calls_us: between.unwrap_or_default().as_micros(),
             after_last_us: self
                 .last_end
@@ -127,6 +169,19 @@ impl DrawTiming {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ARRAYS: DrawCall = DrawCall {
+        mode: 0x5,
+        count: 4,
+        index_type: None,
+        guest_lr: 0x1005,
+    };
+    const ELEMENTS: DrawCall = DrawCall {
+        mode: 0x4,
+        count: 405,
+        index_type: Some(0x1403),
+        guest_lr: 0x2004,
+    };
 
     #[test]
     fn zero_draws_leave_the_whole_hold_outside_gl_calls() {
@@ -147,8 +202,8 @@ mod tests {
         let accepted = Instant::now();
         let at = |ms| accepted + Duration::from_millis(ms);
         let mut timing = DrawTiming::default();
-        timing.record(accepted, at(4), at(8));
-        timing.record(accepted, at(11), at(16));
+        timing.record(accepted, at(4), at(8), ARRAYS);
+        timing.record(accepted, at(11), at(16), ELEMENTS);
         assert_eq!(
             timing.summary(accepted, at(20)),
             Summary {
@@ -158,6 +213,12 @@ mod tests {
                 last_end_us: Some(16_000),
                 draw_total_us: 9_000,
                 draw_max_us: 5_000,
+                slowest: Some(SlowestDraw {
+                    ordinal: 2,
+                    start_offset: Duration::from_millis(11),
+                    elapsed: Duration::from_millis(5),
+                    call: ELEMENTS,
+                }),
                 between_calls_us: 3_000,
                 after_last_us: Some(4_000),
                 hold_us: 20_000,
@@ -165,6 +226,26 @@ mod tests {
                 ..Default::default()
             },
         );
+    }
+
+    #[test]
+    fn peak_keeps_its_identity_when_later_draws_are_shorter_or_tied() {
+        let accepted = Instant::now();
+        let at = |ms| accepted + Duration::from_millis(ms);
+        let mut timing = DrawTiming::default();
+        timing.record(accepted, at(1), at(2), ELEMENTS);
+        timing.record(accepted, at(3), at(210), ARRAYS);
+        timing.record(accepted, at(211), at(418), ELEMENTS);
+        timing.record(accepted, at(419), at(424), ELEMENTS);
+
+        let summary = timing.summary(accepted, at(425));
+        let slowest = summary.slowest.unwrap();
+        assert_eq!(slowest.ordinal, 2);
+        assert_eq!(slowest.start_offset, Duration::from_millis(3));
+        assert_eq!(summary.draw_max_us, 207_000);
+        assert_eq!(slowest.call, ARRAYS);
+        assert_eq!(slowest.call.name(), "DrawArrays");
+        assert_eq!(ELEMENTS.name(), "DrawElements");
     }
 
     #[test]
@@ -206,13 +287,16 @@ mod tests {
         let accepted = Instant::now();
         let at = |ms| accepted + Duration::from_millis(ms);
         let mut timing = DrawTiming::default();
-        timing.record(accepted, accepted - Duration::from_millis(1), at(1));
-        timing.record(accepted, at(2), at(4));
-        timing.record(accepted, at(3), at(6));
-        timing.record(accepted, at(7), at(6));
+        timing.record(accepted, accepted - Duration::from_millis(1), at(1), ARRAYS);
+        timing.record(accepted, at(2), at(4), ELEMENTS);
+        timing.record(accepted, at(3), at(6), ARRAYS);
+        timing.record(accepted, at(7), at(6), ARRAYS);
         let summary = timing.summary(accepted, at(8));
         assert_eq!(summary.calls, 1);
         assert_eq!(summary.draw_total_us, 2_000);
         assert_eq!(summary.outside_draw_us, 6_000);
+        let slowest = summary.slowest.unwrap();
+        assert_eq!(slowest.ordinal, 1);
+        assert_eq!(slowest.call, ELEMENTS);
     }
 }

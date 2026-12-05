@@ -18,7 +18,7 @@ mod submission;
 use submission::{DrawnSurface, Submission};
 #[path = "ios_live_draw_timing.rs"]
 mod draw_timing;
-use draw_timing::{ContextCheck, DrawTiming};
+use draw_timing::{ContextCheck, DrawCall, DrawTiming};
 
 extern "C" {
     fn touchhle_ios_surface_create(width: u32, height: u32) -> *mut c_void;
@@ -193,19 +193,26 @@ impl LiveDirectFrame {
         }
         let Some(timing) = &self.draw_timing else { return };
         let timing = timing.summary(self.accepted_at, until);
+        let slowest = timing.slowest;
         log!(
             "[IOSPerf] IOSurface live native-draw timing reason={reason} status={status:#x} \
              generation={} previous_present={} tracked_draws={} native_calls={} hold_us={} \
              first_start_us={:?} last_start_us={:?} last_end_us={:?} draw_total_us={} draw_max_us={} \
              between_calls_us={} after_last_us={:?} outside_draw_us={} scope=gles2-call-wall \
              before_context_calls={} before_context_rejected={} before_context_total_us={} before_context_max_us={} \
-             before_bind_calls={} before_bind_rejected={} before_bind_total_us={} before_bind_max_us={}",
+             before_bind_calls={} before_bind_rejected={} before_bind_total_us={} before_bind_max_us={} \
+             slowest_ordinal={:?} slowest_start_us={:?} slowest_call={:?} slowest_mode={:x?} \
+             slowest_count={:?} slowest_index_type={:x?} slowest_guest_lr={:x?}",
             self.generation, self.previous_present, self.draws, timing.calls, timing.hold_us,
             timing.first_start_us, timing.last_start_us, timing.last_end_us, timing.draw_total_us,
             timing.draw_max_us, timing.between_calls_us, timing.after_last_us, timing.outside_draw_us,
             timing.before_context.calls, timing.before_context.rejected, timing.before_context.total_us,
             timing.before_context.max_us, timing.before_bind.calls, timing.before_bind.rejected,
             timing.before_bind.total_us, timing.before_bind.max_us,
+            slowest.map(|draw| draw.ordinal), slowest.map(|draw| draw.start_offset.as_micros()),
+            slowest.map(|draw| draw.call.name()), slowest.map(|draw| draw.call.mode),
+            slowest.map(|draw| draw.call.count), slowest.and_then(|draw| draw.call.index_type),
+            slowest.map(|draw| draw.call.guest_lr),
         );
     }
 }
@@ -472,38 +479,53 @@ pub(crate) fn live_direct_draw_timing_pending() -> bool {
     LIVE_DRAW_TIMING.load(Ordering::Relaxed)
 }
 
-pub(crate) fn arm_live_direct_draw_timing(context: u32, framebuffer: Option<u32>) {
+pub(crate) fn arm_live_direct_draw_timing(context: u32, framebuffer: Option<u32>, guest_lr: u32) {
     LIVE_DIRECT_FRAME.with(|active| {
         let mut active = active.borrow_mut();
         if let Some(frame) = active.as_mut().filter(|frame| {
             !frame.sealed && frame.context == context && Some(frame.framebuffer) == framebuffer
         }) {
             if let Some(timing) = &mut frame.draw_timing {
-                timing.armed = true;
+                timing.armed_guest_lr = Some(guest_lr);
             }
         }
     });
 }
 
-pub(crate) fn live_direct_native_draw_start() -> Option<Instant> {
+pub(crate) fn live_direct_native_draw_start() -> Option<(Instant, u32)> {
     if !live_direct_draw_timing_pending() {
         return None;
     }
-    let armed = LIVE_DIRECT_FRAME.with(|active| {
+    let guest_lr = LIVE_DIRECT_FRAME.with(|active| {
         let mut active = active.borrow_mut();
         let timing = active.as_mut()?.draw_timing.as_mut()?;
-        Some(std::mem::take(&mut timing.armed))
+        timing.armed_guest_lr.take()
     })?;
-    armed.then(Instant::now)
+    Some((Instant::now(), guest_lr))
 }
 
-pub(crate) fn live_direct_native_draw_end(start: Option<Instant>) {
-    let Some(start) = start else { return };
+pub(crate) fn live_direct_native_draw_end(
+    start: Option<(Instant, u32)>,
+    mode: u32,
+    count: i32,
+    index_type: Option<u32>,
+) {
+    let Some((start, guest_lr)) = start else { return };
     let end = Instant::now();
     LIVE_DIRECT_FRAME.with(|active| {
         if let Some(frame) = active.borrow_mut().as_mut() {
             if let Some(timing) = &mut frame.draw_timing {
-                timing.record(frame.accepted_at, start, end);
+                timing.record(
+                    frame.accepted_at,
+                    start,
+                    end,
+                    DrawCall {
+                        mode,
+                        count,
+                        index_type,
+                        guest_lr,
+                    },
+                );
             }
         }
     });
@@ -515,7 +537,7 @@ pub(crate) fn live_direct_draw(context: u32, framebuffer: Option<u32>) {
             if let Some(frame) = active.borrow_mut().as_mut() {
                 if frame.context == context && Some(frame.framebuffer) == framebuffer {
                     if let Some(timing) = &mut frame.draw_timing {
-                        timing.armed = false;
+                        timing.armed_guest_lr = None;
                     }
                     frame.draws += 1;
                 }

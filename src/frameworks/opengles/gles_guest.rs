@@ -2800,6 +2800,10 @@ fn glDrawArrays(env: &mut Environment, mode: GLenum, first: GLint, count: GLsize
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     let topology = if count > 0 { drawable_topology_context(env) } else { None };
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    let guest_lr = (topology.is_some()
+        && crate::ios_surface_present::live_direct_draw_timing_pending())
+    .then(|| env.cpu.regs()[crate::cpu::Cpu::LR]);
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     let station_probe = (count == super::ds_es2_station_probe::DRAW_COUNT)
         .then(|| station_probe_context(env))
         .flatten();
@@ -2850,7 +2854,7 @@ fn glDrawArrays(env: &mut Environment, mode: GLenum, first: GLint, count: GLsize
             super::ds_es2_station_probe::draw(context, station_probe_frame(), "arrays", mode);
         }
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
-        crate::ds_drawable_topology::arm_native_draw_timing(topology);
+        crate::ds_drawable_topology::arm_native_draw_timing(topology, guest_lr);
         gles.DrawArrays(mode, first, count);
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
         crate::ds_drawable_topology::draw(topology);
@@ -2873,6 +2877,10 @@ fn glDrawElements(
     }
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     let topology = if count > 0 { drawable_topology_context(env) } else { None };
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    let guest_lr = (topology.is_some()
+        && crate::ios_surface_present::live_direct_draw_timing_pending())
+    .then(|| env.cpu.regs()[crate::cpu::Cpu::LR]);
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     let station_probe = (count == super::ds_es2_station_probe::DRAW_COUNT)
         .then(|| station_probe_context(env))
@@ -2931,7 +2939,7 @@ fn glDrawElements(
             super::ds_es2_station_probe::draw(context, station_probe_frame(), "elements", mode);
         }
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
-        crate::ds_drawable_topology::arm_native_draw_timing(topology);
+        crate::ds_drawable_topology::arm_native_draw_timing(topology, guest_lr);
         gles.DrawElements(mode, count, type_, indices);
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
         crate::ds_drawable_topology::draw(topology);
