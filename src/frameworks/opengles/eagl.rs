@@ -860,7 +860,23 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (bool)presentRenderbuffer:(NSUInteger)target {
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
-    if !crate::ios_surface_present::live_direct_before_present(this.to_bits()) {
+    let wait_for_live_publish = crate::ios_surface_present::live_direct_can_publish(this.to_bits())
+        && target == gles11::RENDERBUFFER_OES
+        && env.options.force_composition
+        && !env.options.fast_present
+        && env.objc.borrow::<EAGLContextHostObject>(this).msaa_samples <= 1
+        && [
+            "TOUCHHLE_DS_HOLD_LAST_ON_BLACK",
+            "TOUCHHLE_DUMP_FRAMES",
+            "TOUCHHLE_DS_DUMP_FRAMES",
+            "TOUCHHLE_DS_DUMP_FBO_DIR",
+            "TOUCHHLE_DS_DEPTH_PROBE",
+            "TOUCHHLE_DS_PIXEL_TRACE_TRIGGER_DARK",
+            "TOUCHHLE_DS_PIXEL_TRACE_TRIGGER_BRIGHT",
+            "TOUCHHLE_DS_PIXEL_TRACE_TRIGGER_FRAME_DARK",
+        ].iter().all(|name| std::env::var_os(name).is_none());
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    if !wait_for_live_publish && !crate::ios_surface_present::live_direct_before_present(this.to_bits()) {
         return false;
     }
     let _execution_present = crate::ds_execution_profile::exact_host_scope("<EAGL-present>");
@@ -949,6 +965,10 @@ pub const CLASSES: ClassExports = objc_classes! {
         }
     };
     if let Some((msaa_fbo, resolve_fbo)) = msaa_resolve {
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        if !crate::ios_surface_present::live_direct_before_change("present-msaa") {
+            return false;
+        }
         let window = env
             .window
             .as_mut()
@@ -1129,6 +1149,10 @@ pub const CLASSES: ClassExports = objc_classes! {
         false
     };
     if marked || periodic_dump {
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        if !crate::ios_surface_present::live_direct_before_change("present-readback") {
+            return false;
+        }
         crate::frameworks::opengles::gles_guest::ds_dump_presented_frame(env, marked);
     }
 
@@ -1163,6 +1187,8 @@ pub const CLASSES: ClassExports = objc_classes! {
             target,
             env.current_thread
         );
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        crate::ios_surface_present::live_direct_before_change("present-no-context");
         finish_present_pacing(env, present_deadline);
         return false;
     };
@@ -1208,6 +1234,8 @@ pub const CLASSES: ClassExports = objc_classes! {
         .borrow()
         .get(&renderbuffer) else {
         log_dbg!("Can't present a renderbuffer {:?} not bound to a drawable!", renderbuffer);
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        crate::ios_surface_present::live_direct_before_change("present-no-drawable");
         return false;
     };
 
@@ -1325,12 +1353,22 @@ pub const CLASSES: ClassExports = objc_classes! {
         }
 
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        let live_published = wait_for_live_publish
+            && ios_gpu_present::publish_live_sealed_surface(env, this, drawable, renderbuffer);
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
         let copied_to_layer = {
-            let copied = ios_gpu_present::copy_es2_surface_to_layer(env, this, drawable, renderbuffer);
-            if !crate::ios_surface_present::gl_context_trusted() {
-                return false;
+            if live_published {
+                true
+            } else {
+                if !crate::ios_surface_present::live_direct_before_present(this.to_bits()) {
+                    return false;
+                }
+                let copied = ios_gpu_present::copy_es2_surface_to_layer(env, this, drawable, renderbuffer);
+                if !crate::ios_surface_present::gl_context_trusted() {
+                    return false;
+                }
+                copied || ios_gpu_present::copy_to_layer(env, this, drawable, renderbuffer)
             }
-            copied || ios_gpu_present::copy_to_layer(env, this, drawable, renderbuffer)
         };
         #[cfg(not(all(target_os = "ios", feature = "ios-perf-3x")))]
         let copied_to_layer = false;
@@ -1411,6 +1449,10 @@ pub const CLASSES: ClassExports = objc_classes! {
         #[cfg(feature = "ios-perf-capture")]
         let _timing = crate::ds_execution_profile::exact_host_scope("<EAGL-composition>");
         crate::frameworks::core_animation::recomposite_if_necessary(env, true);
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        if live_published && !crate::ios_surface_present::complete_live_direct_composition() {
+            return false;
+        }
     }
 
     // Restore the multisample target so the next frame continues rendering

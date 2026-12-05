@@ -167,7 +167,7 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
         .recomposite_next = new_recomposite_next;
 
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
-    if !crate::ios_surface_present::live_direct_before_change("compositor") {
+    if !crate::ios_surface_present::live_direct_before_compositor() {
         return None;
     }
     let window_layers: Vec<id> = windows
@@ -816,12 +816,11 @@ unsafe fn composite_layer_recursive(
             0 as *const GLvoid,
         );
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
-        if let Some(trace) = host_obj
-            .surface_frame
-            .as_ref()
-            .and_then(|frame| frame.trace.as_ref())
-        {
-            trace.consumed(Instant::now());
+        if let Some(frame) = host_obj.surface_frame.as_ref() {
+            if let Some(trace) = frame.trace.as_ref() {
+                trace.consumed(Instant::now());
+            }
+            crate::ios_surface_present::live_direct_compositor_draw(&frame.surface);
         }
         if substitute_alpha {
             gles.TexEnvi(

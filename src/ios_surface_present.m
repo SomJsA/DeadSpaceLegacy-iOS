@@ -981,6 +981,7 @@ enum {
 typedef struct {
     EAGLContext *producer;
     EAGLContext *restorer;
+    EAGLContext *consumer;
     SDL_Window *window;
     CVPixelBufferRef pixels;
     CVOpenGLESTextureRef texture_ref;
@@ -1002,6 +1003,11 @@ static DirectFrame direct_frame;
 
 bool touchhle_ios_surface_direct_frame_current(void) {
     return touchhle_ios_surface_async_foreground() && direct_frame.producer && !direct_frame.sealed &&
+        prior_context_matches(direct_frame.producer, direct_frame.window);
+}
+
+bool touchhle_ios_surface_sealed_owner_current(void) {
+    return touchhle_ios_surface_async_foreground() && direct_frame.producer && direct_frame.sealed &&
         prior_context_matches(direct_frame.producer, direct_frame.window);
 }
 
@@ -1155,6 +1161,7 @@ static bool direct_frame_owns_surface(const DirectFrame *active, const PresentSu
 }
 
 static void direct_frame_release(DirectFrame *active) {
+    [active->consumer release];
     [active->restorer release];
     [active->producer release];
     CFRelease(active->texture_ref);
@@ -1206,7 +1213,31 @@ GLuint touchhle_ios_surface_direct_frame_consumer_texture(void *ptr, uint64_t ge
     if (!consumer || consumer.API != kEAGLRenderingAPIOpenGLES1 || window != direct_frame.window ||
         !prior_context_matches(consumer, window))
         return 0;
+    if (!direct_frame.consumer) {
+        direct_frame.consumer = [consumer retain];
+    } else if (direct_frame.consumer != consumer) {
+        return 0;
+    }
     return touchhle_ios_surface_texture(ptr, false, cv_status);
+}
+
+// The SDL compositor leaves its context selected. Only the consumer recorded
+// by the lease may hand control back to the exact original producer.
+uint32_t touchhle_ios_surface_direct_frame_return_to_producer(uint64_t generation, uint64_t frame) {
+    if (gl_context_untrusted)
+        return DS_CONTEXT_UNTRUSTED;
+    if (!touchhle_ios_surface_async_foreground())
+        return DS_DIRECT_DEFERRED;
+    DirectFrame *active = &direct_frame;
+    if (!active->sealed || active->generation != generation || active->frame != frame)
+        return direct_fail_closed();
+    if (prior_context_matches(active->producer, active->window))
+        return PROBE_OK;
+    if (!active->consumer || !prior_context_matches(active->consumer, active->window) ||
+        SDL_GL_MakeCurrent(active->window, (void *)active->producer) != 0 ||
+        !prior_context_matches(active->producer, active->window))
+        return direct_fail_closed();
+    return PROBE_OK;
 }
 
 // A valid full clear replaces all stale original color. This path consumes

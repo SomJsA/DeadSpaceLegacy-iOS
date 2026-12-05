@@ -465,6 +465,16 @@ mod ios {
                 }
             }
             if let Some(fbo) = state.direct_attachment_target() {
+                if crate::ios_surface_present::consume_sealed_clear(
+                    state.context,
+                    fbo,
+                    state.generation,
+                    mask,
+                ) {
+                    consumed = true;
+                    state.note_color(state.clear_op());
+                    return;
+                }
                 if crate::ios_surface_present::direct_attachment_probe_pending() {
                     crate::ios_surface_present::probe_direct_attachment(
                         state.context,

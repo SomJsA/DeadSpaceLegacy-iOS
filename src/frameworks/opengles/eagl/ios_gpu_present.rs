@@ -230,6 +230,50 @@ fn time_surface_finish(profile: bool, producer: bool, finish: impl FnOnce()) -> 
     elapsed
 }
 
+/// Publish an already-rendered IOSurface through the ordinary CA layer.
+pub(super) fn publish_live_sealed_surface(
+    env: &mut Environment,
+    context: id,
+    drawable: id,
+    renderbuffer: GLuint,
+) -> bool {
+    use crate::ios_surface_present::{
+        complete_live_direct_composition, seal_live_direct_frame,
+    };
+    if async_producer_enabled() || surface_for_present(env, drawable).is_err() {
+        return false;
+    }
+    let Some(sealed) = seal_live_direct_frame(context.to_bits(), renderbuffer) else {
+        return false;
+    };
+    let texture = {
+        let _compositor = env.window.as_mut().unwrap().make_internal_gl_ctx_current();
+        sealed.consumer_texture()
+    };
+    match texture {
+        Ok(texture) => {
+            present_surface(
+                env,
+                drawable,
+                Frame {
+                    surface: sealed.surface,
+                    dimensions: (960, 1440),
+                    texture,
+                    trace: None,
+                },
+            );
+            true
+        }
+        Err(status) => {
+            log!("[IOSPerf] IOSurface publish event=consumer-import-failed cv_status={status}");
+            // The caller may use legacy presentation only after
+            // live_direct_before_present confirms the color is materialized.
+            complete_live_direct_composition();
+            false
+        }
+    }
+}
+
 /// Copy the resolved GLES2 renderbuffer into storage sampled by the GLES1
 /// compositor, keeping the normal CALayer tree and all overlay passes.
 pub(super) fn copy_es2_surface_to_layer(
@@ -318,7 +362,9 @@ pub(super) fn copy_es2_surface_to_layer(
         // gets ahead. Only the slot retired by promotion can be overwritten.
         retired
     } else {
-        previous.filter(|frame| frame.dimensions == dimensions)
+        previous.filter(|frame| {
+            frame.dimensions == dimensions && frame.surface.can_recycle_for_producer()
+        })
     };
     let reused = recyclable.is_some();
     let profile = crate::ds_execution_profile::enabled();

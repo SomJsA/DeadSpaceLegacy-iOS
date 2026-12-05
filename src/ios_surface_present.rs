@@ -72,6 +72,26 @@ extern "C" {
         proof: *mut CopybackProof,
     ) -> u32;
     fn touchhle_ios_surface_direct_frame_current() -> bool;
+    fn touchhle_ios_surface_sealed_owner_current() -> bool;
+    fn touchhle_ios_surface_allows_producer_view(surface: *const c_void) -> bool;
+    fn touchhle_ios_surface_direct_frame_seal(
+        surface: *mut c_void,
+        generation: u64,
+        frame: u64,
+        producer_finishes: *mut u32,
+    ) -> u32;
+    fn touchhle_ios_surface_direct_frame_consumer_texture(
+        surface: *mut c_void,
+        generation: u64,
+        frame: u64,
+        status: *mut i32,
+    ) -> u32;
+    fn touchhle_ios_surface_direct_frame_return_to_producer(generation: u64, frame: u64) -> u32;
+    fn touchhle_ios_surface_direct_frame_clear_sealed(
+        generation: u64,
+        frame: u64,
+        mask: u32,
+    ) -> u32;
 }
 
 #[repr(C)]
@@ -144,12 +164,16 @@ static DIRECT_FRAME_ATTEMPTED: AtomicBool = AtomicBool::new(false);
 static DIRECT_FRAME_OPEN: AtomicBool = AtomicBool::new(false);
 
 struct LiveDirectFrame {
-    _surface: Rc<Surface>,
+    surface: Rc<Surface>,
     context: u32,
     framebuffer: u32,
+    color: u32,
     generation: u64,
     previous_present: u64,
     draws: u64,
+    sealed: bool,
+    composing: bool,
+    consumed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -345,12 +369,16 @@ pub(crate) fn begin_live_direct_frame(
         1 => {
             LIVE_DIRECT_FRAME.with(|active| {
                 *active.borrow_mut() = Some(LiveDirectFrame {
-                    _surface: surface,
+                    surface,
                     context,
                     framebuffer,
+                    color,
                     generation,
                     previous_present,
                     draws: 0,
+                    sealed: false,
+                    composing: false,
+                    consumed: false,
                 });
             });
             DIRECT_FRAME_OPEN.store(true, Ordering::Relaxed);
@@ -382,6 +410,194 @@ pub(crate) fn live_direct_draw(context: u32, framebuffer: Option<u32>) {
     }
 }
 
+fn direct_frame_is_sealed() -> bool {
+    DIRECT_FRAME_OPEN.load(Ordering::Relaxed)
+        && LIVE_DIRECT_FRAME.with(|active| active.borrow().as_ref().is_some_and(|f| f.sealed))
+}
+
+pub(crate) fn live_direct_can_publish(context: u32) -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    DIRECT_FRAME_OPEN.load(Ordering::Relaxed)
+        && *ENABLED.get_or_init(|| {
+            std::env::var("TOUCHHLE_IOS_SURFACE_SEALED_PUBLISH").as_deref() == Ok("1")
+        })
+        && LIVE_DIRECT_FRAME.with(|active| {
+            active
+                .borrow()
+                .as_ref()
+                .is_some_and(|frame| !frame.sealed && frame.context == context && frame.draws > 0)
+        })
+}
+
+pub(crate) struct SealedFrame {
+    pub(crate) surface: Rc<Surface>,
+    generation: u64,
+    previous_present: u64,
+}
+
+impl SealedFrame {
+    pub(crate) fn consumer_texture(&self) -> Result<NonZeroU32, i32> {
+        let mut status = 0;
+        let name = unsafe {
+            touchhle_ios_surface_direct_frame_consumer_texture(
+                self.surface.0.as_ptr(),
+                self.generation,
+                self.previous_present,
+                &mut status,
+            )
+        };
+        NonZeroU32::new(name).ok_or(status)
+    }
+}
+
+pub(crate) fn seal_live_direct_frame(context: u32, color: u32) -> Option<SealedFrame> {
+    if !live_direct_can_publish(context) {
+        return None;
+    }
+    LIVE_DIRECT_FRAME.with(|active| {
+        let mut active = active.borrow_mut();
+        let frame = active.as_mut()?;
+        if frame.color != color {
+            return None;
+        }
+        let mut producer_finishes = 0;
+        let start = Instant::now();
+        let status = unsafe {
+            touchhle_ios_surface_direct_frame_seal(
+                frame.surface.0.as_ptr(), frame.generation, frame.previous_present,
+                &mut producer_finishes,
+            )
+        };
+        if status == 0xd502 {
+            mark_context_untrusted();
+        }
+        if status != 1 {
+            log!("[IOSPerf] IOSurface publish event=seal-failed status={status:#x} producer_finishes={producer_finishes}");
+            return None;
+        }
+        frame.sealed = true;
+        frame.composing = true;
+        log!(
+            "[IOSPerf] IOSurface publish event=sealed accepted=1 sealed=1 consumed=0 reverse_copies=0 \
+             generation={} previous_present={} draws={} producer_finishes={producer_finishes} \
+             seal_us={}",
+            frame.generation, frame.previous_present, frame.draws, start.elapsed().as_micros(),
+        );
+        Some(SealedFrame {
+            surface: frame.surface.clone(), generation: frame.generation,
+            previous_present: frame.previous_present,
+        })
+    })
+}
+
+pub(crate) fn live_direct_before_compositor() -> bool {
+    let composing = DIRECT_FRAME_OPEN.load(Ordering::Relaxed)
+        && LIVE_DIRECT_FRAME.with(|active| active.borrow().as_ref().is_some_and(|f| f.composing));
+    if composing {
+        gl_context_trusted()
+    } else {
+        live_direct_before_change("compositor")
+    }
+}
+
+pub(crate) fn live_direct_compositor_draw(surface: &Rc<Surface>) {
+    if DIRECT_FRAME_OPEN.load(Ordering::Relaxed) {
+        LIVE_DIRECT_FRAME.with(|active| {
+            let mut active = active.borrow_mut();
+            if let Some(frame) = active.as_mut() {
+                if frame.composing && !frame.consumed && Rc::ptr_eq(&frame.surface, surface) {
+                    frame.consumed = true;
+                    log!(
+                        "[IOSPerf] IOSurface publish event=first-compositor-draw \
+                         accepted=1 sealed=1 consumed=1 reverse_copies=0 generation={} previous_present={}",
+                        frame.generation, frame.previous_present,
+                    );
+                }
+            }
+        });
+    }
+}
+
+fn return_to_live_producer(frame: &LiveDirectFrame) -> bool {
+    let status = unsafe {
+        touchhle_ios_surface_direct_frame_return_to_producer(
+            frame.generation,
+            frame.previous_present,
+        )
+    };
+    if status != 1 && status != 0xd503 {
+        mark_context_untrusted();
+        log!("[IOSPerf] IOSurface publish event=producer-restore-failed status={status:#x}");
+    }
+    status == 1
+}
+
+pub(crate) fn complete_live_direct_composition() -> bool {
+    LIVE_DIRECT_FRAME.with(|active| {
+        let mut active = active.borrow_mut();
+        let Some(frame) = active.as_mut() else {
+            return false;
+        };
+        frame.composing = false;
+        return_to_live_producer(frame)
+    })
+}
+
+pub(crate) fn live_direct_before_draw() -> bool {
+    !direct_frame_is_sealed() || live_direct_before_change("draw-first")
+}
+
+pub(crate) fn live_direct_before_untracked_clear() -> bool {
+    !direct_frame_is_sealed() || live_direct_before_change("non-full-clear")
+}
+
+/// True consumes or suppresses the pending guest clear.
+pub(crate) fn consume_sealed_clear(context: u32, fbo: u32, generation: u64, mask: u32) -> bool {
+    if !direct_frame_is_sealed() {
+        return false;
+    }
+    let status = LIVE_DIRECT_FRAME.with(|active| {
+        let mut active = active.borrow_mut();
+        let frame = active.as_ref().unwrap();
+        if frame.composing {
+            return 0xd503;
+        }
+        if frame.context != context || frame.framebuffer != fbo || frame.generation != generation {
+            return 0;
+        }
+        if !return_to_live_producer(frame) {
+            return 0xd503;
+        }
+        let status = unsafe {
+            touchhle_ios_surface_direct_frame_clear_sealed(
+                frame.generation,
+                frame.previous_present,
+                mask,
+            )
+        };
+        if status == 1 {
+            log!(
+                "[IOSPerf] IOSurface publish event=clear-exit accepted=1 sealed=1 consumed={} \
+                 reverse_copies=0 generation={} previous_present={}",
+                u32::from(frame.consumed),
+                frame.generation,
+                frame.previous_present,
+            );
+            *active = None;
+            DIRECT_FRAME_OPEN.store(false, Ordering::Relaxed);
+        }
+        status
+    });
+    match status {
+        1 | 0xd503 => true,
+        0xd502 => {
+            mark_context_untrusted();
+            true
+        }
+        _ => !live_direct_before_change("non-full-clear"),
+    }
+}
+
 fn finish_live_direct_frame(reason: &str, present_owner: Option<u32>) -> bool {
     if !DIRECT_FRAME_OPEN.load(Ordering::Relaxed) {
         return gl_context_trusted();
@@ -392,9 +608,13 @@ fn finish_live_direct_frame(reason: &str, present_owner: Option<u32>) -> bool {
             mark_context_untrusted();
             return false;
         };
-        if !gl_context_trusted() {
+        if frame.composing || !gl_context_trusted() {
             return false;
         }
+        if frame.sealed && !return_to_live_producer(frame) {
+            return false;
+        }
+        let started = Instant::now();
         let mut proof = CopybackProof::default();
         let status = unsafe {
             touchhle_ios_surface_direct_frame_finish(frame.generation, frame.previous_present, &mut proof)
@@ -404,6 +624,13 @@ fn finish_live_direct_frame(reason: &str, present_owner: Option<u32>) -> bool {
         let draws = frame.draws;
         match status {
             1 => {
+                if frame.sealed {
+                    log!(
+                        "[IOSPerf] IOSurface publish event=legacy-exit reason={reason} accepted=1 \
+                         sealed=1 consumed={} reverse_copies=1 copyback_us={}",
+                        u32::from(frame.consumed), started.elapsed().as_micros(),
+                    );
+                }
                 let retired = u32::from(present_owner == Some(frame.context) && draws > 0);
                 let aborted = 1 - retired;
                 log!(
@@ -452,7 +679,14 @@ pub(crate) fn live_direct_before_context(context: u32) -> bool {
                 .is_some_and(|f| f.context == context)
         });
     if same {
-        gl_context_trusted() && unsafe { touchhle_ios_surface_direct_frame_current() }
+        gl_context_trusted()
+            && unsafe {
+                if direct_frame_is_sealed() {
+                    sealed_guest_access()
+                } else {
+                    touchhle_ios_surface_direct_frame_current()
+                }
+            }
     } else {
         live_direct_before_change("context")
     }
@@ -468,10 +702,27 @@ pub(crate) fn live_direct_before_bind(target: u32, framebuffer: u32) -> bool {
                 .is_some_and(|f| f.framebuffer == framebuffer)
         });
     if same {
-        gl_context_trusted() && unsafe { touchhle_ios_surface_direct_frame_current() }
+        gl_context_trusted()
+            && unsafe {
+                if direct_frame_is_sealed() {
+                    sealed_guest_access()
+                } else {
+                    touchhle_ios_surface_direct_frame_current()
+                }
+            }
     } else {
         live_direct_before_change("bind")
     }
+}
+
+fn sealed_guest_access() -> bool {
+    let composing = LIVE_DIRECT_FRAME.with(|active| {
+        active
+            .borrow()
+            .as_ref()
+            .is_some_and(|frame| frame.composing)
+    });
+    !composing && unsafe { touchhle_ios_surface_sealed_owner_current() }
 }
 
 /// Reports native capability once per role, with the expected context current.
@@ -579,6 +830,10 @@ impl Surface {
     pub(crate) fn new(dimensions: (u32, u32)) -> Option<Rc<Self>> {
         NonNull::new(unsafe { touchhle_ios_surface_create(dimensions.0, dimensions.1) })
             .map(|surface| Rc::new(Self(surface)))
+    }
+
+    pub(crate) fn can_recycle_for_producer(&self) -> bool {
+        unsafe { touchhle_ios_surface_allows_producer_view(self.0.as_ptr()) }
     }
 
     /// The requested GLES context must be current.

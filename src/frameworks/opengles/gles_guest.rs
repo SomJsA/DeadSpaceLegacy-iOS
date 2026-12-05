@@ -2773,6 +2773,10 @@ unsafe fn guard_client_vertex_arrays(gles: &mut dyn GLES, mem: &Mem) -> Vec<GLui
 
 fn glDrawArrays(env: &mut Environment, mode: GLenum, first: GLint, count: GLsizei) {
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    if !crate::ios_surface_present::live_direct_before_draw() {
+        return;
+    }
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     let topology = if count > 0 { drawable_topology_context(env) } else { None };
     {
         use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -2832,6 +2836,10 @@ fn glDrawElements(
     type_: GLenum,
     indices: ConstVoidPtr,
 ) {
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    if !crate::ios_surface_present::live_direct_before_draw() {
+        return;
+    }
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     let topology = if count > 0 { drawable_topology_context(env) } else { None };
     {
@@ -2906,6 +2914,10 @@ unsafe fn ds_find_interaction_ring(
     portrait_pt_w: u32,
     family_override: Option<u8>,
 ) -> Option<(f64, f64, u32, Option<(f32, f32)>, (f64, f64))> {
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    if !crate::ios_surface_present::live_direct_before_change("input-readback") {
+        return None;
+    }
     let mut vp = [0i32; 4];
     gles.GetIntegerv(gles11::VIEWPORT, vp.as_mut_ptr());
     let (w, h) = (vp[2], vp[3]);
@@ -3268,6 +3280,10 @@ unsafe fn ds_find_interaction_ring(
 /// macro. Returns `None` when nothing plausible is on screen; the caller then
 /// does nothing at all, because a stray tap in aim mode fires the weapon.
 unsafe fn ds_find_weapon_box(gles: &mut dyn GLES, portrait_pt_w: u32) -> Option<(f64, f64, u32)> {
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    if !crate::ios_surface_present::live_direct_before_change("input-readback") {
+        return None;
+    }
     let mut vp = [0i32; 4];
     gles.GetIntegerv(gles11::VIEWPORT, vp.as_mut_ptr());
     let (w, h) = (vp[2], vp[3]);
@@ -5269,6 +5285,7 @@ fn glClear(env: &mut Environment, mask: GLbitfield) {
         {
             if crate::ds_drawable_topology::clear(topology, gles, mask)
                 || topology.is_some() && !crate::ios_surface_present::gl_context_trusted()
+                || !crate::ios_surface_present::live_direct_before_untracked_clear()
             {
                 return;
             }
@@ -9207,6 +9224,10 @@ fn glDrawRangeElements(
     type_: GLenum,
     indices: ConstVoidPtr,
 ) {
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    if !crate::ios_surface_present::live_direct_before_draw() {
+        return;
+    }
     with_ctx_and_mem(env, |gles, mem| unsafe {
         // ELEMENT_ARRAY_BUFFER bound: indices is a byte offset (small int)
         // → pass through. Otherwise it's a guest pointer → translate.
@@ -9234,6 +9255,10 @@ fn glDrawArraysInstanced(
     count: GLsizei,
     instance_count: GLsizei,
 ) {
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    if !crate::ios_surface_present::live_direct_before_draw() {
+        return;
+    }
     with_ctx_and_mem(env, |gles, _mem| unsafe {
         gles.DrawArraysInstanced(mode, first, count, instance_count)
     });
@@ -9247,6 +9272,10 @@ fn glDrawElementsInstanced(
     indices: ConstVoidPtr,
     instance_count: GLsizei,
 ) {
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    if !crate::ios_surface_present::live_direct_before_draw() {
+        return;
+    }
     with_ctx_and_mem(env, |gles, mem| unsafe {
         let mut buf: GLint = 0;
         gles.GetIntegerv(ELEMENT_ARRAY_BUFFER_BINDING, &mut buf);
