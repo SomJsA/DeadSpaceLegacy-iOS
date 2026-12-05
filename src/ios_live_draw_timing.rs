@@ -11,6 +11,40 @@ pub(super) struct DrawTiming {
     calls: u64,
     total: Duration,
     max: Duration,
+    before_context: CheckTiming,
+    before_bind: CheckTiming,
+}
+
+pub(super) enum ContextCheck {
+    BeforeContext,
+    BeforeBind,
+}
+
+#[derive(Default)]
+struct CheckTiming {
+    calls: u64,
+    rejected: u64,
+    total: Duration,
+    max: Duration,
+}
+
+impl CheckTiming {
+    fn summary(&self) -> CheckSummary {
+        CheckSummary {
+            calls: self.calls,
+            rejected: self.rejected,
+            total_us: self.total.as_micros(),
+            max_us: self.max.as_micros(),
+        }
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct CheckSummary {
+    pub(super) calls: u64,
+    pub(super) rejected: u64,
+    pub(super) total_us: u128,
+    pub(super) max_us: u128,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -25,6 +59,8 @@ pub(super) struct Summary {
     pub(super) after_last_us: Option<u128>,
     pub(super) hold_us: u128,
     pub(super) outside_draw_us: u128,
+    pub(super) before_context: CheckSummary,
+    pub(super) before_bind: CheckSummary,
 }
 
 impl DrawTiming {
@@ -39,6 +75,22 @@ impl DrawTiming {
         self.calls += 1;
         self.total += elapsed;
         self.max = self.max.max(elapsed);
+    }
+
+    pub(super) fn record_context_check(
+        &mut self,
+        check: ContextCheck,
+        elapsed: Duration,
+        accepted: bool,
+    ) {
+        let timing = match check {
+            ContextCheck::BeforeContext => &mut self.before_context,
+            ContextCheck::BeforeBind => &mut self.before_bind,
+        };
+        timing.calls += 1;
+        timing.rejected += u64::from(!accepted);
+        timing.total += elapsed;
+        timing.max = timing.max.max(elapsed);
     }
 
     pub(super) fn summary(&self, accepted: Instant, handoff: Instant) -> Summary {
@@ -66,6 +118,8 @@ impl DrawTiming {
                 .map(|time| handoff.saturating_duration_since(time).as_micros()),
             hold_us: hold.as_micros(),
             outside_draw_us: hold.saturating_sub(self.total).as_micros(),
+            before_context: self.before_context.summary(),
+            before_bind: self.before_bind.summary(),
         }
     }
 }
@@ -108,8 +162,43 @@ mod tests {
                 after_last_us: Some(4_000),
                 hold_us: 20_000,
                 outside_draw_us: 11_000,
+                ..Default::default()
             },
         );
+    }
+
+    #[test]
+    fn context_and_bind_checks_are_independent_and_remain_outside_draws() {
+        let accepted = Instant::now();
+        let mut timing = DrawTiming::default();
+        timing.record_context_check(ContextCheck::BeforeContext, Duration::from_nanos(500), true);
+        timing.record_context_check(
+            ContextCheck::BeforeContext,
+            Duration::from_nanos(900),
+            false,
+        );
+        timing.record_context_check(ContextCheck::BeforeBind, Duration::from_micros(3), true);
+        timing.record_context_check(ContextCheck::BeforeBind, Duration::from_micros(7), true);
+        let log = timing.summary(accepted, accepted + Duration::from_micros(80));
+        assert_eq!(
+            log.before_context,
+            CheckSummary {
+                calls: 2,
+                rejected: 1,
+                total_us: 1,
+                max_us: 0
+            }
+        );
+        assert_eq!(
+            log.before_bind,
+            CheckSummary {
+                calls: 2,
+                rejected: 0,
+                total_us: 10,
+                max_us: 7
+            }
+        );
+        assert_eq!((log.draw_total_us, log.outside_draw_us), (0, 80));
     }
 
     #[test]

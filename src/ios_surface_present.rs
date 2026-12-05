@@ -18,7 +18,7 @@ mod submission;
 use submission::{DrawnSurface, Submission};
 #[path = "ios_live_draw_timing.rs"]
 mod draw_timing;
-use draw_timing::DrawTiming;
+use draw_timing::{ContextCheck, DrawTiming};
 
 extern "C" {
     fn touchhle_ios_surface_create(width: u32, height: u32) -> *mut c_void;
@@ -197,10 +197,15 @@ impl LiveDirectFrame {
             "[IOSPerf] IOSurface live native-draw timing reason={reason} status={status:#x} \
              generation={} previous_present={} tracked_draws={} native_calls={} hold_us={} \
              first_start_us={:?} last_start_us={:?} last_end_us={:?} draw_total_us={} draw_max_us={} \
-             between_calls_us={} after_last_us={:?} outside_draw_us={} scope=gles2-call-wall",
+             between_calls_us={} after_last_us={:?} outside_draw_us={} scope=gles2-call-wall \
+             before_context_calls={} before_context_rejected={} before_context_total_us={} before_context_max_us={} \
+             before_bind_calls={} before_bind_rejected={} before_bind_total_us={} before_bind_max_us={}",
             self.generation, self.previous_present, self.draws, timing.calls, timing.hold_us,
             timing.first_start_us, timing.last_start_us, timing.last_end_us, timing.draw_total_us,
             timing.draw_max_us, timing.between_calls_us, timing.after_last_us, timing.outside_draw_us,
+            timing.before_context.calls, timing.before_context.rejected, timing.before_context.total_us,
+            timing.before_context.max_us, timing.before_bind.calls, timing.before_bind.rejected,
+            timing.before_bind.total_us, timing.before_bind.max_us,
         );
     }
 }
@@ -842,7 +847,7 @@ pub(crate) fn live_direct_before_context(context: u32) -> bool {
                 if direct_frame_is_sealed() {
                     sealed_guest_access()
                 } else {
-                    touchhle_ios_surface_direct_frame_current()
+                    check_live_direct_current(ContextCheck::BeforeContext)
                 }
             }
     } else {
@@ -865,12 +870,32 @@ pub(crate) fn live_direct_before_bind(target: u32, framebuffer: u32) -> bool {
                 if direct_frame_is_sealed() {
                     sealed_guest_access()
                 } else {
-                    touchhle_ios_surface_direct_frame_current()
+                    check_live_direct_current(ContextCheck::BeforeBind)
                 }
             }
     } else {
         live_direct_before_change("bind")
     }
+}
+
+/// Time the existing native identity check only, outside the Rust state
+/// lookup and the sealed/restore paths. With timing disabled, call the
+/// required check directly and return its result.
+unsafe fn check_live_direct_current(check: ContextCheck) -> bool {
+    if !live_direct_draw_timing_pending() {
+        return touchhle_ios_surface_direct_frame_current();
+    }
+    let start = Instant::now();
+    let current = touchhle_ios_surface_direct_frame_current();
+    let elapsed = start.elapsed();
+    LIVE_DIRECT_FRAME.with(|active| {
+        if let Some(frame) = active.borrow_mut().as_mut().filter(|frame| !frame.sealed) {
+            if let Some(timing) = &mut frame.draw_timing {
+                timing.record_context_check(check, elapsed, current);
+            }
+        }
+    });
+    current
 }
 
 fn sealed_guest_access() -> bool {
