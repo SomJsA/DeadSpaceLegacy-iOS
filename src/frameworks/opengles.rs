@@ -12,6 +12,10 @@
 #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
 mod ds_es2_station_probe;
 mod eagl;
+#[cfg(target_os = "ios")]
+mod ds_es2_opening_fog;
+#[cfg(target_os = "ios")]
+pub(crate) use ds_es2_opening_fog::prime as prime_es2_opening_fog;
 mod gles_guest;
 
 use touchHLE_gl_bindings::gles11::types::GLenum;
@@ -33,6 +37,8 @@ pub struct State {
     pub(crate) ds_game_clock: crate::ds_game_clock::State,
     #[cfg(target_os = "ios")]
     pub(crate) ds_shader_projection: crate::ds_shader_projection::State,
+    #[cfg(target_os = "ios")]
+    ds_es2_opening_fog: ds_es2_opening_fog::State,
     #[cfg(any(target_os = "android", all(target_os = "ios", feature = "ios-perf-3x")))]
     pub(crate) ds_skin_math: crate::ds_skin_math::State,
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]

@@ -105,6 +105,8 @@ pub(super) struct EAGLContextHostObject {
     /// [super::gles_guest] dispatches calls and how the present-renderbuffer
     /// path saves and restores state.
     pub(super) api: EAGLRenderingAPI,
+    #[cfg(target_os = "ios")]
+    pub(super) ds_es2_opening_fog: Option<Rc<RefCell<super::ds_es2_opening_fog::ContextState>>>,
     /// Mapping of OpenGL ES renderbuffer names to `EAGLDrawable` instances
     /// (always `CAEAGLLayer*`). Retains the instance so it won't dangle.
     pub(super) renderbuffer_drawable_bindings: Rc<RefCell<HashMap<GLuint, id>>>,
@@ -154,6 +156,8 @@ pub const CLASSES: ClassExports = objc_classes! {
     let host_object = Box::new(EAGLContextHostObject {
         gles_ctx: None,
         api: kEAGLRenderingAPIOpenGLES1,
+        #[cfg(target_os = "ios")]
+        ds_es2_opening_fog: None,
         renderbuffer_drawable_bindings: Rc::new(RefCell::new(HashMap::new())),
         fps_counter: None,
         next_frame_due: None,

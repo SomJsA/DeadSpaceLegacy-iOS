@@ -8743,7 +8743,15 @@ fn glUniform1f(env: &mut Environment, location: GLint, v0: GLfloat) {
     with_ctx_and_mem(env, |gles, _mem| unsafe { gles.Uniform1f(location, v0) });
 }
 fn glUniform2f(env: &mut Environment, location: GLint, v0: GLfloat, v1: GLfloat) {
+    #[cfg(target_os = "ios")]
+    let fog = super::ds_es2_opening_fog::capture(env, location, v0, v1);
     with_ctx_and_mem(env, |gles, _mem| unsafe {
+        // capture() limits this to a guest API 2 context, and the desktop GL
+        // fallback implementations for that API do not report is_es2().
+        #[cfg(target_os = "ios")]
+        let (v0, v1) = fog
+            .filter(|_| gles.is_es2())
+            .map_or((v0, v1), |fog| fog.parameters(location, (v0, v1)));
         gles.Uniform2f(location, v0, v1)
     });
 }

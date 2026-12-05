@@ -1547,6 +1547,9 @@ impl Environment {
     /// Only `main.rs` should call this.
     pub fn run(mut self) {
         crate::ds_game_clock::prime(&mut self);
+        // Verify the untouched original projection function before patching it.
+        #[cfg(target_os = "ios")]
+        crate::frameworks::opengles::prime_es2_opening_fog(&mut self);
         #[cfg(target_os = "ios")]
         crate::ds_shader_projection::prime(&mut self);
         #[cfg(all(not(feature = "cpu-aot-strict"), any(target_os = "android", all(target_os = "ios", feature = "ios-perf-3x"))))]
