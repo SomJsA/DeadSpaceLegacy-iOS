@@ -13,6 +13,10 @@ use crate::ios_surface_metrics::{Aggregate, DropReason, Event};
 use crate::ios_surface_queue::SurfaceQueue;
 use crate::objc::id;
 
+#[path = "ios_surface_submission.rs"]
+mod submission;
+use submission::{DrawnSurface, Submission};
+
 extern "C" {
     fn touchhle_ios_surface_create(width: u32, height: u32) -> *mut c_void;
     fn touchhle_ios_surface_release(surface: *mut c_void);
@@ -173,7 +177,7 @@ struct LiveDirectFrame {
     draws: u64,
     sealed: bool,
     composing: bool,
-    consumed: bool,
+    publication: Submission,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -378,7 +382,7 @@ pub(crate) fn begin_live_direct_frame(
                     draws: 0,
                     sealed: false,
                     composing: false,
-                    consumed: false,
+                    publication: Submission::default(),
                 });
             });
             DIRECT_FRAME_OPEN.store(true, Ordering::Relaxed);
@@ -500,22 +504,42 @@ pub(crate) fn live_direct_before_compositor() -> bool {
     }
 }
 
-pub(crate) fn live_direct_compositor_draw(surface: &Rc<Surface>) {
-    if DIRECT_FRAME_OPEN.load(Ordering::Relaxed) {
-        LIVE_DIRECT_FRAME.with(|active| {
-            let mut active = active.borrow_mut();
-            if let Some(frame) = active.as_mut() {
-                if frame.composing && !frame.consumed && Rc::ptr_eq(&frame.surface, surface) {
-                    frame.consumed = true;
-                    log!(
-                        "[IOSPerf] IOSurface publish event=first-compositor-draw \
-                         accepted=1 sealed=1 consumed=1 reverse_copies=0 generation={} previous_present={}",
-                        frame.generation, frame.previous_present,
-                    );
-                }
-            }
-        });
+pub(crate) type LiveDirectDraw = DrawnSurface<Surface>;
+
+pub(crate) fn live_direct_compositor_draw(surface: &Rc<Surface>) -> Option<LiveDirectDraw> {
+    if !DIRECT_FRAME_OPEN.load(Ordering::Relaxed) {
+        return None;
     }
+    LIVE_DIRECT_FRAME.with(|active| {
+        let mut active = active.borrow_mut();
+        let frame = active.as_mut().filter(|frame| frame.composing)?;
+        let (draw, first) = frame.publication.draw(&frame.surface, surface)?;
+        if first {
+            log!(
+                "[IOSPerf] IOSurface publish event=first-compositor-draw \
+                 accepted=1 sealed=1 consumed=1 reverse_copies=0 ca_swap_returned=0 \
+                 generation={} previous_present={}",
+                frame.generation, frame.previous_present,
+            );
+        }
+        Some(draw)
+    })
+}
+
+pub(crate) fn live_direct_compositor_swap_returned(draw: LiveDirectDraw) {
+    LIVE_DIRECT_FRAME.with(|active| {
+        let mut active = active.borrow_mut();
+        if let Some(frame) = active.as_mut().filter(|frame| frame.composing) {
+            if frame.publication.record_swap(&frame.surface, draw) {
+                log!(
+                    "[IOSPerf] IOSurface publish event=ca-swap-returned \
+                     accepted=1 sealed=1 consumed=1 reverse_copies=0 ca_swap_returned=1 \
+                     generation={} previous_present={}",
+                    frame.generation, frame.previous_present,
+                );
+            }
+        }
+    });
 }
 
 fn return_to_live_producer(frame: &LiveDirectFrame) -> bool {
@@ -533,14 +557,34 @@ fn return_to_live_producer(frame: &LiveDirectFrame) -> bool {
 }
 
 pub(crate) fn complete_live_direct_composition() -> bool {
-    LIVE_DIRECT_FRAME.with(|active| {
+    let (restored, submitted) = LIVE_DIRECT_FRAME.with(|active| {
         let mut active = active.borrow_mut();
-        let Some(frame) = active.as_mut() else {
-            return false;
+        let Some(frame) = active.as_mut().filter(|frame| frame.composing) else {
+            return (false, false);
         };
         frame.composing = false;
-        return_to_live_producer(frame)
-    })
+        let restored = return_to_live_producer(frame);
+        let submitted = frame.publication.swap_returned();
+        if restored && submitted {
+            log!(
+                "[IOSPerf] IOSurface publish event=ca-submission-complete ca_swap_returned=1 \
+                 producer_restored=1 generation={} previous_present={}",
+                frame.generation, frame.previous_present,
+            );
+        }
+        (restored, submitted)
+    });
+    if restored && !submitted {
+        // The native original renderbuffer still holds the previous frame.
+        // Preserve the pending color before letting legacy rendering proceed.
+        let materialized = live_direct_before_change("publish-no-ca-swap");
+        log!(
+            "[IOSPerf] IOSurface publish event=ca-submission-incomplete ca_swap_returned=0 \
+             producer_restored=1 materialized={}",
+            u32::from(materialized),
+        );
+    }
+    restored && submitted
 }
 
 pub(crate) fn live_direct_before_draw() -> bool {
@@ -565,6 +609,9 @@ pub(crate) fn consume_sealed_clear(context: u32, fbo: u32, generation: u64, mask
         if frame.context != context || frame.framebuffer != fbo || frame.generation != generation {
             return 0;
         }
+        if !frame.publication.swap_returned() {
+            return 0;
+        }
         if !return_to_live_producer(frame) {
             return 0xd503;
         }
@@ -577,9 +624,8 @@ pub(crate) fn consume_sealed_clear(context: u32, fbo: u32, generation: u64, mask
         };
         if status == 1 {
             log!(
-                "[IOSPerf] IOSurface publish event=clear-exit accepted=1 sealed=1 consumed={} \
-                 reverse_copies=0 generation={} previous_present={}",
-                u32::from(frame.consumed),
+                "[IOSPerf] IOSurface publish event=clear-exit accepted=1 sealed=1 consumed=1 \
+                 reverse_copies=0 ca_swap_returned=1 generation={} previous_present={}",
                 frame.generation,
                 frame.previous_present,
             );
@@ -627,8 +673,10 @@ fn finish_live_direct_frame(reason: &str, present_owner: Option<u32>) -> bool {
                 if frame.sealed {
                     log!(
                         "[IOSPerf] IOSurface publish event=legacy-exit reason={reason} accepted=1 \
-                         sealed=1 consumed={} reverse_copies=1 copyback_us={}",
-                        u32::from(frame.consumed), started.elapsed().as_micros(),
+                         sealed=1 consumed={} reverse_copies=1 ca_swap_returned={} copyback_us={}",
+                        u32::from(frame.publication.drew_surface()),
+                        u32::from(frame.publication.swap_returned()),
+                        started.elapsed().as_micros(),
                     );
                 }
                 let retired = u32::from(present_owner == Some(frame.context) && draws > 0);

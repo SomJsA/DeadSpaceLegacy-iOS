@@ -4077,12 +4077,12 @@ impl Window {
 
     /// Swap front-buffer and back-buffer so the result of OpenGL rendering is
     /// presented.
-    fn swap_gl_window(&self) {
+    fn swap_gl_window(&self) -> bool {
         #[cfg(target_os = "ios")]
         {
             #[cfg(feature = "ios-perf-3x")]
             if !crate::ios_surface_present::gl_context_trusted() {
-                return;
+                return false;
             }
             crate::ios_text::present(self.window.raw());
             #[cfg(feature = "ios-perf-capture")]
@@ -4093,9 +4093,11 @@ impl Window {
         }
         #[cfg(not(target_os = "ios"))]
         self.window.gl_swap_window();
+        true
     }
 
-    pub fn swap_window(&self) {
+    /// Returns whether the native swap call ran and returned.
+    pub fn swap_window(&self) -> bool {
         // Frame-rate cap (`TOUCHHLE_DS_FPS_CAP`): sleep until the frame budget
         // has elapsed, so a fast machine does not spin the guest at hundreds of
         // frames per second. Unset = no sleep at all (previous behaviour), which
@@ -4123,7 +4125,7 @@ impl Window {
                 }
             }
         }
-        self.swap_gl_window();
+        self.swap_gl_window()
     }
 
     /// Consider the emulated device to be rotated to a particular orientation.

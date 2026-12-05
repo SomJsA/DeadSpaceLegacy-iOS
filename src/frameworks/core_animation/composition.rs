@@ -386,6 +386,8 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
 
     // Assumes the windows in the list are ordered back-to-front.
     // TODO: this may not be correct once we support windowLevel.
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    let mut live_draw = None;
     for root_layer in window_layers {
         // Here's where the actual drawing happens
         let completed = unsafe {
@@ -395,6 +397,8 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
                 root_layer,
                 cumulative_transform,
                 opacity,
+                #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+                &mut live_draw,
             )
         };
         if !completed {
@@ -439,7 +443,13 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
         );
     }
     std::mem::drop(gles);
-    window.swap_window();
+    let _swap_returned = window.swap_window();
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    if _swap_returned {
+        if let Some(draw) = live_draw {
+            crate::ios_surface_present::live_direct_compositor_swap_returned(draw);
+        }
+    }
 
     crate::frameworks::store_kit::maybe_unlock_mtx(env);
     animation_state.update_started_and_finished_animations(env);
@@ -480,6 +490,8 @@ unsafe fn composite_layer_recursive(
     layer: id,
     cumulative_transform: Matrix<4>,
     opacity: CGFloat,
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    live_draw: &mut Option<crate::ios_surface_present::LiveDirectDraw>,
 ) -> bool {
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     if !super::ca_eagl_layer::poll_async_surface(env, layer, true) {
@@ -820,7 +832,9 @@ unsafe fn composite_layer_recursive(
             if let Some(trace) = frame.trace.as_ref() {
                 trace.consumed(Instant::now());
             }
-            crate::ios_surface_present::live_direct_compositor_draw(&frame.surface);
+            if let Some(draw) = crate::ios_surface_present::live_direct_compositor_draw(&frame.surface) {
+                *live_draw = Some(draw);
+            }
         }
         if substitute_alpha {
             gles.TexEnvi(
@@ -856,6 +870,8 @@ unsafe fn composite_layer_recursive(
             child_layer,
             cumulative_transform,
             opacity,
+            #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+            live_draw,
         ) {
             return false;
         }
