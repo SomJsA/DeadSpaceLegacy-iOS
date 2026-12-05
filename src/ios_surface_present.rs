@@ -1406,6 +1406,7 @@ pub(crate) struct Frame {
     pub(crate) dimensions: (u32, u32),
     pub(crate) texture: NonZeroU32,
     pub(crate) trace: Option<Rc<FrameTrace>>,
+    pub(crate) guest_frame: u64,
 }
 
 pub(crate) struct FrameTrace {

@@ -110,6 +110,17 @@ mod ds_guest_pc_trace;
 #[cfg(all(target_os = "ios", feature = "ios-perf-capture"))]
 pub mod ios_frame_stages;
 
+#[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+mod ios_gameplay_swaps;
+
+#[cfg(all(target_os = "ios", feature = "ios-perf-capture"))]
+pub fn ios_gameplay_swap_count() -> Option<u64> {
+    #[cfg(feature = "ios-perf-3x")]
+    return ios_gameplay_swaps::sample();
+    #[cfg(not(feature = "ios-perf-3x"))]
+    None
+}
+
 #[cfg(all(target_os = "ios", feature = "ios-perf-capture"))]
 pub fn ios_performance_present_counts() -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;

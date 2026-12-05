@@ -260,6 +260,7 @@ pub(super) fn publish_live_sealed_surface(
                     dimensions: (960, 1440),
                     texture,
                     trace: None,
+                    guest_frame: 0,
                 },
             );
             true
@@ -281,6 +282,7 @@ pub(super) fn copy_es2_surface_to_layer(
     context: id,
     drawable: id,
     renderbuffer: GLuint,
+    gameplay_frame: u64,
 ) -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     if !*ENABLED.get_or_init(|| std::env::var("TOUCHHLE_IOS_SURFACE_PRESENT").as_deref() == Ok("1"))
@@ -469,6 +471,7 @@ pub(super) fn copy_es2_surface_to_layer(
                 dimensions,
                 texture,
                 trace: None,
+                guest_frame: 0,
             },
             fence,
         ))
@@ -483,6 +486,9 @@ pub(super) fn copy_es2_surface_to_layer(
             let guest_present = crate::window::DS_FRAME_COUNTER.load(Ordering::Relaxed);
             frame.trace = FrameTrace::begin(guest_present, now, fence.is_some());
             if let Some(fence) = fence {
+                if frame.dimensions == (960, 1440) {
+                    frame.guest_frame = gameplay_frame;
+                }
                 env.framework_state
                     .core_animation
                     .async_surfaces

@@ -78,6 +78,8 @@ pub(super) struct CALayerHostObject {
     pub(super) content_scale_factor_override: Option<CGFloat>,
     pub(super) contents_scale_override: Option<CGFloat>,
     pub(super) presented_pixels: Option<(Vec<u8>, u32, u32)>,
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    pub(super) presented_pixel_guest_frame: u64,
     pub(super) presented_gpu_size: Option<(u32, u32)>,
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     pub(super) surface_frame: Option<crate::ios_surface_present::Frame>,
@@ -377,6 +379,8 @@ pub const CLASSES: ClassExports = objc_classes! {
         content_scale_factor_override: None,
         contents_scale_override: None,
         presented_pixels: None,
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        presented_pixel_guest_frame: 0,
         presented_gpu_size: None,
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
         surface_frame: None,

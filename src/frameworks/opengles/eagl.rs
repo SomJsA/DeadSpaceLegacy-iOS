@@ -364,6 +364,10 @@ pub const CLASSES: ClassExports = objc_classes! {
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     crate::ds_drawable_topology::invalidate(this);
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    crate::ios_gameplay_swaps::discard_through(
+        crate::window::DS_FRAME_COUNTER.load(std::sync::atomic::Ordering::Relaxed),
+    );
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     crate::frameworks::core_animation::ca_eagl_layer::clear_async_surface_context(env, this);
     let host_obj = env.objc.borrow_mut::<EAGLContextHostObject>(this);
     for &(guest_buf, _host_buf) in host_obj.mapped_buffers.values() {
@@ -386,6 +390,10 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     crate::ds_drawable_topology::invalidate(this);
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    crate::ios_gameplay_swaps::discard_through(
+        crate::window::DS_FRAME_COUNTER.load(std::sync::atomic::Ordering::Relaxed),
+    );
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     crate::frameworks::core_animation::ca_eagl_layer::clear_async_surface_context(env, this);
     log!("[EAGLContext renderbufferStorage:{:#x} fromDrawable:{:?}]", target, drawable);
@@ -936,7 +944,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     // "running but invisible because the app's stdout doesn't reach this log
     // sink"). The milestones are roughly logarithmic so they cover the range
     // from sub-second to ~10 minutes at 60 FPS without flooding.
-    {
+    let _guest_frame = {
         use std::sync::atomic::Ordering;
         let n = crate::window::DS_FRAME_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
         crate::ds_startup_report::present(n);
@@ -959,7 +967,8 @@ pub const CLASSES: ClassExports = objc_classes! {
                 n
             );
         }
-    }
+        n
+    };
 
     // Frame stepping: `TOUCHHLE_DS_FRAME_STEP=<file>` holds the guest at the
     // frame boundary while the file's number is lower than the current frame.
@@ -1387,6 +1396,15 @@ pub const CLASSES: ClassExports = objc_classes! {
         }
 
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        let gameplay_frame = if crate::ios_gameplay_swaps::enabled()
+            && env.bundle.bundle_identifier() == "com.ea.deadspace.bv"
+            && env.bundle.bundle_version() == "1.3.34"
+        {
+            _guest_frame
+        } else {
+            0
+        };
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
         let live_published = wait_for_live_publish
             && ios_gpu_present::publish_live_sealed_surface(env, this, drawable, renderbuffer);
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
@@ -1397,7 +1415,9 @@ pub const CLASSES: ClassExports = objc_classes! {
                 if !crate::ios_surface_present::live_direct_before_present(this.to_bits()) {
                     return false;
                 }
-                let copied = ios_gpu_present::copy_es2_surface_to_layer(env, this, drawable, renderbuffer);
+                let copied = ios_gpu_present::copy_es2_surface_to_layer(
+                    env, this, drawable, renderbuffer, gameplay_frame,
+                );
                 if !crate::ios_surface_present::gl_context_trusted() {
                     return false;
                 }
@@ -1461,7 +1481,15 @@ pub const CLASSES: ClassExports = objc_classes! {
             env.objc
                 .borrow_mut::<EAGLContextHostObject>(this)
                 .readback_fbo = Some(readback_fbo);
-            present_pixels(env, drawable, pixels_vec, width, height);
+            present_pixels(
+                env,
+                drawable,
+                pixels_vec,
+                width,
+                height,
+                #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+                if (width, height) == (960, 1440) { gameplay_frame } else { 0 },
+            );
         }
 
         // The drawable now holds the frame. The screen updates only when the

@@ -280,13 +280,21 @@ pub fn get_pixels_vec_for_presenting(env: &mut Environment, layer: id) -> Vec<u8
 
 /// Stores the new rendered frame in the layer and marks the GLES texture as
 /// stale. Data must be in RGBA8 format.
-pub fn present_pixels(env: &mut Environment, layer: id, pixels: Vec<u8>, width: u32, height: u32) {
+pub fn present_pixels(
+    env: &mut Environment,
+    layer: id,
+    pixels: Vec<u8>,
+    width: u32,
+    height: u32,
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))] guest_frame: u64,
+) {
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     clear_async_surface(env, layer);
     let host_obj = env.objc.borrow_mut::<CALayerHostObject>(layer);
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     {
         host_obj.surface_frame = None;
+        host_obj.presented_pixel_guest_frame = guest_frame;
     }
     host_obj.presented_pixels = Some((pixels, width, height));
     host_obj.presented_gpu_size = None;

@@ -51,6 +51,7 @@ fn write_sample(
     out: &mut BufWriter<File>,
     start: Instant,
     previous_low_power_mode: &mut Option<bool>,
+    gameplay_swaps: &mut Option<BufWriter<File>>,
 ) -> io::Result<()> {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
     let mut rss = 0;
@@ -63,13 +64,17 @@ fn write_sample(
         (-1, -1)
     };
     let (presents, swaps) = touchHLE::ios_performance_present_counts();
+    let gameplay_sample = gameplay_swaps
+        .as_mut()
+        .and_then(|out| touchHLE::ios_gameplay_swap_count().map(|frames| (out, frames)));
     let thermal = unsafe { touchhle_ios_perf_thermal_state() };
     let low_power_mode = unsafe { touchhle_ios_perf_low_power_mode_enabled() };
     let sampled_at = unix_ms();
+    let elapsed_ms = start.elapsed().as_millis();
     writeln!(
         out,
         "{},{},{},{},{},{},{},{},{}",
-        start.elapsed().as_millis(),
+        elapsed_ms,
         sampled_at,
         presents,
         swaps,
@@ -80,6 +85,14 @@ fn write_sample(
         thermal,
     )?;
     out.flush()?;
+    if let Some((out, frames)) = gameplay_sample {
+        if let Err(error) =
+            writeln!(out, "{elapsed_ms},{sampled_at},{frames}").and_then(|_| out.flush())
+        {
+            eprintln!("[IOSPerf] gameplay swap capture stopped: {error}");
+            *gameplay_swaps = None;
+        }
+    }
     if previous_low_power_mode.replace(low_power_mode) != Some(low_power_mode) {
         eprintln!(
             "[IOSPerf] POWER_STATE pid={} unix_ms={sampled_at} thermal_state={thermal} low_power_mode={low_power_mode}",
@@ -87,6 +100,20 @@ fn write_sample(
         );
     }
     Ok(())
+}
+
+fn start_gameplay_swaps(folder: &Path) -> io::Result<Option<BufWriter<File>>> {
+    if touchHLE::ios_gameplay_swap_count().is_none() {
+        return Ok(None);
+    }
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(folder.join("gameplay-swaps.csv"))?;
+    let mut out = BufWriter::new(file);
+    writeln!(out, "elapsed_ms,unix_ms,distinct_gameplay_frames_swap_returned")?;
+    out.flush()?;
+    Ok(Some(out))
 }
 
 fn start_frame_stages(
@@ -148,6 +175,10 @@ pub fn start(documents: &Path) -> io::Result<Capture> {
     let mut cpu = BufWriter::new(cpu_file);
     writeln!(cpu, "elapsed_ms,unix_ms,guest_present_attempts,host_swap_calls,user_cpu_us,system_cpu_us,resident_bytes,physical_footprint_bytes,thermal_state")?;
     cpu.flush()?;
+    let mut gameplay_swaps = start_gameplay_swaps(&folder).unwrap_or_else(|error| {
+        eprintln!("[IOSPerf] gameplay swap capture unavailable: {error}");
+        None
+    });
     let mut frame_stages = start_frame_stages(&folder).unwrap_or_else(|error| {
         eprintln!("[IOSPerf] frame stage capture unavailable: {error}");
         None
@@ -172,7 +203,12 @@ pub fn start(documents: &Path) -> io::Result<Capture> {
         .spawn(move || {
             let mut previous_low_power_mode = None;
             for _ in 0..600 {
-                write_sample(&mut cpu, start, &mut previous_low_power_mode)?;
+                write_sample(
+                    &mut cpu,
+                    start,
+                    &mut previous_low_power_mode,
+                    &mut gameplay_swaps,
+                )?;
                 if let Some((out, receiver)) = frame_stages.as_mut() {
                     if let Err(error) = write_frame_stages(out, receiver) {
                         eprintln!("[IOSPerf] frame stage capture stopped: {error}");

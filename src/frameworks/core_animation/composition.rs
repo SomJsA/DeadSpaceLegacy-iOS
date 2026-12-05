@@ -37,6 +37,13 @@ pub(super) struct State {
     misc_gl_objects: Option<MiscGlObjects>,
 }
 
+#[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+#[derive(Default)]
+struct SwapContent {
+    live_draw: Option<crate::ios_surface_present::LiveDirectDraw>,
+    guest_frame: u64,
+}
+
 struct MiscGlObjects {
     /// Texture containing a single rounded corner.
     rounded_corner_texture: GLuint,
@@ -393,7 +400,7 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
     // Assumes the windows in the list are ordered back-to-front.
     // TODO: this may not be correct once we support windowLevel.
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
-    let mut live_draw = None;
+    let mut swap_content = SwapContent::default();
     for root_layer in window_layers {
         // Here's where the actual drawing happens
         let completed = unsafe {
@@ -404,7 +411,7 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
                 cumulative_transform,
                 opacity,
                 #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
-                &mut live_draw,
+                &mut swap_content,
             )
         };
         if !completed {
@@ -452,7 +459,8 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
     let _swap_returned = window.swap_window();
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     if _swap_returned {
-        if let Some(draw) = live_draw {
+        crate::ios_gameplay_swaps::record(swap_content.guest_frame);
+        if let Some(draw) = swap_content.live_draw {
             crate::ios_surface_present::live_direct_compositor_swap_returned(draw);
         }
     }
@@ -497,7 +505,7 @@ unsafe fn composite_layer_recursive(
     cumulative_transform: Matrix<4>,
     opacity: CGFloat,
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
-    live_draw: &mut Option<crate::ios_surface_present::LiveDirectDraw>,
+    swap_content: &mut SwapContent,
 ) -> bool {
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     if !super::ca_eagl_layer::poll_async_surface(env, layer, true) {
@@ -834,12 +842,28 @@ unsafe fn composite_layer_recursive(
             0 as *const GLvoid,
         );
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
-        if let Some(frame) = host_obj.surface_frame.as_ref() {
-            if let Some(trace) = frame.trace.as_ref() {
-                trace.consumed(Instant::now());
-            }
-            if let Some(draw) = crate::ios_surface_present::live_direct_compositor_draw(&frame.surface) {
-                *live_draw = Some(draw);
+        {
+            let guest_frame = if let Some(frame) = host_obj.surface_frame.as_ref() {
+                if let Some(trace) = frame.trace.as_ref() {
+                    trace.consumed(Instant::now());
+                }
+                if let Some(draw) = crate::ios_surface_present::live_direct_compositor_draw(&frame.surface) {
+                    swap_content.live_draw = Some(draw);
+                }
+                frame.guest_frame
+            } else if host_obj.presented_pixels.is_some() {
+                host_obj.presented_pixel_guest_frame
+            } else {
+                0
+            };
+            if guest_frame != 0
+                && opacity > 0.0
+                && host_obj.bounds.size.width > 0.0
+                && host_obj.bounds.size.height > 0.0
+            {
+                // A swap contains a single composite even when the traversal
+                // draws the gameplay texture more than once.
+                swap_content.guest_frame = swap_content.guest_frame.max(guest_frame);
             }
         }
         if substitute_alpha {
@@ -877,7 +901,7 @@ unsafe fn composite_layer_recursive(
             cumulative_transform,
             opacity,
             #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
-            live_draw,
+            swap_content,
         ) {
             return false;
         }
