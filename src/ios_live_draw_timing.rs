@@ -87,6 +87,7 @@ pub(super) struct SlowestDraw {
     pub(super) ordinal: u64,
     pub(super) start_offset: Duration,
     pub(super) elapsed: Duration,
+    pub(super) cpu_elapsed: Option<Duration>,
     pub(super) call: DrawCall,
 }
 
@@ -146,6 +147,7 @@ impl DrawTiming {
         start: Instant,
         end: Instant,
         call: DrawCall,
+        cpu_elapsed: Option<Duration>,
     ) {
         if start < self.last_end.unwrap_or(accepted) || end < start {
             return;
@@ -161,6 +163,7 @@ impl DrawTiming {
                 ordinal: self.calls,
                 start_offset: start.duration_since(accepted),
                 elapsed,
+                cpu_elapsed,
                 call,
             });
         }
@@ -250,8 +253,8 @@ mod tests {
         let accepted = Instant::now();
         let at = |ms| accepted + Duration::from_millis(ms);
         let mut timing = DrawTiming::default();
-        timing.record(accepted, at(4), at(8), ARRAYS);
-        timing.record(accepted, at(11), at(16), ELEMENTS);
+        timing.record(accepted, at(4), at(8), ARRAYS, None);
+        timing.record(accepted, at(11), at(16), ELEMENTS, Some(Duration::from_micros(720)));
         assert_eq!(
             timing.summary(accepted, at(20)),
             Summary {
@@ -265,6 +268,7 @@ mod tests {
                     ordinal: 2,
                     start_offset: Duration::from_millis(11),
                     elapsed: Duration::from_millis(5),
+                    cpu_elapsed: Some(Duration::from_micros(720)),
                     call: ELEMENTS,
                 }),
                 between_calls_us: 3_000,
@@ -281,10 +285,10 @@ mod tests {
         let accepted = Instant::now();
         let at = |ms| accepted + Duration::from_millis(ms);
         let mut timing = DrawTiming::default();
-        timing.record(accepted, at(1), at(2), ELEMENTS);
-        timing.record(accepted, at(3), at(210), ARRAYS);
-        timing.record(accepted, at(211), at(418), ELEMENTS);
-        timing.record(accepted, at(419), at(424), ELEMENTS);
+        timing.record(accepted, at(1), at(2), ELEMENTS, None);
+        timing.record(accepted, at(3), at(210), ARRAYS, None);
+        timing.record(accepted, at(211), at(418), ELEMENTS, None);
+        timing.record(accepted, at(419), at(424), ELEMENTS, None);
 
         let summary = timing.summary(accepted, at(425));
         let slowest = summary.slowest.unwrap();
@@ -335,10 +339,10 @@ mod tests {
         let accepted = Instant::now();
         let at = |ms| accepted + Duration::from_millis(ms);
         let mut timing = DrawTiming::default();
-        timing.record(accepted, accepted - Duration::from_millis(1), at(1), ARRAYS);
-        timing.record(accepted, at(2), at(4), ELEMENTS);
-        timing.record(accepted, at(3), at(6), ARRAYS);
-        timing.record(accepted, at(7), at(6), ARRAYS);
+        timing.record(accepted, accepted - Duration::from_millis(1), at(1), ARRAYS, None);
+        timing.record(accepted, at(2), at(4), ELEMENTS, None);
+        timing.record(accepted, at(3), at(6), ARRAYS, None);
+        timing.record(accepted, at(7), at(6), ARRAYS, None);
         let summary = timing.summary(accepted, at(8));
         assert_eq!(summary.calls, 1);
         assert_eq!(summary.draw_total_us, 2_000);

@@ -229,7 +229,7 @@ fn log_native_draw_timing(
          before_context_calls={} before_context_rejected={} before_context_total_us={} before_context_max_us={} \
          before_bind_calls={} before_bind_rejected={} before_bind_total_us={} before_bind_max_us={} \
          slowest_ordinal={:?} slowest_start_us={:?} slowest_call={:?} slowest_mode={:x?} \
-         slowest_count={:?} slowest_index_type={:x?} slowest_guest_lr={:x?}",
+         slowest_count={:?} slowest_index_type={:x?} slowest_guest_lr={:x?} slowest_thread_cpu_us={:?}",
         generation, previous_present, draws, timing.calls, timing.hold_us,
         timing.first_start_us, timing.last_start_us, timing.last_end_us, timing.draw_total_us,
         timing.draw_max_us, timing.between_calls_us, timing.after_last_us, timing.outside_draw_us,
@@ -240,6 +240,7 @@ fn log_native_draw_timing(
         slowest.map(|draw| draw.call.name()), slowest.map(|draw| draw.call.mode),
         slowest.map(|draw| draw.call.count), slowest.and_then(|draw| draw.call.index_type),
         slowest.map(|draw| draw.call.guest_lr),
+        slowest.and_then(|draw| draw.cpu_elapsed.map(|elapsed| elapsed.as_micros())),
     );
 }
 
@@ -628,40 +629,62 @@ fn with_native_draw_timing<R>(
     }
 }
 
-pub(crate) fn live_direct_native_draw_start() -> Option<(Instant, u32)> {
+pub(crate) struct NativeDrawStart {
+    wall: Instant,
+    cpu: Option<Duration>,
+    guest_lr: u32,
+}
+
+fn draw_thread_cpu_time() -> Option<Duration> {
+    let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    let time = unsafe {
+        if libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, time.as_mut_ptr()) != 0 {
+            return None;
+        }
+        time.assume_init()
+    };
+    let seconds = u64::try_from(time.tv_sec).ok()?;
+    let nanoseconds = u32::try_from(time.tv_nsec).ok()?;
+    (nanoseconds < 1_000_000_000).then(|| Duration::new(seconds, nanoseconds))
+}
+
+pub(crate) fn live_direct_native_draw_start() -> Option<NativeDrawStart> {
     if !live_direct_draw_timing_pending() {
         return None;
     }
     let probe = DRAW_PROBE.load(Ordering::Relaxed);
     let guest_lr = with_native_draw_timing(probe, |_, timing| timing.armed_guest_lr.take())??;
-    let start = Instant::now();
-    if probe == STOCK_DRAW_PROBE && stock_draw_expired(start) {
+    let cpu = draw_thread_cpu_time();
+    let wall = Instant::now();
+    if probe == STOCK_DRAW_PROBE && stock_draw_expired(wall) {
         finish_stock_draw_timing("deadline", false);
         return None;
     }
-    Some((start, guest_lr))
+    Some(NativeDrawStart { wall, cpu, guest_lr })
 }
 
 pub(crate) fn live_direct_native_draw_end(
-    start: Option<(Instant, u32)>,
+    start: Option<NativeDrawStart>,
     mode: u32,
     count: i32,
     index_type: Option<u32>,
 ) {
-    let Some((start, guest_lr)) = start else { return };
+    let Some(start) = start else { return };
     let end = Instant::now();
+    let cpu_elapsed = start.cpu.and_then(|begin| draw_thread_cpu_time()?.checked_sub(begin));
     let probe = DRAW_PROBE.load(Ordering::Relaxed);
     with_native_draw_timing(probe, |accepted, timing| {
         timing.record(
             accepted,
-            start,
+            start.wall,
             end,
             DrawCall {
                 mode,
                 count,
                 index_type,
-                guest_lr,
+                guest_lr: start.guest_lr,
             },
+            cpu_elapsed,
         );
     });
     if probe == STOCK_DRAW_PROBE && stock_draw_expired(end) {
