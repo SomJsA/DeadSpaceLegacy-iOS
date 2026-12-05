@@ -499,6 +499,14 @@ mod ios {
         consumed
     }
 
+    pub(crate) fn arm_native_draw_timing(context: Option<u32>) {
+        if crate::ios_surface_present::live_direct_draw_timing_pending() {
+            with_context(context, |state| {
+                crate::ios_surface_present::arm_live_direct_draw_timing(state.context, state.draw);
+            });
+        }
+    }
+
     pub(crate) fn draw(context: Option<u32>) {
         with_context(context, |state| {
             crate::ios_surface_present::live_direct_draw(state.context, state.draw);

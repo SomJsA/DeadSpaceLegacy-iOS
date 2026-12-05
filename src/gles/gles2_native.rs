@@ -658,7 +658,11 @@ impl GLES for GLES2Native<'_> {
 
     // Drawing
     unsafe fn DrawArrays(&mut self, mode: GLenum, first: GLint, count: GLsizei) {
-        gles2::DrawArrays(mode, first, count)
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        let start = crate::ios_surface_present::live_direct_native_draw_start();
+        gles2::DrawArrays(mode, first, count);
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        crate::ios_surface_present::live_direct_native_draw_end(start);
     }
     unsafe fn DrawElements(
         &mut self,
@@ -667,7 +671,11 @@ impl GLES for GLES2Native<'_> {
         type_: GLenum,
         indices: *const GLvoid,
     ) {
-        gles2::DrawElements(mode, count, type_, indices)
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        let start = crate::ios_surface_present::live_direct_native_draw_start();
+        gles2::DrawElements(mode, count, type_, indices);
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        crate::ios_surface_present::live_direct_native_draw_end(start);
     }
     unsafe fn Clear(&mut self, mask: GLbitfield) {
         gles2::Clear(mask)

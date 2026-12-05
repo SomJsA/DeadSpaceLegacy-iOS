@@ -2820,6 +2820,8 @@ fn glDrawArrays(env: &mut Environment, mode: GLenum, first: GLint, count: GLsize
             gles.Disable(0x0b44); // GL_CULL_FACE
         }
 
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        crate::ds_drawable_topology::arm_native_draw_timing(topology);
         gles.DrawArrays(mode, first, count);
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
         crate::ds_drawable_topology::draw(topology);
@@ -2891,6 +2893,8 @@ fn glDrawElements(
             indices,
             gles11::ELEMENT_ARRAY_BUFFER_BINDING,
         );
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        crate::ds_drawable_topology::arm_native_draw_timing(topology);
         gles.DrawElements(mode, count, type_, indices);
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
         crate::ds_drawable_topology::draw(topology);

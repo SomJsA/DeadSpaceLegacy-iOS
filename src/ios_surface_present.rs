@@ -16,6 +16,9 @@ use crate::objc::id;
 #[path = "ios_surface_submission.rs"]
 mod submission;
 use submission::{DrawnSurface, Submission};
+#[path = "ios_live_draw_timing.rs"]
+mod draw_timing;
+use draw_timing::DrawTiming;
 
 extern "C" {
     fn touchhle_ios_surface_create(width: u32, height: u32) -> *mut c_void;
@@ -180,7 +183,29 @@ struct LiveDirectFrame {
     composing: bool,
     publication: Submission,
     compositor_defer_until: Option<Instant>,
+    draw_timing: Option<DrawTiming>,
 }
+
+impl LiveDirectFrame {
+    fn report_draw_timing(&self, until: Instant, reason: &str, status: u32) {
+        if !LIVE_DRAW_TIMING.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        let Some(timing) = &self.draw_timing else { return };
+        let timing = timing.summary(self.accepted_at, until);
+        log!(
+            "[IOSPerf] IOSurface live native-draw timing reason={reason} status={status:#x} \
+             generation={} previous_present={} tracked_draws={} native_calls={} hold_us={} \
+             first_start_us={:?} last_start_us={:?} last_end_us={:?} draw_total_us={} draw_max_us={} \
+             between_calls_us={} after_last_us={:?} outside_draw_us={} scope=gles2-call-wall",
+            self.generation, self.previous_present, self.draws, timing.calls, timing.hold_us,
+            timing.first_start_us, timing.last_start_us, timing.last_end_us, timing.draw_total_us,
+            timing.draw_max_us, timing.between_calls_us, timing.after_last_us, timing.outside_draw_us,
+        );
+    }
+}
+
+static LIVE_DRAW_TIMING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct DirectAttachmentKey {
@@ -376,6 +401,8 @@ pub(crate) fn begin_live_direct_frame(
         1 => {
             static DEFER_UNFORCED: OnceLock<bool> = OnceLock::new();
             let accepted_at = Instant::now();
+            let time_draws =
+                std::env::var("TOUCHHLE_IOS_SURFACE_LIVE_DRAW_TIMING").as_deref() == Ok("1");
             let compositor_defer_until = DEFER_UNFORCED
                 .get_or_init(|| {
                     std::env::var("TOUCHHLE_IOS_SURFACE_LIVE_DEFER_UNFORCED").as_deref() == Ok("1")
@@ -395,8 +422,10 @@ pub(crate) fn begin_live_direct_frame(
                     composing: false,
                     publication: Submission::default(),
                     compositor_defer_until,
+                    draw_timing: time_draws.then(DrawTiming::default),
                 });
             });
+            LIVE_DRAW_TIMING.store(time_draws, Ordering::Relaxed);
             DIRECT_FRAME_OPEN.store(true, Ordering::Relaxed);
             log!("[IOSPerf] IOSurface live event=accepted accepted=1 retired=0 aborted=0 \
                  generation={generation} previous_present={previous_present} fbo={framebuffer} \
@@ -434,11 +463,55 @@ pub(crate) fn live_direct_compositor_deadline(force: bool, now: Instant) -> Opti
     Some(deadline)
 }
 
+pub(crate) fn live_direct_draw_timing_pending() -> bool {
+    LIVE_DRAW_TIMING.load(Ordering::Relaxed)
+}
+
+pub(crate) fn arm_live_direct_draw_timing(context: u32, framebuffer: Option<u32>) {
+    LIVE_DIRECT_FRAME.with(|active| {
+        let mut active = active.borrow_mut();
+        if let Some(frame) = active.as_mut().filter(|frame| {
+            !frame.sealed && frame.context == context && Some(frame.framebuffer) == framebuffer
+        }) {
+            if let Some(timing) = &mut frame.draw_timing {
+                timing.armed = true;
+            }
+        }
+    });
+}
+
+pub(crate) fn live_direct_native_draw_start() -> Option<Instant> {
+    if !live_direct_draw_timing_pending() {
+        return None;
+    }
+    let armed = LIVE_DIRECT_FRAME.with(|active| {
+        let mut active = active.borrow_mut();
+        let timing = active.as_mut()?.draw_timing.as_mut()?;
+        Some(std::mem::take(&mut timing.armed))
+    })?;
+    armed.then(Instant::now)
+}
+
+pub(crate) fn live_direct_native_draw_end(start: Option<Instant>) {
+    let Some(start) = start else { return };
+    let end = Instant::now();
+    LIVE_DIRECT_FRAME.with(|active| {
+        if let Some(frame) = active.borrow_mut().as_mut() {
+            if let Some(timing) = &mut frame.draw_timing {
+                timing.record(frame.accepted_at, start, end);
+            }
+        }
+    });
+}
+
 pub(crate) fn live_direct_draw(context: u32, framebuffer: Option<u32>) {
     if DIRECT_FRAME_OPEN.load(Ordering::Relaxed) {
         LIVE_DIRECT_FRAME.with(|active| {
             if let Some(frame) = active.borrow_mut().as_mut() {
                 if frame.context == context && Some(frame.framebuffer) == framebuffer {
+                    if let Some(timing) = &mut frame.draw_timing {
+                        timing.armed = false;
+                    }
                     frame.draws += 1;
                 }
             }
@@ -505,6 +578,7 @@ pub(crate) fn seal_live_direct_frame(context: u32, color: u32) -> Option<SealedF
             )
         };
         if status == 0xd502 {
+            frame.report_draw_timing(start, "seal-restore-failed", status);
             mark_context_untrusted();
         }
         if status != 1 {
@@ -519,6 +593,7 @@ pub(crate) fn seal_live_direct_frame(context: u32, color: u32) -> Option<SealedF
              seal_us={}",
             frame.generation, frame.previous_present, frame.draws, start.elapsed().as_micros(),
         );
+        frame.report_draw_timing(start, "seal", status);
         Some(SealedFrame {
             surface: frame.surface.clone(), generation: frame.generation,
             previous_present: frame.previous_present,
@@ -721,6 +796,7 @@ fn finish_live_direct_frame(reason: &str, present_owner: Option<u32>) -> bool {
                     proof.destination_fbo, proof.prior_context_verified,
                     (started - frame.accepted_at).as_micros(),
                 );
+                frame.report_draw_timing(started, reason, status);
                 *active = None;
                 DIRECT_FRAME_OPEN.store(false, Ordering::Relaxed);
                 true
@@ -737,6 +813,7 @@ fn finish_live_direct_frame(reason: &str, present_owner: Option<u32>) -> bool {
                      draws={draws} status={status:#x} copy_error={:#x} context_restored={}",
                     proof.gl_error, proof.prior_context_verified,
                 );
+                frame.report_draw_timing(started, reason, status);
                 false
             }
         }
