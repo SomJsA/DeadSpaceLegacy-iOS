@@ -63,6 +63,7 @@ extern "C" {
         width: i32,
         height: i32,
         proof: *mut AttachmentProof,
+        retained_surface: *mut *mut c_void,
     );
     fn touchhle_ios_surface_direct_frame_begin(
         surface: *mut c_void,
@@ -73,6 +74,7 @@ extern "C" {
         generation: u64,
         frame: u64,
         clear_mask: u32,
+        require_prepared_texture: bool,
     ) -> u32;
     fn touchhle_ios_surface_direct_frame_finish(
         generation: u64,
@@ -157,6 +159,7 @@ static GL_CONTEXT_UNTRUSTED: AtomicBool = AtomicBool::new(false);
 
 fn mark_context_untrusted() {
     GL_CONTEXT_UNTRUSTED.store(true, Ordering::Relaxed);
+    discard_warmed_direct_attachment(None);
 }
 
 /// Only the experimental native bridge can set this latch. No GL entry may
@@ -258,6 +261,46 @@ thread_local! {
     static LIVE_DIRECT_FRAME: RefCell<Option<LiveDirectFrame>> = const { RefCell::new(None) };
     static STOCK_DRAW_FRAME: RefCell<Option<StockDrawFrame>> = const { RefCell::new(None) };
     static VERIFIED_DIRECT_ATTACHMENT: Cell<Option<DirectAttachmentKey>> = const { Cell::new(None) };
+    static WARMED_DIRECT_ATTACHMENT: RefCell<Option<(DirectAttachmentKey, Rc<Surface>)>> =
+        const { RefCell::new(None) };
+}
+
+fn live_direct_after_present() -> Option<u64> {
+    static AFTER: OnceLock<Option<u64>> = OnceLock::new();
+    *AFTER.get_or_init(|| {
+        std::env::var("TOUCHHLE_IOS_SURFACE_LIVE_DIRECT_AFTER_PRESENT")
+            .ok()
+            .and_then(|value| value.parse().ok())
+    })
+}
+
+fn reuse_direct_attachment_probe_surface() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("TOUCHHLE_IOS_SURFACE_REUSE_ATTACHMENT_PROBE").as_deref() == Ok("1")
+            && live_direct_after_present().is_some()
+    })
+}
+
+fn take_warmed_attachment<T>(
+    slot: &RefCell<Option<(DirectAttachmentKey, T)>>,
+    key: DirectAttachmentKey,
+) -> Option<T> {
+    slot.take()
+        .filter(|(stored_key, _)| *stored_key == key)
+        .map(|(_, surface)| surface)
+}
+
+pub(crate) fn discard_warmed_direct_attachment(context: Option<u32>) {
+    WARMED_DIRECT_ATTACHMENT.with(|slot| {
+        let matches = slot
+            .borrow()
+            .as_ref()
+            .is_some_and(|(key, _)| context.is_none_or(|context| key.context == context));
+        if matches {
+            slot.take();
+        }
+    });
 }
 
 pub(crate) fn stock_draw_timing_requested(previous_present: u64) -> bool {
@@ -333,7 +376,8 @@ pub(crate) fn observe_stock_draw_present(target: Option<StockDrawTarget>, frame_
     }
 }
 
-pub(crate) fn cancel_stock_draw_on_background() {
+pub(crate) fn cancel_draw_probes_on_background() {
+    discard_warmed_direct_attachment(None);
     if DRAW_PROBE.load(Ordering::Relaxed) == STOCK_DRAW_PROBE {
         finish_stock_draw_timing("background", false);
     }
@@ -429,7 +473,23 @@ pub(crate) fn direct_attachment_probe_pending() -> bool {
 pub(crate) fn probe_direct_attachment(context: u32, framebuffer: u32, color: u32, generation: u64) {
     ATTACHMENT_PROBED.call_once(|| {
         let mut proof = AttachmentProof::default();
-        unsafe { touchhle_ios_surface_attachment_probe(framebuffer, color, 960, 1440, &mut proof) };
+        let mut retained_surface = std::ptr::null_mut();
+        let retain_out: *mut *mut c_void = if reuse_direct_attachment_probe_surface() {
+            &mut retained_surface
+        } else {
+            std::ptr::null_mut()
+        };
+        unsafe {
+            touchhle_ios_surface_attachment_probe(
+                framebuffer,
+                color,
+                960,
+                1440,
+                &mut proof,
+                retain_out,
+            );
+        };
+        let surface = NonNull::new(retained_surface).map(|pointer| Rc::new(Surface(pointer)));
         if !unsafe { touchhle_ios_surface_context_trusted() } {
             mark_context_untrusted();
         }
@@ -439,14 +499,17 @@ pub(crate) fn probe_direct_attachment(context: u32, framebuffer: u32, color: u32
             && proof.prior_context_verified != 0
             && gl_context_trusted()
         {
-            VERIFIED_DIRECT_ATTACHMENT.with(|verified| {
-                verified.set(Some(DirectAttachmentKey {
-                    context,
-                    framebuffer,
-                    color,
-                    generation,
-                }));
-            });
+            let key = DirectAttachmentKey {
+                context,
+                framebuffer,
+                color,
+                generation,
+            };
+            VERIFIED_DIRECT_ATTACHMENT.with(|verified| verified.set(Some(key)));
+            if let Some(surface) = surface {
+                WARMED_DIRECT_ATTACHMENT.with(|slot| *slot.borrow_mut() = Some((key, surface)));
+                log!("[IOSPerf] IOSurface attachment probe slot retained generation={generation} fbo={framebuffer}");
+            }
         }
         log!(
             "[IOSPerf] IOSurface direct attachment probe fbo={framebuffer} color_rb={color} \
@@ -477,31 +540,46 @@ pub(crate) fn begin_live_direct_frame(
     previous_present: u64,
     mask: u32,
 ) -> bool {
-    static AFTER: OnceLock<Option<u64>> = OnceLock::new();
-    let after = AFTER.get_or_init(|| {
-        std::env::var("TOUCHHLE_IOS_SURFACE_LIVE_DIRECT_AFTER_PRESENT")
-            .ok()
-            .and_then(|value| value.parse().ok())
-    });
-    if !after.is_some_and(|minimum| previous_present >= minimum)
+    if !live_direct_after_present().is_some_and(|minimum| previous_present >= minimum)
         || DRAW_PROBE.load(Ordering::Relaxed) != NO_DRAW_PROBE
-        || !VERIFIED_DIRECT_ATTACHMENT.with(|verified| {
-            verified.get()
-                == Some(DirectAttachmentKey {
-                    context,
-                    framebuffer,
-                    color,
-                    generation,
-                })
-        })
-        || !gl_context_trusted()
+    {
+        return false;
+    }
+    let key = DirectAttachmentKey {
+        context,
+        framebuffer,
+        color,
+        generation,
+    };
+    let reuse_probe_surface = reuse_direct_attachment_probe_surface();
+    let verified = VERIFIED_DIRECT_ATTACHMENT.with(Cell::get);
+    if verified != Some(key) {
+        if reuse_probe_surface
+            && verified.is_some()
+            && !DIRECT_FRAME_ATTEMPTED.swap(true, Ordering::Relaxed)
+        {
+            discard_warmed_direct_attachment(None);
+            log!("[IOSPerf] IOSurface live event=rejected reason=warmed-attachment-key accepted=0 retired=0 aborted=0");
+        }
+        return false;
+    }
+    if !gl_context_trusted()
         || !async_foreground()
         || DIRECT_FRAME_ATTEMPTED.swap(true, Ordering::Relaxed)
     {
         return false;
     }
     let prepare_started = Instant::now();
-    let Some(surface) = Surface::new((960, 1440)) else {
+    let surface = if reuse_probe_surface {
+        WARMED_DIRECT_ATTACHMENT.with(|slot| take_warmed_attachment(slot, key))
+    } else {
+        Surface::new((960, 1440))
+    };
+    let Some(surface) = surface else {
+        if reuse_probe_surface {
+            log!("[IOSPerf] IOSurface live event=rejected reason=warmed-attachment-missing accepted=0 retired=0 aborted=0");
+            return false;
+        }
         log!("[IOSPerf] IOSurface live event=rejected reason=allocation accepted=0 retired=0 aborted=0");
         return false;
     };
@@ -515,6 +593,7 @@ pub(crate) fn begin_live_direct_frame(
             generation,
             previous_present,
             mask,
+            reuse_probe_surface,
         )
     };
     match status {
@@ -550,6 +629,9 @@ pub(crate) fn begin_live_direct_frame(
             log!("[IOSPerf] IOSurface live event=accepted accepted=1 retired=0 aborted=0 \
                  generation={generation} previous_present={previous_present} fbo={framebuffer} \
                  color_rb={color} prepare_us={}", (accepted_at - prepare_started).as_micros());
+            if reuse_probe_surface {
+                log!("[IOSPerf] IOSurface live reused attachment probe slot generation={generation} previous_present={previous_present}");
+            }
             true
         }
         0xd502 | 0xd504 => {

@@ -246,6 +246,7 @@ mod ios {
 
     pub(crate) fn invalidate(context: id) {
         if enabled() {
+            crate::ios_surface_present::discard_warmed_direct_attachment(Some(context.to_bits()));
             with_context(Some(context.to_bits()), |state| {
                 state.context = 0;
                 state.first = None;

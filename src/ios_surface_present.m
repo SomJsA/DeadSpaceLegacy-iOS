@@ -27,11 +27,19 @@ typedef struct {
 } TextureView;
 
 typedef struct {
+    SDL_Window *window;
+    GLuint framebuffer;
+    GLuint color;
+    GLuint depth;
+} PreparedAttachment;
+
+typedef struct {
     CVPixelBufferRef pixels;
     TextureView producer;
     TextureView consumer;
     bool direct_exclusive;
     bool direct_readable;
+    PreparedAttachment prepared_attachment;
 } PresentSurface;
 
 static bool surface_allows_texture_access(const PresentSurface *surface, bool producer) {
@@ -911,8 +919,11 @@ static bool direct_drawable_layout(GLuint color, GLsizei width, GLsizei height,
 // the original color is reattached, so ordinary rendering sees the same data.
 // A future live trial must preserve new pixels before this restoration step.
 void touchhle_ios_surface_attachment_probe(GLuint framebuffer, GLuint color,
-                                           GLsizei width, GLsizei height, AttachmentProof *proof) {
+                                           GLsizei width, GLsizei height, AttachmentProof *proof,
+                                           void **retained_surface) {
     *proof = (AttachmentProof){.status = PROBE_WRONG_SOURCE_CONTEXT};
+    if (retained_surface)
+        *retained_surface = NULL;
     EAGLContext *context = EAGLContext.currentContext;
     SDL_Window *window = SDL_GL_GetCurrentWindow();
     if (!touchhle_ios_surface_async_foreground() || !context ||
@@ -958,7 +969,7 @@ void touchhle_ios_surface_attachment_probe(GLuint framebuffer, GLuint color,
         glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, color);
         proof->restored_fbo_status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
     }
-    if (surface)
+    if (surface && !retained_surface)
         touchhle_ios_surface_release(surface);
 
     proof->prior_context_verified = prior_context_matches(context, window);
@@ -977,6 +988,19 @@ void touchhle_ios_surface_attachment_probe(GLuint framebuffer, GLuint color,
         proof->status = PROBE_TEXTURE;
     } else {
         proof->status = attached_complete ? PROBE_OK : PROBE_FRAMEBUFFER;
+    }
+    // Transfer the private slot only after the original attachments,
+    // bindings and context have been verified.
+    if (retained_surface) {
+        if (proof->status == PROBE_OK) {
+            surface->prepared_attachment = (PreparedAttachment){
+                .window = window, .framebuffer = framebuffer, .color = color,
+                .depth = proof->depth_renderbuffer,
+            };
+            *retained_surface = surface;
+        } else if (surface) {
+            touchhle_ios_surface_release(surface);
+        }
     }
 }
 
@@ -1048,7 +1072,8 @@ static bool restore_direct_color(GLuint color, GLuint depth, EAGLContext *contex
 
 uint32_t touchhle_ios_surface_direct_frame_begin(void *ptr, GLuint framebuffer, GLuint color,
                                                  GLsizei width, GLsizei height, uint64_t generation,
-                                                 uint64_t frame, GLbitfield clear_mask) {
+                                                 uint64_t frame, GLbitfield clear_mask,
+                                                 bool require_prepared_texture) {
     if (!touchhle_ios_surface_async_foreground())
         return PROBE_WRONG_SOURCE_CONTEXT;
     if (gl_context_untrusted)
@@ -1065,11 +1090,21 @@ uint32_t touchhle_ios_surface_direct_frame_begin(void *ptr, GLuint framebuffer, 
     PresentSurface *surface = ptr;
     // This first version accepts only an unpublished slot. No GLES1 timer
     // can still be sampling from it when the producer takes ownership.
-    if (!surface || surface->direct_exclusive || surface->producer.texture || surface->consumer.texture ||
+    if (!surface || surface->direct_exclusive || surface->direct_readable || surface->consumer.texture ||
         CVPixelBufferGetWidth(surface->pixels) != (size_t)width ||
         CVPixelBufferGetHeight(surface->pixels) != (size_t)height)
         return PROBE_TEXTURE;
 
+    PreparedAttachment prepared = surface->prepared_attachment;
+    if (require_prepared_texture) {
+        surface->prepared_attachment = (PreparedAttachment){0};
+        if (prepared.window != window || prepared.framebuffer != framebuffer ||
+            prepared.color != color || !prepared.depth ||
+            surface->producer.context != producer || !surface->producer.texture)
+            return PROBE_TEXTURE;
+    } else if (surface->producer.texture || prepared.window) {
+        return PROBE_TEXTURE;
+    }
     const char *extensions = (const char *)glGetString(GL_EXTENSIONS);
     DrawableBindings before = drawable_bindings(has_extension(extensions, "GL_APPLE_framebuffer_multisample"));
     if (before.framebuffer != (GLint)framebuffer || before.read_framebuffer != (GLint)framebuffer ||
@@ -1079,7 +1114,7 @@ uint32_t touchhle_ios_surface_direct_frame_begin(void *ptr, GLuint framebuffer, 
     bool compatible = direct_drawable_layout(color, width, height, before, &proof);
     if (!direct_bindings_match(producer, window, before))
         return direct_fail_closed();
-    if (!compatible)
+    if (!compatible || (require_prepared_texture && proof.depth_renderbuffer != prepared.depth))
         return PROBE_DEPTH;
     EAGLContext *restorer = [[EAGLContext alloc] initWithAPI:kEAGLRenderingAPIOpenGLES2
                                                 sharegroup:producer.sharegroup];
