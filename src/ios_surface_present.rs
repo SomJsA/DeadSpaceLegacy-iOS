@@ -87,6 +87,7 @@ extern "C" {
         generation: u64,
         frame: u64,
         producer_finishes: *mut u32,
+        producer_finish_us: *mut u64,
     ) -> u32;
     fn touchhle_ios_surface_direct_frame_consumer_texture(
         surface: *mut c_void,
@@ -746,19 +747,33 @@ pub(crate) fn seal_live_direct_frame(context: u32, color: u32) -> Option<SealedF
             return None;
         }
         let mut producer_finishes = 0;
+        let timing_enabled = frame.draw_timing.is_some();
+        let mut finish_us = u64::MAX;
+        let finish_out: *mut u64 = if timing_enabled {
+            &mut finish_us
+        } else {
+            std::ptr::null_mut()
+        };
         let start = Instant::now();
         let status = unsafe {
             touchhle_ios_surface_direct_frame_seal(
                 frame.surface.0.as_ptr(), frame.generation, frame.previous_present,
-                &mut producer_finishes,
+                &mut producer_finishes, finish_out,
             )
         };
+        let producer_finish_us = (finish_us != u64::MAX).then_some(finish_us);
+        let seal_us = (status == 1 || timing_enabled).then(|| start.elapsed().as_micros());
         if status == 0xd502 {
             frame.report_draw_timing(start, "seal-restore-failed", status);
             mark_context_untrusted();
         }
         if status != 1 {
-            log!("[IOSPerf] IOSurface publish event=seal-failed status={status:#x} producer_finishes={producer_finishes}");
+            log!(
+                "[IOSPerf] IOSurface publish event=seal-failed status={status:#x} \
+                 generation={} previous_present={} producer_finishes={producer_finishes} \
+                 seal_us={seal_us:?} producer_finish_us={producer_finish_us:?}",
+                frame.generation, frame.previous_present,
+            );
             return None;
         }
         frame.sealed = true;
@@ -766,8 +781,8 @@ pub(crate) fn seal_live_direct_frame(context: u32, color: u32) -> Option<SealedF
         log!(
             "[IOSPerf] IOSurface publish event=sealed accepted=1 sealed=1 consumed=0 reverse_copies=0 \
              generation={} previous_present={} draws={} producer_finishes={producer_finishes} \
-             seal_us={}",
-            frame.generation, frame.previous_present, frame.draws, start.elapsed().as_micros(),
+             seal_us={} producer_finish_us={producer_finish_us:?}",
+            frame.generation, frame.previous_present, frame.draws, seal_us.unwrap(),
         );
         frame.report_draw_timing(start, "seal", status);
         Some(SealedFrame {

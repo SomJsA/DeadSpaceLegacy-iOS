@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 typedef struct SDL_Window SDL_Window;
 extern SDL_Window *SDL_GL_GetCurrentWindow(void);
@@ -1179,13 +1180,34 @@ static void direct_frame_release(DirectFrame *active) {
     *active = (DirectFrame){0};
 }
 
+static uint64_t monotonic_elapsed_us(const struct timespec *start, const struct timespec *end) {
+    // Reserve UINT64_MAX for an unavailable sample, including a bad clock.
+    if (start->tv_sec < 0 || end->tv_sec < start->tv_sec)
+        return UINT64_MAX;
+    uint64_t seconds = (uint64_t)(end->tv_sec - start->tv_sec);
+    long nanos = end->tv_nsec - start->tv_nsec;
+    if (nanos < 0) {
+        if (!seconds)
+            return UINT64_MAX;
+        seconds--;
+        nanos += 1000000000;
+    }
+    uint64_t fraction = (uint64_t)nanos / 1000;
+    if (seconds > (UINT64_MAX - 1 - fraction) / 1000000)
+        return UINT64_MAX;
+    return seconds * 1000000 + fraction;
+}
+
 // No color copy takes place here. Finish is the synchronous ordering baseline
 // and can include earlier queued draw work. A future async producer slot can
 // become readable only after its fence signals. The caller must bypass the
 // stale old color buffer until a safe exit below succeeds.
 uint32_t touchhle_ios_surface_direct_frame_seal(void *ptr, uint64_t generation, uint64_t frame,
-                                                 uint32_t *producer_finishes) {
+                                                 uint32_t *producer_finishes,
+                                                 uint64_t *producer_finish_us) {
     *producer_finishes = 0;
+    if (producer_finish_us)
+        *producer_finish_us = UINT64_MAX;
     DirectFrame *active = NULL;
     uint32_t result = direct_frame_lookup(generation, frame, &active);
     if (result != PROBE_OK)
@@ -1200,7 +1222,14 @@ uint32_t touchhle_ios_surface_direct_frame_seal(void *ptr, uint64_t generation, 
     if (!direct_frame_layout(active, &before, &fbo_status))
         return direct_fail_closed();
 
+    struct timespec finish_start;
+    bool started = producer_finish_us && clock_gettime(CLOCK_MONOTONIC, &finish_start) == 0;
     glFinish();
+    if (producer_finish_us) {
+        struct timespec finish_end;
+        if (clock_gettime(CLOCK_MONOTONIC, &finish_end) == 0 && started)
+            *producer_finish_us = monotonic_elapsed_us(&finish_start, &finish_end);
+    }
     *producer_finishes = 1;
     if (!restore_direct_color(active->color, active->depth, active->producer, active->window, before))
         return direct_fail_closed();
