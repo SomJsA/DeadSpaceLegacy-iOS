@@ -29,7 +29,20 @@ typedef struct {
     CVPixelBufferRef pixels;
     TextureView producer;
     TextureView consumer;
+    bool direct_exclusive;
+    bool direct_readable;
 } PresentSurface;
+
+static bool surface_allows_texture_access(const PresentSurface *surface, bool producer) {
+    return !surface->direct_exclusive || (!producer && surface->direct_readable);
+}
+
+// True permits a producer view once the normal recycle synchronization has
+// completed. A direct front stays read-only even after its native lease ends.
+bool touchhle_ios_surface_allows_producer_view(const void *ptr) {
+    const PresentSurface *surface = ptr;
+    return surface && surface_allows_texture_access(surface, true);
+}
 
 static EAGLRenderingAPI surface_api(bool producer) {
     return producer ? kEAGLRenderingAPIOpenGLES2 : kEAGLRenderingAPIOpenGLES1;
@@ -353,6 +366,12 @@ void touchhle_ios_surface_release(void *ptr) {
 uint32_t touchhle_ios_surface_texture(void *ptr, bool producer, int32_t *status_out) {
     @autoreleasepool {
         PresentSurface *surface = ptr;
+        // A direct slot has exactly one writer for its lifetime. A caller
+        // cannot recycle a published front or import an unsealed producer.
+        if (!surface_allows_texture_access(surface, producer)) {
+            *status_out = kCVReturnInvalidArgument;
+            return 0;
+        }
         EAGLContext *context = EAGLContext.currentContext;
         if (!context || context.API != surface_api(producer)) {
             *status_out = kCVReturnInvalidArgument;
@@ -855,15 +874,22 @@ static bool direct_storage_compatible(GLuint color, GLuint depth, GLsizei width,
     return color_size && depth_size && proof->color_format == GL_RGBA8_OES && proof->depth_bits == 24;
 }
 
+static bool full_color_clear_state(void) {
+    GLboolean mask[4] = {0};
+    glGetBooleanv(GL_COLOR_WRITEMASK, mask);
+    return mask[0] && mask[1] && mask[2] && mask[3] && !glIsEnabled(GL_SCISSOR_TEST);
+}
+
+static bool full_color_clear_mask(GLbitfield mask) {
+    const GLbitfield valid = GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT;
+    return (mask & GL_COLOR_BUFFER_BIT) && !(mask & ~valid);
+}
+
 static bool direct_drawable_layout(GLuint color, GLsizei width, GLsizei height,
                                    DrawableBindings bindings, AttachmentProof *proof) {
     AttachmentIdentity depth = attachment_identity(GL_DEPTH_ATTACHMENT);
     if (!attachment_matches(GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, color) ||
-        depth.type != GL_RENDERBUFFER || !depth.name)
-        return false;
-    GLboolean mask[4] = {0};
-    glGetBooleanv(GL_COLOR_WRITEMASK, mask);
-    if (!mask[0] || !mask[1] || !mask[2] || !mask[3] || glIsEnabled(GL_SCISSOR_TEST))
+        depth.type != GL_RENDERBUFFER || !depth.name || !full_color_clear_state())
         return false;
 
     proof->depth_renderbuffer = (GLuint)depth.name;
@@ -967,12 +993,15 @@ typedef struct {
     uint64_t generation;
     uint64_t frame;
     bool separate_read;
+    // The original attachment is back, but its color remains stale while
+    // the completed IOSurface is held for read-only use by the compositor.
+    bool sealed;
 } DirectFrame;
 
 static DirectFrame direct_frame;
 
 bool touchhle_ios_surface_direct_frame_current(void) {
-    return touchhle_ios_surface_async_foreground() && direct_frame.producer &&
+    return touchhle_ios_surface_async_foreground() && direct_frame.producer && !direct_frame.sealed &&
         prior_context_matches(direct_frame.producer, direct_frame.window);
 }
 
@@ -1011,16 +1040,15 @@ uint32_t touchhle_ios_surface_direct_frame_begin(void *ptr, GLuint framebuffer, 
         return DS_DIRECT_BUSY;
     EAGLContext *producer = EAGLContext.currentContext;
     SDL_Window *window = SDL_GL_GetCurrentWindow();
-    GLbitfield valid_mask = GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT;
     if (!producer || producer.API != kEAGLRenderingAPIOpenGLES2 || !window ||
         !prior_context_matches(producer, window) || !framebuffer || !color ||
         width != 960 || height != 1440 || !generation || !frame ||
-        !(clear_mask & GL_COLOR_BUFFER_BIT) || (clear_mask & ~valid_mask))
+        !full_color_clear_mask(clear_mask))
         return PROBE_WRONG_SOURCE_CONTEXT;
     PresentSurface *surface = ptr;
     // This first version accepts only an unpublished slot. No GLES1 timer
     // can still be sampling from it when the producer takes ownership.
-    if (!surface || surface->producer.texture || surface->consumer.texture ||
+    if (!surface || surface->direct_exclusive || surface->producer.texture || surface->consumer.texture ||
         CVPixelBufferGetWidth(surface->pixels) != (size_t)width ||
         CVPixelBufferGetHeight(surface->pixels) != (size_t)height)
         return PROBE_TEXTURE;
@@ -1078,40 +1106,141 @@ uint32_t touchhle_ios_surface_direct_frame_begin(void *ptr, GLuint framebuffer, 
         .texture = texture, .width = width, .height = height,
         .generation = generation, .frame = frame, .separate_read = before.separate_read,
     };
+    surface->direct_exclusive = true;
+    surface->direct_readable = false;
     // Deliver exactly the guest operation while the temporary color attachment
     // is installed. This also establishes its contents before returning.
     glClear(clear_mask);
     return PROBE_OK;
 }
 
-uint32_t touchhle_ios_surface_direct_frame_finish(uint64_t generation, uint64_t frame,
-                                                  CopybackProof *proof) {
-    *proof = (CopybackProof){0};
+static uint32_t direct_frame_lookup(uint64_t generation, uint64_t frame, DirectFrame **out) {
     if (gl_context_untrusted)
         return DS_CONTEXT_UNTRUSTED;
     if (!touchhle_ios_surface_async_foreground())
         return DS_DIRECT_DEFERRED;
     if (!direct_frame.producer)
         return PROBE_WRONG_SOURCE_CONTEXT;
-    DirectFrame *active = &direct_frame;
-    if (active->generation != generation || active->frame != frame ||
-        !prior_context_matches(active->producer, active->window))
+    if (direct_frame.generation != generation || direct_frame.frame != frame ||
+        !prior_context_matches(direct_frame.producer, direct_frame.window))
         return direct_fail_closed();
+    *out = &direct_frame;
+    return PROBE_OK;
+}
+
+static bool direct_frame_layout(DirectFrame *active, DrawableBindings *bindings, GLenum *status) {
     DrawableBindings before = drawable_bindings(active->separate_read);
+    GLint expected_type = active->sealed ? GL_RENDERBUFFER : GL_TEXTURE;
+    GLuint expected_color = active->sealed ? active->color : active->texture;
     if (before.framebuffer != (GLint)active->framebuffer ||
         before.read_framebuffer != (GLint)active->framebuffer ||
-        !attachment_matches(GL_COLOR_ATTACHMENT0, GL_TEXTURE, active->texture) ||
+        !attachment_matches(GL_COLOR_ATTACHMENT0, expected_type, expected_color) ||
         !attachment_matches(GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, active->depth))
-        return direct_fail_closed();
-    proof->source_fbo = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        return false;
+    *status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
     AttachmentProof layout = {0};
-    if (proof->source_fbo != GL_FRAMEBUFFER_COMPLETE ||
+    if (*status != GL_FRAMEBUFFER_COMPLETE ||
         !direct_storage_compatible(active->color, active->depth, active->width, active->height,
                                    before, &layout) ||
         !direct_bindings_match(active->producer, active->window, before))
+        return false;
+    *bindings = before;
+    return true;
+}
+
+static bool direct_frame_owns_surface(const DirectFrame *active, const PresentSurface *surface) {
+    return surface && active->pixels == surface->pixels &&
+        active->producer == surface->producer.context &&
+        active->texture_ref == surface->producer.texture;
+}
+
+static void direct_frame_release(DirectFrame *active) {
+    [active->restorer release];
+    [active->producer release];
+    CFRelease(active->texture_ref);
+    CVPixelBufferRelease(active->pixels);
+    *active = (DirectFrame){0};
+}
+
+// No color copy takes place here. Finish is the synchronous ordering baseline
+// and can include earlier queued draw work. A future async producer slot can
+// become readable only after its fence signals. The caller must bypass the
+// stale old color buffer until a safe exit below succeeds.
+uint32_t touchhle_ios_surface_direct_frame_seal(void *ptr, uint64_t generation, uint64_t frame,
+                                                 uint32_t *producer_finishes) {
+    *producer_finishes = 0;
+    DirectFrame *active = NULL;
+    uint32_t result = direct_frame_lookup(generation, frame, &active);
+    if (result != PROBE_OK)
+        return result;
+    PresentSurface *surface = ptr;
+    if (!direct_frame_owns_surface(active, surface))
+        return PROBE_TEXTURE;
+    if (active->sealed)
+        return PROBE_OK;
+    DrawableBindings before;
+    GLenum fbo_status;
+    if (!direct_frame_layout(active, &before, &fbo_status))
         return direct_fail_closed();
 
     glFinish();
+    *producer_finishes = 1;
+    if (!restore_direct_color(active->color, active->depth, active->producer, active->window, before))
+        return direct_fail_closed();
+    active->sealed = true;
+    surface->direct_readable = true;
+    return PROBE_OK;
+}
+
+// Open the same pixel buffer for read-only composition. Until seal finishes
+// this bridge never exposes the slot to GLES1.
+GLuint touchhle_ios_surface_direct_frame_consumer_texture(void *ptr, uint64_t generation,
+                                                           uint64_t frame, int32_t *cv_status) {
+    *cv_status = kCVReturnInvalidArgument;
+    if (!touchhle_ios_surface_async_foreground() || gl_context_untrusted || !direct_frame.sealed ||
+        direct_frame.generation != generation || direct_frame.frame != frame ||
+        !direct_frame_owns_surface(&direct_frame, ptr))
+        return 0;
+    EAGLContext *consumer = EAGLContext.currentContext;
+    SDL_Window *window = SDL_GL_GetCurrentWindow();
+    if (!consumer || consumer.API != kEAGLRenderingAPIOpenGLES1 || window != direct_frame.window ||
+        !prior_context_matches(consumer, window))
+        return 0;
+    return touchhle_ios_surface_texture(ptr, false, cv_status);
+}
+
+// A valid full clear replaces all stale original color. This path consumes
+// that clear without a reverse copy. A partial clear must take finish first.
+uint32_t touchhle_ios_surface_direct_frame_clear_sealed(uint64_t generation, uint64_t frame,
+                                                        GLbitfield clear_mask) {
+    DirectFrame *active = NULL;
+    uint32_t result = direct_frame_lookup(generation, frame, &active);
+    if (result != PROBE_OK)
+        return result;
+    if (!active->sealed || !full_color_clear_mask(clear_mask) || !full_color_clear_state())
+        return PROBE_DEPTH;
+    DrawableBindings before;
+    GLenum fbo_status;
+    if (!direct_frame_layout(active, &before, &fbo_status))
+        return direct_fail_closed();
+    glClear(clear_mask);
+    direct_frame_release(active);
+    return PROBE_OK;
+}
+
+uint32_t touchhle_ios_surface_direct_frame_finish(uint64_t generation, uint64_t frame,
+                                                  CopybackProof *proof) {
+    *proof = (CopybackProof){0};
+    DirectFrame *active = NULL;
+    uint32_t result = direct_frame_lookup(generation, frame, &active);
+    if (result != PROBE_OK)
+        return result;
+    DrawableBindings before;
+    if (!direct_frame_layout(active, &before, &proof->source_fbo))
+        return direct_fail_closed();
+
+    if (!active->sealed)
+        glFinish();
     EAGLContext *previous = nil;
     if (!enter_context(active->restorer, &previous))
         return direct_fail_closed();
@@ -1120,14 +1249,11 @@ uint32_t touchhle_ios_surface_direct_frame_finish(uint64_t generation, uint64_t 
     copyback_restore_scope(active->restorer, previous, proof);
     proof->prior_context_verified = direct_bindings_match(active->producer, active->window, before);
     if (!copied || !proof->prior_context_verified ||
-        !restore_direct_color(active->color, active->depth, active->producer, active->window, before))
+        (!active->sealed && !restore_direct_color(active->color, active->depth, active->producer,
+                                                   active->window, before)))
         return direct_fail_closed();
 
-    [active->restorer release];
-    [active->producer release];
-    CFRelease(active->texture_ref);
-    CVPixelBufferRelease(active->pixels);
-    direct_frame = (DirectFrame){0};
+    direct_frame_release(active);
     proof->status = PROBE_OK;
     return PROBE_OK;
 }
