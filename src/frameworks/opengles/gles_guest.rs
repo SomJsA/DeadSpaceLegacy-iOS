@@ -1545,6 +1545,17 @@ fn station_probe_frame() -> u64 {
     crate::window::DS_FRAME_COUNTER.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+fn scoped_fog_context(env: &mut Environment) -> Option<super::ds_es2_scoped_fog::ContextRef> {
+    let state = &mut env.framework_state.opengles;
+    state.ds_es2_scoped_fog?;
+    let context = (*state.current_ctx_for_thread(env.current_thread))
+        .or(*state.current_ctx_for_thread(0))?;
+    env.objc
+        .borrow::<super::eagl::EAGLContextHostObject>(context)
+        .ds_es2_scoped_fog.clone()
+}
+
 fn glEnable(env: &mut Environment, cap: GLenum) {
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     let topology = (cap == gles11::SCISSOR_TEST).then(|| drawable_topology_context(env)).flatten();
@@ -2451,6 +2462,10 @@ fn glCompressedTexSubImage2D(
     image_size: GLsizei,
     data: ConstVoidPtr,
 ) {
+    #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+    if let Some(fog) = scoped_fog_context(env) {
+        fog.borrow().invalidate(target, level);
+    }
     with_ctx_and_mem(env, |gles, mem| unsafe {
         let data = mem
             .ptr_at(data.cast::<u8>(), image_size.try_into().unwrap())
@@ -2831,6 +2846,8 @@ fn glDrawArrays(env: &mut Environment, mode: GLenum, first: GLint, count: GLsize
             }
         }
     }
+    #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+    let scoped_fog = (count > 0).then(|| scoped_fog_context(env)).flatten();
     with_ctx_and_mem(env, |gles, mem| unsafe {
         let disabled_arrays = guard_client_vertex_arrays(gles, mem);
         let fog_state_backup = clamp_fog_state_values(gles);
@@ -2855,6 +2872,11 @@ fn glDrawArrays(env: &mut Environment, mode: GLenum, first: GLint, count: GLsize
         }
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
         crate::ds_drawable_topology::arm_native_draw_timing(topology, guest_lr);
+        #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+        super::ds_es2_scoped_fog::draw(gles, scoped_fog.as_ref(), |gles| {
+            gles.DrawArrays(mode, first, count)
+        });
+        #[cfg(not(all(target_os = "ios", feature = "cpu-aot-strict")))]
         gles.DrawArrays(mode, first, count);
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
         crate::ds_drawable_topology::draw(topology);
@@ -2910,6 +2932,8 @@ fn glDrawElements(
             }
         }
     }
+    #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+    let scoped_fog = (count > 0).then(|| scoped_fog_context(env)).flatten();
     with_ctx_and_mem(env, |gles, mem| unsafe {
         let disabled_arrays = guard_client_vertex_arrays(gles, mem);
         let fog_state_backup = clamp_fog_state_values(gles);
@@ -2940,6 +2964,11 @@ fn glDrawElements(
         }
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
         crate::ds_drawable_topology::arm_native_draw_timing(topology, guest_lr);
+        #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+        super::ds_es2_scoped_fog::draw(gles, scoped_fog.as_ref(), |gles| {
+            gles.DrawElements(mode, count, type_, indices)
+        });
+        #[cfg(not(all(target_os = "ios", feature = "cpu-aot-strict")))]
         gles.DrawElements(mode, count, type_, indices);
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
         crate::ds_drawable_topology::draw(topology);
@@ -5617,14 +5646,33 @@ fn glGenTextures(env: &mut Environment, n: GLsizei, textures: MutPtr<GLuint>) {
 }
 fn glDeleteTextures(env: &mut Environment, n: GLsizei, textures: ConstPtr<GLuint>) {
     retire_ios_direct_frame!("delete-textures");
+    #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+    let scoped_fog = scoped_fog_context(env);
     with_ctx_and_mem(env, |gles, mem| {
         let n_usize: GuestUSize = n.try_into().unwrap();
         let textures = mem.ptr_at(textures, n_usize);
-        unsafe { gles.DeleteTextures(n, textures) }
+        unsafe { gles.DeleteTextures(n, textures) };
+        #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+        if n > 0 {
+            if let Some(fog) = scoped_fog.as_ref() {
+                let mut fog = fog.borrow_mut();
+                for &texture in unsafe { std::slice::from_raw_parts(textures, n as usize) } {
+                    fog.delete(texture);
+                }
+            }
+        }
     })
 }
 fn glActiveTexture(env: &mut Environment, texture: GLenum) {
-    with_ctx_and_mem(env, |gles, _mem| unsafe { gles.ActiveTexture(texture) })
+    #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+    let scoped_fog = scoped_fog_context(env);
+    with_ctx_and_mem(env, |gles, _mem| unsafe {
+        gles.ActiveTexture(texture);
+        #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+        if let Some(fog) = scoped_fog.as_ref() {
+            fog.borrow_mut().active(texture);
+        }
+    })
 }
 fn glIsTexture(env: &mut Environment, texture: GLuint) -> GLboolean {
     with_ctx_and_mem(env, |gles, _mem| unsafe { gles.IsTexture(texture) })
@@ -5643,8 +5691,14 @@ fn glBindTexture(env: &mut Environment, target: GLenum, texture: GLuint) {
         }
     }
 
+    #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+    let scoped_fog = scoped_fog_context(env);
     with_ctx_and_mem(env, |gles, _mem| unsafe {
-        gles.BindTexture(target, texture)
+        gles.BindTexture(target, texture);
+        #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+        if let Some(fog) = scoped_fog.as_ref() {
+            fog.borrow_mut().bind(target, texture);
+        }
     })
 }
 /// If `pname` is `GL_TEXTURE_MIN_FILTER` and `param` is a mipmap min-filter
@@ -6281,6 +6335,12 @@ fn glTexImage2D(
     // chain and the replacement is invisible (measured 2026-10-12: 4 overrides
     // applied, screen unchanged). The min filter is forced away from mipmaps in
     // the override branch so the texture stays complete.
+    #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+    let scoped_fog = scoped_fog_context(env);
+    #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+    if let Some(fog) = scoped_fog.as_ref() {
+        fog.borrow().invalidate(target, level);
+    }
     let mut cur: GLint = 0;
     with_ctx_and_mem(env, |gles, _mem| unsafe {
         gles.GetIntegerv(gles11::TEXTURE_BINDING_2D, &mut cur);
@@ -6527,6 +6587,10 @@ fn glTexImage2D(
             type_,
             pixels,
         );
+        #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+        if let Some(fog) = scoped_fog.as_ref() {
+            fog.borrow().record(target, level, cur, tex_key);
+        }
         ds_finish_texture_upload(gles);
         if level == 0 {
             ds_apply_anisotropy(gles);
@@ -6566,6 +6630,10 @@ fn glTexSubImage2D(
     type_: GLenum,
     pixels: ConstVoidPtr,
 ) {
+    #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+    if let Some(fog) = scoped_fog_context(env) {
+        fog.borrow().invalidate(target, level);
+    }
     with_ctx_and_mem(env, |gles, mem| unsafe {
         let pixel_count: GuestUSize = width.checked_mul(height).unwrap().try_into().unwrap();
         let size = image_size_estimate(pixel_count, format, type_);
@@ -6629,7 +6697,15 @@ fn glCompressedTexImage2D(
     let station_probe = (level == 0 && target == gles11::TEXTURE_2D)
         .then(|| station_probe_context(env))
         .flatten();
+    #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+    let scoped_fog = scoped_fog_context(env);
+    #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+    if let Some(fog) = scoped_fog.as_ref() {
+        fog.borrow().invalidate(target, level);
+    }
     with_ctx_and_mem(env, |gles, mem| unsafe {
+        #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+        let mut fog_upload = None;
         let mut texture: GLint = 0;
         gles.GetIntegerv(gles11::TEXTURE_BINDING_2D, &mut texture);
         if level == 0 {
@@ -6722,6 +6798,10 @@ fn glCompressedTexImage2D(
                     internalformat,
                     raw,
                 );
+                #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+                if scoped_fog.is_some() {
+                    fog_upload = Some((texture, tex_key));
+                }
                 crate::ds_texid::record(
                     texture as u32,
                     crate::ds_texid::TexIdent {
@@ -6873,6 +6953,10 @@ fn glCompressedTexImage2D(
                                             continue;
                                         }
                                     }
+                                    #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+                                    if let Some(fog) = scoped_fog.as_ref() {
+                                        fog.borrow().record(target, level, texture, tex_key);
+                                    }
                                     ds_mark_hd_texture_replaced(texture as u32);
                                     return;
                                 }
@@ -6894,6 +6978,10 @@ fn glCompressedTexImage2D(
                     internalformat,
                     raw,
                 ) {
+                    #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+                    if let Some(fog) = scoped_fog.as_ref() {
+                        fog.borrow().record(target, level, texture, tex_key);
+                    }
                     return;
                 }
                 if let Ok(dir) = std::env::var("TOUCHHLE_DS_DUMP_TEX") {
@@ -7030,6 +7118,12 @@ fn glCompressedTexImage2D(
         // (visible at default level) but rate-limited per (format, error)
         // pair so a frame-by-frame texture stream can't flood the console.
         let post_err = gles.GetError();
+        #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+        if post_err == gles11::NO_ERROR {
+            if let (Some(fog), Some((texture, key))) = (scoped_fog.as_ref(), fog_upload) {
+                fog.borrow().record(target, level, texture, key);
+            }
+        }
         if post_err != 0 {
             use std::sync::atomic::{AtomicU64, Ordering};
             // Pack (internalformat << 32) | post_err into a single 64-bit
@@ -7182,6 +7276,10 @@ fn glCopyTexImage2D(
     retire_ios_direct_frame!("copy");
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     crate::ds_drawable_topology::read(drawable_topology_context(env), "copy-tex-image", false);
+    #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+    if let Some(fog) = scoped_fog_context(env) {
+        fog.borrow().invalidate(target, level);
+    }
     with_ctx_and_mem(env, |gles, _mem| unsafe {
         gles.CopyTexImage2D(target, level, internalformat, x, y, width, height, border);
         record_copytex_key(gles, target, x, y, level, width, height, TAG_COPYTEX_IMAGE);
@@ -7201,6 +7299,10 @@ fn glCopyTexSubImage2D(
     retire_ios_direct_frame!("copy");
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     crate::ds_drawable_topology::read(drawable_topology_context(env), "copy-tex-sub-image", false);
+    #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+    if let Some(fog) = scoped_fog_context(env) {
+        fog.borrow().invalidate(target, level);
+    }
     with_ctx_and_mem(env, |gles, _mem| unsafe {
         gles.CopyTexSubImage2D(target, level, xoffset, yoffset, x, y, width, height);
         record_copytex_key(
@@ -7798,8 +7900,14 @@ fn glFramebufferTexture2DOES(
     retire_ios_direct_frame!("attachment");
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     let topology = drawable_topology_context(env);
+    #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+    let scoped_fog = scoped_fog_context(env);
     with_ctx_and_mem(env, |gles, _mem| unsafe {
         gles.FramebufferTexture2DOES(target, attachment, textarget, texture, level);
+        #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+        if let Some(fog) = scoped_fog.as_ref() {
+            fog.borrow().invalidate_framebuffer_texture(textarget, level, texture);
+        }
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
         crate::ds_drawable_topology::texture(topology, gles, target, attachment, texture);
     })
@@ -8195,7 +8303,15 @@ fn glUseProgram(env: &mut Environment, program: GLuint) {
     with_ctx_and_mem(env, |gles, _mem| unsafe { gles.UseProgram(program) });
 }
 fn glDeleteProgram(env: &mut Environment, program: GLuint) {
-    with_ctx_and_mem(env, |gles, _mem| unsafe { gles.DeleteProgram(program) });
+    #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+    let scoped_fog = scoped_fog_context(env);
+    with_ctx_and_mem(env, |gles, _mem| unsafe {
+        gles.DeleteProgram(program);
+        #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+        if let Some(fog) = scoped_fog.as_ref() {
+            fog.borrow().forget_program(program);
+        }
+    });
 }
 fn glDeleteShader(env: &mut Environment, shader: GLuint) {
     with_ctx_and_mem(env, |gles, _mem| unsafe { gles.DeleteShader(shader) });
@@ -8259,7 +8375,13 @@ fn glDetachShader(env: &mut Environment, program: GLuint, shader: GLuint) {
     });
 }
 fn glLinkProgram(env: &mut Environment, program: GLuint) {
+    #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+    let scoped_fog = scoped_fog_context(env);
     with_ctx_and_mem(env, |gles, _mem| unsafe {
+        #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+        if let Some(fog) = scoped_fog.as_ref() {
+            fog.borrow().forget_program(program);
+        }
         gles.LinkProgram(program);
         let mut ok: GLint = 0;
         gles.GetProgramiv(program, 0x8B82 /* GL_LINK_STATUS */, &mut ok);
@@ -8660,9 +8782,23 @@ fn glShaderSource(
     let src = normalize_shader_preprocessor_whitespace(&src);
     let bytes_vec = strip_captain_tomato_shader_precision(&src).into_bytes();
 
+    #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+    let scoped_fog = scoped_fog_context(env);
     let cs = std::ffi::CString::new(bytes_vec).unwrap_or_default();
     let ptr = cs.as_ptr();
     with_ctx_and_mem(env, |gles, _mem| unsafe {
+        #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+        if scoped_fog.is_some() && gles.is_es2() {
+            if let Some(source) = cs
+                .to_str()
+                .ok()
+                .and_then(crate::gles::patch_scoped_native_fog)
+                .and_then(|patched| std::ffi::CString::new(patched).ok())
+            {
+                gles.ShaderSource(shader, 1, &source.as_ptr(), std::ptr::null());
+                return;
+            }
+        }
         gles.ShaderSource(shader, 1, &ptr, std::ptr::null());
     });
 }
@@ -8995,6 +9131,10 @@ fn glProgramBinary(
     length: GLsizei,
 ) {
     let len = length.max(0) as GuestUSize;
+    #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+    if let Some(fog) = scoped_fog_context(env) {
+        fog.borrow().forget_program(program);
+    }
     with_ctx_and_mem(env, |gles, mem| unsafe {
         let host_ptr: *const GLvoid = if binary.is_null() || len == 0 {
             std::ptr::null()
@@ -9639,6 +9779,10 @@ fn glTexStorage2D(
     width: GLsizei,
     height: GLsizei,
 ) {
+    #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+    if let Some(fog) = scoped_fog_context(env) {
+        fog.borrow().invalidate(target, 0);
+    }
     with_ctx_and_mem(env, |gles, _mem| unsafe {
         gles.TexStorage2D(target, levels, internalformat, width, height)
     });

@@ -27,6 +27,24 @@ pub(super) fn patch(source: &str) -> Option<String> {
     Some(source.replace(ORIGINAL, &corrected))
 }
 
+#[cfg(any(test, all(target_os = "ios", feature = "cpu-aot-strict")))]
+pub(crate) fn patch_scoped(source: &str) -> Option<String> {
+    if !source.contains(ORIGINAL) || source.contains("touchHLE_DsFogDisabled") {
+        return None;
+    }
+    let corrected = ORIGINAL
+        .replace(
+            "vec4 Fog(in float z)",
+            "uniform bool touchHLE_DsFogDisabled;\nvec4 Fog(in float z)",
+        )
+        .replacen(
+            "{\n",
+            "{\n    if (touchHLE_DsFogDisabled || g_Fog.y <= 0.0) return vec4(0.0, 0.0, 0.0, 1.0);\n",
+            1,
+        );
+    Some(source.replace(ORIGINAL, &corrected))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -41,6 +59,17 @@ mod tests {
         assert!(patched.contains("g_Fog.y <= 0.0"));
         assert!(patched.contains("clamp((g_Fog.y - z) * g_Fog.x, 0.0, 1.0)"));
         assert!(patch(&patched).is_none());
+    }
+
+    #[test]
+    fn scoped_patch_uses_same_zero_range_rule_and_does_not_inject_twice() {
+        let scoped = patch_scoped(ORIGINAL).unwrap();
+        assert!(scoped.contains("uniform bool touchHLE_DsFogDisabled;"));
+        assert!(scoped.contains("touchHLE_DsFogDisabled || g_Fog.y <= 0.0"));
+        assert!(patch_scoped(&scoped).is_none());
+        assert!(patch_scoped("void main() {}").is_none());
+        assert!(patch_scoped(&format!("// touchHLE_DsFogDisabled\n{ORIGINAL}")).is_none());
+        assert!(!patch(ORIGINAL).unwrap().contains("touchHLE_DsFogDisabled"));
     }
 
     #[test]

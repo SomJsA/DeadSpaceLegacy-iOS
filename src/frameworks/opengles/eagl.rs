@@ -107,6 +107,8 @@ pub(super) struct EAGLContextHostObject {
     pub(super) api: EAGLRenderingAPI,
     #[cfg(target_os = "ios")]
     pub(super) ds_es2_opening_fog: Option<Rc<RefCell<super::ds_es2_opening_fog::ContextState>>>,
+    #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+    pub(super) ds_es2_scoped_fog: Option<super::ds_es2_scoped_fog::ContextRef>,
     /// Mapping of OpenGL ES renderbuffer names to `EAGLDrawable` instances
     /// (always `CAEAGLLayer*`). Retains the instance so it won't dangle.
     pub(super) renderbuffer_drawable_bindings: Rc<RefCell<HashMap<GLuint, id>>>,
@@ -146,6 +148,22 @@ pub(super) struct EAGLContextHostObject {
 }
 impl HostObject for EAGLContextHostObject {}
 
+#[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+fn scoped_fog_context(
+    env: &mut Environment,
+    api: EAGLRenderingAPI,
+    sharegroup: id,
+) -> Option<super::ds_es2_scoped_fog::ContextRef> {
+    let keys = env.framework_state.opengles.ds_es2_scoped_fog?;
+    if api != kEAGLRenderingAPIOpenGLES2 {
+        return None;
+    }
+    let shared = (sharegroup != nil)
+        .then(|| env.objc.borrow::<EAGLContextHostObject>(sharegroup))
+        .and_then(|other| other.ds_es2_scoped_fog.as_ref());
+    Some(super::ds_es2_scoped_fog::Context::new(keys, shared))
+}
+
 pub const CLASSES: ClassExports = objc_classes! {
 
 (env, this, _cmd);
@@ -158,6 +176,8 @@ pub const CLASSES: ClassExports = objc_classes! {
         api: kEAGLRenderingAPIOpenGLES1,
         #[cfg(target_os = "ios")]
         ds_es2_opening_fog: None,
+        #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+        ds_es2_scoped_fog: None,
         renderbuffer_drawable_bindings: Rc::new(RefCell::new(HashMap::new())),
         fps_counter: None,
         next_frame_due: None,
@@ -253,6 +273,11 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.objc.borrow_mut::<EAGLContextHostObject>(this).gles_ctx = Some(gles_ins);
     env.objc.borrow_mut::<EAGLContextHostObject>(this).api = effective_api;
 
+    #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+    {
+        let fog = scoped_fog_context(env, effective_api, group);
+        env.objc.borrow_mut::<EAGLContextHostObject>(this).ds_es2_scoped_fog = fog;
+    }
     env.window.as_mut().unwrap().set_share_with_current_context(false);
 
     env.objc.borrow_mut::<EAGLContextHostObject>(this).renderbuffer_drawable_bindings = env.objc.borrow::<EAGLContextHostObject>(group).renderbuffer_drawable_bindings.clone();
@@ -307,6 +332,11 @@ pub const CLASSES: ClassExports = objc_classes! {
 
     env.objc.borrow_mut::<EAGLContextHostObject>(this).gles_ctx = Some(gles_ins);
     env.objc.borrow_mut::<EAGLContextHostObject>(this).api = effective_api;
+    #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+    {
+        let fog = scoped_fog_context(env, effective_api, nil);
+        env.objc.borrow_mut::<EAGLContextHostObject>(this).ds_es2_scoped_fog = fog;
+    }
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     {
         env.objc.borrow_mut::<EAGLContextHostObject>(this).compositor_sharegroup =
