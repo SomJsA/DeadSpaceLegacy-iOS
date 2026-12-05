@@ -459,7 +459,11 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
     let _swap_returned = window.swap_window();
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     if _swap_returned {
-        crate::ios_gameplay_swaps::record(swap_content.guest_frame);
+        window.observe_ios_gameplay_swap(
+            swap_content.guest_frame,
+            (fb_width, fb_height),
+            present_frame_args.0,
+        );
         if let Some(draw) = swap_content.live_draw {
             crate::ios_surface_present::live_direct_compositor_swap_returned(draw);
         }

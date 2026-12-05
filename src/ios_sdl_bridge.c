@@ -45,3 +45,33 @@ int touchhle_ios_swap_window(SDL_Window *window) {
     bind_renderbuffer(0x8d41, (unsigned int)old_renderbuffer);
     return 0;
 }
+
+/* Sample the actual color storage of the active UIKit drawable after a swap. */
+int touchhle_ios_trial_color_size(SDL_Window *window, int *width, int *height) {
+    SDL_SysWMinfo info;
+    SDL_VERSION(&info.version);
+    if (SDL_GL_GetCurrentWindow() != window || !SDL_GetWindowWMInfo(window, &info) ||
+        info.subsystem != SDL_SYSWM_UIKIT || !info.info.uikit.colorbuffer)
+        return -1;
+
+    typedef void (*GetInteger)(unsigned int, int *);
+    typedef void (*BindRenderbuffer)(unsigned int, unsigned int);
+    typedef void (*GetRenderbufferParam)(unsigned int, unsigned int, int *);
+    GetInteger get_integer = (GetInteger)SDL_GL_GetProcAddress("glGetIntegerv");
+    BindRenderbuffer bind = (BindRenderbuffer)SDL_GL_GetProcAddress("glBindRenderbufferOES");
+    GetRenderbufferParam get_param =
+        (GetRenderbufferParam)SDL_GL_GetProcAddress("glGetRenderbufferParameterivOES");
+    if (!bind)
+        bind = (BindRenderbuffer)SDL_GL_GetProcAddress("glBindRenderbuffer");
+    if (!get_param)
+        get_param = (GetRenderbufferParam)SDL_GL_GetProcAddress("glGetRenderbufferParameteriv");
+    if (!get_integer || !bind || !get_param) return -1;
+
+    int previous = 0;
+    get_integer(0x8ca7, &previous); /* GL_RENDERBUFFER_BINDING */
+    bind(0x8d41, info.info.uikit.colorbuffer);
+    get_param(0x8d41, 0x8d42, width); /* GL_RENDERBUFFER_WIDTH */
+    get_param(0x8d41, 0x8d43, height); /* GL_RENDERBUFFER_HEIGHT */
+    bind(0x8d41, (unsigned int)previous);
+    return *width > 0 && *height > 0 ? 0 : -1;
+}

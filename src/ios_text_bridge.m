@@ -4,6 +4,7 @@
 #include "SDL.h"
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 
 extern UIWindow *touchhle_ios_window(SDL_Window *window);
 
@@ -116,6 +117,81 @@ bool touchhle_ios_text_present(SDL_Window *window, const char *subtitle,
         setText(view.chapter, chapter);
         setText(view.objective, objective);
         view.revision = revision;
+    }
+    return true;
+}
+
+extern int touchhle_ios_trial_color_size(SDL_Window *window, int *width, int *height);
+
+static char trialLabelKey;
+static char trialGeometryKey;
+
+bool touchhle_ios_trial_hud_enabled(void) {
+    id value = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"DSHostTrialHUD"];
+    return [value isKindOfClass:NSNumber.class] && [value boolValue];
+}
+
+bool touchhle_ios_trial_hud_present(SDL_Window *window, double fps, double p95, double p99,
+                                  uint32_t sourceWidth, uint32_t sourceHeight,
+                                  uint32_t x, uint32_t y, uint32_t width, uint32_t height) {
+    if (![NSThread isMainThread]) return false;
+    UIWindow *host = touchhle_ios_window(window);
+    UIView *drawable = host.rootViewController.view;
+    if (!drawable || drawable.window != host) return false;
+
+    @autoreleasepool {
+        UILabel *label = objc_getAssociatedObject(host, &trialLabelKey);
+        if (!label) {
+            label = textLabel([UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightSemibold],
+                              NSTextAlignmentLeft, 2);
+            label.backgroundColor = [UIColor colorWithWhite:0 alpha:0.76];
+            label.layer.cornerRadius = 5.0;
+            label.clipsToBounds = YES;
+            label.userInteractionEnabled = NO;
+            label.accessibilityIdentifier = @"ds-trial-performance";
+            objc_setAssociatedObject(host, &trialLabelKey, label, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        if (label.superview != drawable) {
+            [label removeFromSuperview];
+            [drawable addSubview:label];
+            UILayoutGuide *safe = drawable.safeAreaLayoutGuide;
+            [NSLayoutConstraint activateConstraints:@[
+                [label.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:8],
+                [label.topAnchor constraintEqualToAnchor:safe.topAnchor constant:6],
+                [label.trailingAnchor constraintLessThanOrEqualToAnchor:safe.trailingAnchor constant:-8],
+            ]];
+            objc_setAssociatedObject(host, &trialGeometryKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+
+        int pointW = 0, pointH = 0, drawableW = 0, drawableH = 0;
+        SDL_GetWindowSize(window, &pointW, &pointH);
+        SDL_GL_GetDrawableSize(window, &drawableW, &drawableH);
+        UIScreen *screen = host.screen;
+        CGSize panel = screen.nativeBounds.size;
+        NSString *geometry = [NSString stringWithFormat:
+            @"comp=%ux%u sdl_points=%dx%d sdl_pixels=%dx%d viewport=%u,%u,%u,%u panel_native=%.0fx%.0f scale=%.2f view_scale=%.2f hidpi=%d",
+            sourceWidth, sourceHeight, pointW, pointH, drawableW, drawableH, x, y, width, height,
+            panel.width, panel.height, screen.nativeScale, drawable.contentScaleFactor,
+            (SDL_GetWindowFlags(window) & SDL_WINDOW_ALLOW_HIGHDPI) != 0];
+        if (![geometry isEqualToString:objc_getAssociatedObject(host, &trialGeometryKey)]) {
+            int glW = 0, glH = 0;
+            int status = touchhle_ios_trial_color_size(window, &glW, &glH);
+            fprintf(stderr, "[IOSTrialOutput] %s color_rb=%dx%d query=%d\n",
+                    geometry.UTF8String, glW, glH, status);
+            if (status == 0)
+                objc_setAssociatedObject(host, &trialGeometryKey, geometry, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        if ((width > height) != (sourceWidth > sourceHeight)) {
+            uint32_t originalWidth = sourceWidth;
+            sourceWidth = sourceHeight;
+            sourceHeight = originalWidth;
+        }
+        NSString *metrics = p95 > 0.0
+            ? [NSString stringWithFormat:@"FPS %.1f   P95 %.1f ms   P99 %.1f ms", fps, p95, p99]
+            : @"FPS ...   P95 ...   P99 ...";
+        label.text = [NSString stringWithFormat:@"  %@  \n  Render %u×%u  ·  View %u×%u  ",
+                      metrics, sourceWidth, sourceHeight, width, height];
+        label.hidden = NO;
     }
     return true;
 }

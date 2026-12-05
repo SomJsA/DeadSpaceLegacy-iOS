@@ -1339,13 +1339,13 @@ impl Window {
             set_sdl2_orientation(device_orientation);
             let screen_size = video_ctx.display_bounds(0).unwrap().size();
             let (width, height) = rotate_fullscreen_size(device_orientation, screen_size);
-            let window = video_ctx
-                .window(title, width, height)
-                .fullscreen()
-                .opengl()
-                .build()
-                .unwrap();
-            window
+            let mut builder = video_ctx.window(title, width, height);
+            builder.fullscreen().opengl();
+            #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+            if crate::ios_gameplay_swaps::native_trial_output() {
+                builder.allow_highdpi();
+            }
+            builder.build().unwrap()
         } else if requested_window_mode == DsWindowMode::Borderless {
             let (width, height) = video_ctx.display_bounds(0).unwrap().size();
             let window = video_ctx
@@ -2861,6 +2861,8 @@ impl Window {
                 E::AppWillEnterBackground { .. } => {
                     log!("Received app-will-resign-active event.");
                     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+                    crate::ios_gameplay_swaps::reset_trial_window();
+                    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
                     crate::ios_surface_present::cancel_draw_probes_on_background();
                     if self.high_priority_event.is_none() {
                         self.high_priority_event = Some(Event::AppWillResignActive);
@@ -4128,6 +4130,23 @@ impl Window {
             }
         }
         self.swap_gl_window()
+    }
+
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    pub(crate) fn observe_ios_gameplay_swap(
+        &self,
+        guest_frame: u64,
+        composition_size: (u32, u32),
+        viewport: (u32, u32, u32, u32),
+    ) {
+        crate::ios_gameplay_swaps::record(guest_frame);
+        if crate::ios_gameplay_swaps::trial_hud_enabled() {
+            crate::ios_gameplay_swaps::show_trial_hud(
+                self.window.raw(),
+                composition_size,
+                viewport,
+            );
+        }
     }
 
     /// Consider the emulated device to be rotated to a particular orientation.

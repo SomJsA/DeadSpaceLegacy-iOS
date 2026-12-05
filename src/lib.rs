@@ -416,6 +416,16 @@ pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
         std::env::set_var("TOUCHHLE_DS_ES2_FOG_FIX", "1");
     }
 
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    if app_id == "com.ea.deadspace.bv"
+        && bundle.bundle_version() == "1.3.34"
+        && ios_gameplay_swaps::trial_hud_enabled()
+        && std::env::var_os("TOUCHHLE_DS_MSAA").is_none()
+    {
+        // Match the measured 3x trial when opened directly from the home screen.
+        std::env::set_var("TOUCHHLE_DS_MSAA", "1");
+    }
+
     // Android cannot rely on the desktop wrapper's environment. Apply the
     // validated Dead Space defaults here while leaving every value overridable
     // by the launcher.
