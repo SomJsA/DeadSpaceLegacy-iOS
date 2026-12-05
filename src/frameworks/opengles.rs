@@ -9,6 +9,8 @@
 //! surface. See [crate::gles] for other uses and a discussion of the broader
 //! topic.
 
+#[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+mod ds_es2_station_probe;
 mod eagl;
 mod gles_guest;
 

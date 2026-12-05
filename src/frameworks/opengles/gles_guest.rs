@@ -1524,6 +1524,27 @@ fn drawable_topology_context(env: &mut Environment) -> Option<u32> {
     crate::ds_drawable_topology::guest_context(context)
 }
 
+#[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+fn station_probe_context(env: &mut Environment) -> Option<u32> {
+    if !super::ds_es2_station_probe::enabled()
+        || env.bundle.bundle_identifier() != "com.ea.deadspace.bv"
+        || env.bundle.bundle_version() != "1.3.34"
+        || !matches!(env.options.device_family, Some(crate::window::DeviceFamily::iPhone4s))
+    {
+        return None;
+    }
+    let state = &mut env.framework_state.opengles;
+    let context = (*state.current_ctx_for_thread(env.current_thread))
+        .or(*state.current_ctx_for_thread(0))?;
+    let host = env.objc.borrow::<super::eagl::EAGLContextHostObject>(context);
+    (host.api == 2).then_some(context.to_bits())
+}
+
+#[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+fn station_probe_frame() -> u64 {
+    crate::window::DS_FRAME_COUNTER.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn glEnable(env: &mut Environment, cap: GLenum) {
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     let topology = (cap == gles11::SCISSOR_TEST).then(|| drawable_topology_context(env)).flatten();
@@ -2778,6 +2799,10 @@ fn glDrawArrays(env: &mut Environment, mode: GLenum, first: GLint, count: GLsize
     }
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     let topology = if count > 0 { drawable_topology_context(env) } else { None };
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    let station_probe = (count == super::ds_es2_station_probe::DRAW_COUNT)
+        .then(|| station_probe_context(env))
+        .flatten();
     {
         use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
         static SEEN: AtomicBool = AtomicBool::new(false);
@@ -2821,6 +2846,10 @@ fn glDrawArrays(env: &mut Environment, mode: GLenum, first: GLint, count: GLsize
         }
 
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        if let Some(context) = station_probe {
+            super::ds_es2_station_probe::draw(context, station_probe_frame(), "arrays", mode);
+        }
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
         crate::ds_drawable_topology::arm_native_draw_timing(topology);
         gles.DrawArrays(mode, first, count);
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
@@ -2844,6 +2873,10 @@ fn glDrawElements(
     }
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     let topology = if count > 0 { drawable_topology_context(env) } else { None };
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    let station_probe = (count == super::ds_es2_station_probe::DRAW_COUNT)
+        .then(|| station_probe_context(env))
+        .flatten();
     {
         use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
         static SEEN: AtomicBool = AtomicBool::new(false);
@@ -2893,6 +2926,10 @@ fn glDrawElements(
             indices,
             gles11::ELEMENT_ARRAY_BUFFER_BINDING,
         );
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        if let Some(context) = station_probe {
+            super::ds_es2_station_probe::draw(context, station_probe_frame(), "elements", mode);
+        }
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
         crate::ds_drawable_topology::arm_native_draw_timing(topology);
         gles.DrawElements(mode, count, type_, indices);
@@ -6574,6 +6611,10 @@ fn glCompressedTexImage2D(
         && env.bundle.bundle_identifier() == "com.ea.deadspace.bv"
         && env.bundle.bundle_version() == "1.3.34"
         && std::env::var("TOUCHHLE_DS_PVRTC_AMBIENT_DIM").as_deref() != Ok("0");
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    let station_probe = (level == 0 && target == gles11::TEXTURE_2D)
+        .then(|| station_probe_context(env))
+        .flatten();
     with_ctx_and_mem(env, |gles, mem| unsafe {
         let mut texture: GLint = 0;
         gles.GetIntegerv(gles11::TEXTURE_BINDING_2D, &mut texture);
@@ -6674,6 +6715,12 @@ fn glCompressedTexImage2D(
                         stem: stem.clone(),
                     },
                 );
+                #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+                if let Some(context) = station_probe.filter(|_| {
+                    tex_key == super::ds_es2_station_probe::SOURCE_KEY
+                }) {
+                    super::ds_es2_station_probe::source(context, station_probe_frame(), texture);
+                }
                 if std::env::var_os("TOUCHHLE_DS_TEXHASH_LOG").is_some() {
                     log!(
                         // `stem=` is what the dump writes (`TOUCHHLE_DS_DUMP_TEX`)

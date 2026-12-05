@@ -305,6 +305,16 @@ bool touchhle_ios_surface_finish_previous_consumer(void *ptr) {
     return leave_context(context, previous) != DS_CONTEXT_UNTRUSTED;
 }
 
+bool touchhle_ios_station_probe_identity(uintptr_t *context, uintptr_t *sharegroup) {
+    EAGLContext *current = EAGLContext.currentContext;
+    if (gl_context_untrusted || current == nil || current.API != kEAGLRenderingAPIOpenGLES2 ||
+        SDL_GL_GetCurrentContext() != (void *)current || current.sharegroup == nil)
+        return false;
+    *context = (uintptr_t)current;
+    *sharegroup = (uintptr_t)current.sharegroup;
+    return true;
+}
+
 uintptr_t touchhle_ios_surface_current_context(void) {
     if (gl_context_untrusted || !touchhle_ios_surface_async_foreground())
         return 0;
