@@ -2368,6 +2368,7 @@ impl Environment {
                     &mut self.mem,
                     self.remaining_ticks.as_mut(),
                     &self.dyld,
+                    self.current_thread,
                 );
                 #[cfg(not(feature = "cpu-aot-strict"))]
                 let state = self

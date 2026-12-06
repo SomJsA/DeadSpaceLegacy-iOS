@@ -297,13 +297,15 @@ impl Cpu {
         mem: &mut Mem,
         ticks: Option<&mut u64>,
         dyld: &crate::dyld::Dyld,
+        guest_thread: usize,
     ) -> CpuState {
         match &mut self.backend {
-            Backend::Aot(cpu) => cpu.run(
+            Backend::Aot(cpu) => cpu.run_for_guest_thread(
                 mem,
                 ticks,
                 |mem, key| dyld.aot_thunk_at(mem, key),
                 |pc| dyld.aot_next_boundary(pc),
+                Some(guest_thread),
             ),
             #[cfg(any(feature = "cpu-dynarmic", feature = "cpu-interpreter"))]
             _ => unreachable!("The strict execution path requires the static AOT backend"),

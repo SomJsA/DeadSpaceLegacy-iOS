@@ -193,6 +193,27 @@ fn write_swap_trace(
     out.flush()
 }
 
+#[cfg(all(feature = "ios-perf-3x", feature = "cpu-aot-strict"))]
+fn start_hotspot_trace(
+    folder: &Path,
+    start: Instant,
+) -> io::Result<Option<(BufWriter<File>, Receiver<touchHLE::aot_guest_hotspots::Batch>)>> {
+    use touchHLE::aot_guest_hotspots;
+
+    if std::env::var("TOUCHHLE_DS_AOT_HOTSPOTS").as_deref() == Ok("0") {
+        return Ok(None);
+    }
+    let mut out = BufWriter::new(
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(folder.join("guest-thread3-hotspots.bin"))?,
+    );
+    aot_guest_hotspots::write_header(&mut out)?;
+    out.flush()?;
+    Ok(aot_guest_hotspots::start_trace(start).map(|receiver| (out, receiver)))
+}
+
 pub fn start(documents: &Path) -> io::Result<Capture> {
     let started_at = unix_ms();
     let start = Instant::now();
@@ -236,6 +257,11 @@ pub fn start(documents: &Path) -> io::Result<Capture> {
         eprintln!("[IOSPerf] gameplay frame timeline unavailable: {error}");
         None
     });
+    #[cfg(all(feature = "ios-perf-3x", feature = "cpu-aot-strict"))]
+    let mut hotspots = start_hotspot_trace(&folder, start).unwrap_or_else(|error| {
+        eprintln!("[IOSPerf] guest hotspot capture unavailable: {error}");
+        None
+    });
 
     std::env::set_var("TOUCHHLE_DS_FRAME_TIMES", folder.join("frames.csv"));
     if std::env::var_os("TOUCHHLE_DS_STARTUP_REPORT").is_none() {
@@ -250,6 +276,10 @@ pub fn start(documents: &Path) -> io::Result<Capture> {
         std::env::set_var("TOUCHHLE_DS_GUEST_PC_FILE", folder.join("guest-pcs.bin"));
     }
     eprintln!("[IOSPerf] CAPTURE_BEGIN {}", folder.display());
+    #[cfg(all(feature = "ios-perf-3x", feature = "cpu-aot-strict"))]
+    if hotspots.is_some() {
+        eprintln!("[IOSPerf] guest thread 3 AOT dispatch sampling active (guest-thread3-hotspots.bin)");
+    }
 
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = Arc::clone(&stop);
@@ -275,6 +305,18 @@ pub fn start(documents: &Path) -> io::Result<Capture> {
                     if let Err(error) = write_swap_trace(out, receiver) {
                         eprintln!("[IOSPerf] gameplay frame timeline stopped: {error}");
                         swap_trace = None;
+                    }
+                }
+                #[cfg(all(feature = "ios-perf-3x", feature = "cpu-aot-strict"))]
+                if let Some((out, receiver)) = hotspots.as_mut() {
+                    let written = receiver
+                        .try_iter()
+                        .take(4)
+                        .try_for_each(|batch| batch.write(out))
+                        .and_then(|()| out.flush());
+                    if let Err(error) = written {
+                        eprintln!("[IOSPerf] guest hotspot capture stopped: {error}");
+                        hotspots = None;
                     }
                 }
                 if thread_stop.load(Ordering::Acquire) {

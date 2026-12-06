@@ -2,6 +2,8 @@
 //! Strict build-time translation for a hash-pinned ARMv7 game image.
 
 use super::{Cpu, CpuError, CpuState};
+#[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+use crate::aot_guest_hotspots::{Hotspots, GUEST_THREAD};
 use crate::mem::{ConstVoidPtr, Mem, Ptr};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -328,6 +330,8 @@ pub(super) struct AotCpu {
     /// Local single-CPU reservation, never part of a swapped guest context.
     reservation: Option<(u32, u32)>,
     profile: Option<Box<AotProfile>>,
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    hotspots: Option<Hotspots>,
     direct_reads: bool,
     cache_boundaries: bool,
 }
@@ -353,6 +357,8 @@ impl AotCpu {
             arm_patches: BTreeMap::new(),
             reported_translation: false,
             reservation: None,
+            #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+            hotspots: Hotspots::new(),
             direct_reads,
             profile: (count_memory || sample_pages).then(|| {
                 Box::new(AotProfile {
@@ -367,6 +373,12 @@ impl AotCpu {
     }
 
     pub fn present_profile(&mut self, frame: u64) {
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        if let Some(hotspots) = &mut self.hotspots {
+            if !hotspots.present(frame, Instant::now()) {
+                self.hotspots = None;
+            }
+        }
         if let Some(profile) = &mut self.profile {
             profile.present(frame, Instant::now());
         }
@@ -396,32 +408,62 @@ impl AotCpu {
         host_thunk: impl Fn(&Mem, u32) -> Option<HostThunk>,
         next_host_boundary: impl Fn(u32) -> Option<u32>,
     ) -> CpuState {
+        self.run_for_guest_thread(mem, ticks, host_thunk, next_host_boundary, None)
+    }
+
+    pub fn run_for_guest_thread(
+        &mut self,
+        mem: &mut Mem,
+        ticks: Option<&mut u64>,
+        host_thunk: impl Fn(&Mem, u32) -> Option<HostThunk>,
+        next_host_boundary: impl Fn(u32) -> Option<u32>,
+        _guest_thread: Option<usize>,
+    ) -> CpuState {
         #[cfg(not(test))]
         let dispatch = ds_aot_dispatch;
         #[cfg(test)]
         let dispatch = test_dispatch;
 
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        if _guest_thread == Some(GUEST_THREAD) && self.hotspots.is_some() {
+            let result = self.run_profiled::<true>(mem, ticks, host_thunk, next_host_boundary, dispatch);
+            if matches!(result, CpuState::Error(_)) {
+                self.hotspots.as_mut().unwrap().flush(Instant::now());
+            }
+            return result;
+        }
+        self.run_profiled::<false>(mem, ticks, host_thunk, next_host_boundary, dispatch)
+    }
+
+    fn run_profiled<const HOTSPOTS: bool>(
+        &mut self,
+        mem: &mut Mem,
+        ticks: Option<&mut u64>,
+        host_thunk: impl Fn(&Mem, u32) -> Option<HostThunk>,
+        next_host_boundary: impl Fn(u32) -> Option<u32>,
+        dispatch: Dispatch,
+    ) -> CpuState {
         match self
             .profile
             .as_ref()
             .map(|profile| (profile.count_memory, profile.native_pages.is_some()))
         {
             Some((true, true)) => {
-                self.run_with::<true, true>(mem, ticks, host_thunk, next_host_boundary, dispatch)
+                self.run_with::<true, true, HOTSPOTS>(mem, ticks, host_thunk, next_host_boundary, dispatch)
             }
             Some((true, false)) => {
-                self.run_with::<true, false>(mem, ticks, host_thunk, next_host_boundary, dispatch)
+                self.run_with::<true, false, HOTSPOTS>(mem, ticks, host_thunk, next_host_boundary, dispatch)
             }
             Some((false, true)) => {
-                self.run_with::<false, true>(mem, ticks, host_thunk, next_host_boundary, dispatch)
+                self.run_with::<false, true, HOTSPOTS>(mem, ticks, host_thunk, next_host_boundary, dispatch)
             }
             _ => {
-                self.run_with::<false, false>(mem, ticks, host_thunk, next_host_boundary, dispatch)
+                self.run_with::<false, false, HOTSPOTS>(mem, ticks, host_thunk, next_host_boundary, dispatch)
             }
         }
     }
 
-    fn run_with<const COUNT: bool, const PAGES: bool>(
+    fn run_with<const COUNT: bool, const PAGES: bool, const HOTSPOTS: bool>(
         &mut self,
         mem: &mut Mem,
         ticks: Option<&mut u64>,
@@ -528,7 +570,7 @@ impl AotCpu {
                 reservation: &mut self.reservation,
                 direct_reads: self.direct_reads && !COUNT,
             };
-            let sample = PAGES
+            let page_sample = PAGES
                 && self
                     .profile
                     .as_mut()
@@ -537,7 +579,13 @@ impl AotCpu {
                     .as_mut()
                     .unwrap()
                     .should_sample();
-            let start = sample.then(Instant::now);
+            #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+            let hotspot_sample = HOTSPOTS && self.hotspots.as_mut().unwrap().should_sample();
+            #[cfg(not(all(target_os = "ios", feature = "ios-perf-3x")))]
+            let hotspot_sample = false;
+            #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+            let return_key = if hotspot_sample { frame.regs[Cpu::LR] } else { 0 };
+            let start = (page_sample || hotspot_sample).then(Instant::now);
             let status = if COUNT {
                 let mut memory = CountedMemoryBridge {
                     base: bridge,
@@ -557,8 +605,16 @@ impl AotCpu {
                 status
             };
             if let Some(start) = start {
-                let pages = self.profile.as_mut().unwrap().native_pages.as_mut().unwrap();
-                pages.record(key, before.saturating_sub(frame.ticks_left), start.elapsed());
+                let elapsed = start.elapsed();
+                let ticks = before.saturating_sub(frame.ticks_left);
+                if page_sample {
+                    let pages = self.profile.as_mut().unwrap().native_pages.as_mut().unwrap();
+                    pages.record(key, ticks, elapsed);
+                }
+                #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+                if hotspot_sample && ticks != 0 {
+                    self.hotspots.as_mut().unwrap().record(key, return_key, ticks, elapsed);
+                }
             }
             if frame.ticks_left > before {
                 frame.ticks_left = before;
@@ -1037,7 +1093,7 @@ mod tests {
             cpu.context.regs[Cpu::PC] = 0x1000;
             let mut mem = Mem::new();
             assert_eq!(
-                cpu.run_with::<COUNT, PAGES>(&mut mem, None, |_, _| None, |_| None, probe),
+                cpu.run_with::<COUNT, PAGES, false>(&mut mem, None, |_, _| None, |_| None, probe),
                 CpuState::Normal
             );
             assert_eq!(cpu.context.regs[0], u32::from(direct_reads && !COUNT));
@@ -1459,7 +1515,7 @@ mod tests {
             .copy_from_slice(&ARM_NOP.to_le_bytes());
         let mut budget = 3;
         assert_eq!(
-            cpu.run_with::<false, false>(
+            cpu.run_with::<false, false, false>(
                 &mut mem,
                 Some(&mut budget),
                 |_, _| None,
@@ -1483,7 +1539,7 @@ mod tests {
         let thunk = |_: &Mem, key| (key == 0x1004).then_some(HostThunk::Service(17));
         let boundary = |pc| (pc < 0x1004).then_some(0x1004);
         assert_eq!(
-            cpu.run_with::<false, false>(&mut mem, None, thunk, boundary, block_fixture),
+            cpu.run_with::<false, false, false>(&mut mem, None, thunk, boundary, block_fixture),
             CpuState::Normal
         );
         assert_eq!(cpu.context.regs[0], 1);
@@ -1491,7 +1547,7 @@ mod tests {
         cpu.context.regs[Cpu::PC] = 0x1000;
         let mut budget = 6;
         assert_eq!(
-            cpu.run_with::<false, false>(&mut mem, Some(&mut budget), thunk, boundary, block_fixture),
+            cpu.run_with::<false, false, false>(&mut mem, Some(&mut budget), thunk, boundary, block_fixture),
             CpuState::Svc(17)
         );
         assert_eq!(cpu.context.regs[0], 2);
@@ -1508,7 +1564,7 @@ mod tests {
         cpu.context.regs[1] = 1;
         let mut budget = 4;
         assert!(matches!(
-            cpu.run_with::<false, false>(
+            cpu.run_with::<false, false, false>(
                 &mut mem,
                 Some(&mut budget),
                 |_, _| None,
@@ -1542,7 +1598,7 @@ mod tests {
         };
         let mut budget = 5;
         assert_eq!(
-            cpu.run_with::<false, false>(&mut mem, Some(&mut budget), thunk, |_| None, block_fixture),
+            cpu.run_with::<false, false, false>(&mut mem, Some(&mut budget), thunk, |_| None, block_fixture),
             CpuState::Normal
         );
         assert_eq!(seen_pc.get(), 2);
@@ -1562,7 +1618,7 @@ mod tests {
         let mut mem = Mem::new();
         let mut budget = 5;
         assert_eq!(
-            cpu.run_with::<false, false>(
+            cpu.run_with::<false, false, false>(
                 &mut mem,
                 Some(&mut budget),
                 |_, _| {
@@ -1579,7 +1635,7 @@ mod tests {
         // A new registration can appear between invocations, even at the
         // same translated entry. Its byte validation must run on return.
         assert!(matches!(
-            cpu.run_with::<false, false>(
+            cpu.run_with::<false, false, false>(
                 &mut mem,
                 None,
                 |_, key| (key == 0x1000).then_some(HostThunk::Corrupt(Some(0))),
@@ -1610,7 +1666,7 @@ mod tests {
         let mut mem = Mem::new();
         let mut ticks = 3;
         assert_eq!(
-            cpu.run_with::<false, false>(
+            cpu.run_with::<false, false, false>(
                 &mut mem,
                 Some(&mut ticks),
                 |_, key| (key == 0x1001).then_some(HostThunk::Service(17)),
