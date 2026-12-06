@@ -309,8 +309,8 @@ static UIButton *launcherSectionButton(NSString *title, UIScrollView *scroll, UI
 - (void)layoutSubviews {
     BOOL wide = self.bounds.size.width >= 600;
     UILayoutConstraintAxis axis = wide ? UILayoutConstraintAxisHorizontal : UILayoutConstraintAxisVertical;
-    if (self.page.axis != axis) {
-        self.page.axis = axis;
+    if (self.page.axis != axis) self.page.axis = axis;
+    if (self.navigation.axis == axis) {
         self.navigation.axis = wide ? UILayoutConstraintAxisVertical : UILayoutConstraintAxisHorizontal;
         self.navigation.distribution = wide ? UIStackViewDistributionFill : UIStackViewDistributionFillEqually;
     }
