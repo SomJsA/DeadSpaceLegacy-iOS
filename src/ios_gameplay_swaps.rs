@@ -65,24 +65,29 @@ impl FrameWindow {
         while self
             .intervals
             .front()
-            .is_some_and(|(end, _)| now.duration_since(*end) > HUD_WINDOW)
+            .is_some_and(|(end, _)| now.duration_since(*end) >= HUD_WINDOW)
         {
             self.intervals.pop_front();
         }
+        let Some(&(first_end, first_interval)) = self.intervals.front() else {
+            return (0.0, 0.0, 0.0);
+        };
+
+        // Count arrivals in the window. The first retained interval can start
+        // well before it, for example after the game resumes from a stall.
+        let observed = (now.duration_since(first_end) + first_interval).min(HUD_WINDOW);
+        let fps = self.intervals.len() as f64 / observed.as_secs_f64();
         let mut durations: Vec<_> = self
             .intervals
             .iter()
-            .map(|(_, interval)| *interval)
+            .filter_map(|(end, interval)| {
+                (now.duration_since(*end) + *interval <= HUD_WINDOW).then_some(*interval)
+            })
             .collect();
         if durations.is_empty() {
-            return (0.0, 0.0, 0.0);
+            return (fps, 0.0, 0.0);
         }
         durations.sort_unstable();
-        let elapsed: Duration = durations.iter().sum();
-        let age = self
-            .last_frame
-            .map_or(Duration::ZERO, |last| now.duration_since(last));
-        let fps = durations.len() as f64 / (elapsed + age).as_secs_f64();
         let percentile =
             |p: usize| durations[(durations.len() * p).div_ceil(100) - 1].as_secs_f64() * 1000.0;
         (fps, percentile(95), percentile(99))
@@ -298,6 +303,21 @@ mod tests {
             frames.stats(stalled + HUD_WINDOW + Duration::from_millis(1)),
             (0.0, 0.0, 0.0),
         );
+    }
+
+    #[test]
+    fn old_stall_does_not_dilute_recently_recovered_fps_or_percentiles() {
+        let start = Instant::now();
+        let mut frames = FrameWindow::default();
+        frames.push(start, PresentationPath::Direct);
+        for tick in 0..=180 {
+            frames.push(start + Duration::from_millis(30_000 + 25 * tick), PresentationPath::Direct);
+        }
+        // The first half-second of the five-second window is still a stall.
+        // The subsequent 4.5 seconds hold new frames at 40 FPS.
+        assert_eq!(frames.stats(start + Duration::from_millis(34_500)), (36.2, 25.0, 25.0));
+        frames.push(start + Duration::from_millis(34_525), PresentationPath::Direct);
+        assert_eq!(frames.stats(start + Duration::from_millis(35_000)).0, 36.2);
     }
 
     #[test]

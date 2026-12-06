@@ -470,7 +470,9 @@ pub(super) fn copy_es2_surface_to_layer(
                 dimensions,
                 texture,
                 trace: None,
-                guest_frame: 0,
+                // A completed copy carries the same guest identity whether it
+                // publishes immediately or waits for an asynchronous fence.
+                guest_frame: if dimensions == (960, 1440) { gameplay_frame } else { 0 },
             },
             fence,
         ))
@@ -485,9 +487,6 @@ pub(super) fn copy_es2_surface_to_layer(
             let guest_present = crate::window::DS_FRAME_COUNTER.load(Ordering::Relaxed);
             frame.trace = FrameTrace::begin(guest_present, now, fence.is_some());
             if let Some(fence) = fence {
-                if frame.dimensions == (960, 1440) {
-                    frame.guest_frame = gameplay_frame;
-                }
                 env.framework_state
                     .core_animation
                     .async_surfaces

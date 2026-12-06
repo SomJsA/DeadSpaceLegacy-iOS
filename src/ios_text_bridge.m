@@ -210,7 +210,7 @@ bool touchhle_ios_trial_hud_present(SDL_Window *window, double fps, double p95, 
         }
         NSString *metrics = p95 > 0.0
             ? [NSString stringWithFormat:@"FPS %.1f   P95 %.1f ms   P99 %.1f ms", fps, p95, p99]
-            : @"FPS ...   P95 ...   P99 ...";
+            : [NSString stringWithFormat:@"FPS %.1f   P95 …   P99 …", fps];
         bool chinese = touchhle_ios_text_is_chinese();
         NSProcessInfo *info = NSProcessInfo.processInfo;
         NSProcessInfoThermalState thermal = info.thermalState;
