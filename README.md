@@ -1,14 +1,15 @@
-# Dead Space Mobile iOS／iPadOS · HyperHLE No-JIT
+# Dead Space Mobile Compatibility Edition — iOS (AOT)
 
-这条路线基于 HyperHLE 的 Android 集成线，在 ARM64 宿主上使用 ARM 解释器运行原版游戏。**已收到捐赠的 Mac 和 iPhone SE（第 3 代），iOS 开发已恢复。感谢捐赠者。**
+死亡空间移动版 · 原版跨平台兼容版。iOS／iPadOS 0.85 公开测试版将原版 1.3.34 的 ARMv7／Thumb 游戏代码静态转译到 ARM64。启动器可显示实际帧率，编辑剧情存档，并导出存档和设置。
 
-- [iOS 0.4.2 错误百出的实验预发布](https://github.com/SomJsA/DeadSpaceLegacy-iOS-NoJIT/releases/tag/ios-v0.4.2-experimental) 提供未签名的宿主 IPA、校验值和已知问题。
-- 模拟器实测到第一章移动教程及触控视角响应。完整流程、可听音频、性能和 iOS／iPadOS 真机游玩仍待验证。
-- [iPhone SE（第 3 代）构建准备 / Build preparation](dev-docs/IOS-IPHONE-SE3-PREP.md) 记录通用宿主的构建入口和真机验收范围。
-- 此分支保留 Android 基线的后续诊断源码。与附件对应的构建输入见 [0.4.2 源码 tag](https://github.com/SomJsA/DeadSpaceLegacy-iOS-NoJIT/tree/ios-v0.4.2-experimental)。
-- [Dead Space Mobile Community](https://github.com/SomJsA/DeadSpaceMobile-Community) 汇总各平台源码与发布入口。
+- [0.85 公开测试版 · DATA IPA](https://github.com/SomJsA/DeadSpaceLegacy-iOS/releases/tag/ios-v0.85)
+- [提报问题 / Report an issue](https://github.com/SomJsA/DeadSpaceMobile-Community/issues/new/choose)
+- [AOT 构建工具 / AOT build tools](tools/ios-ci/guest_aot/README.md)
+- [0.4.2 历史实验版本 / 0.4.2 archive](https://github.com/SomJsA/DeadSpaceLegacy-iOS/releases/tag/ios-v0.4.2-experimental)
 
-This ARM64 host uses HyperHLE’s ARM interpreter and builds on the Android integration. **iOS development has resumed after we received a donated Mac and iPhone SE (3rd generation). Thank you to the donor.** See the 0.4.2 experimental release for the unsigned iPad host, simulator test results, and known issues. Physical iOS and iPadOS device testing is pending.
+The iOS/iPadOS 0.85 public beta uses static ARM64 translation for the original 1.3.34 game. The unsigned DATA package includes the game. See the release notes for sideloading, save backup, and crash reports.
+
+感谢为 iOS 开发捐赠 Mac 和 iPhone SE（第 3 代）的玩家。 Thank you to the donors who made iOS development and device testing possible.
 
 ---
 
