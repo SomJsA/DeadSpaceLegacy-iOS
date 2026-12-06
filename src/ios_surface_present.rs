@@ -183,6 +183,7 @@ static FBO_VERIFIED: AtomicBool = AtomicBool::new(false);
 static COPYBACK_VERIFIED: AtomicBool = AtomicBool::new(false);
 static ATTACHMENT_PROBED: AtomicBool = AtomicBool::new(false);
 static DIRECT_FRAME_ATTEMPTED: AtomicBool = AtomicBool::new(false);
+static DIRECT_REARM_AFTER: AtomicU64 = AtomicU64::new(1);
 const NO_DRAW_PROBE: u8 = 0;
 const DIRECT_DRAW_PROBE: u8 = 1;
 const STOCK_DRAW_PROBE: u8 = 2;
@@ -501,13 +502,11 @@ mod warm_burst_tests {
 fn warm_burst_frames() -> usize {
     static FRAMES: OnceLock<usize> = OnceLock::new();
     *FRAMES.get_or_init(|| {
-        // Normal Play uses the full verified direct burst without an opt-in
-        // environment variable. The old diagnostic override still wins.
         std::env::var("TOUCHHLE_IOS_SURFACE_WARM_BURST_FRAMES")
             .ok()
             .and_then(|value| value.parse().ok())
             .filter(|frames| (2..=3_600).contains(frames))
-            .unwrap_or(3_600)
+            .unwrap_or_else(|| if normal_direct() { usize::MAX } else { 1 })
     })
 }
 
@@ -518,13 +517,26 @@ fn trace_direct_step(step: usize) -> bool {
 fn live_direct_after_present() -> Option<u64> {
     static AFTER: OnceLock<Option<u64>> = OnceLock::new();
     *AFTER.get_or_init(|| {
-        // A normal Play run starts direct presentation after the first real
-        // present. This is not a frame-number trigger: the value is the current
-        // present generation, so pause/foreground and drawable changes re-arm.
         std::env::var("TOUCHHLE_IOS_SURFACE_LIVE_DIRECT_AFTER_PRESENT")
             .ok()
             .and_then(|value| value.parse().ok())
-            .or(Some(0))
+            .or_else(|| normal_direct().then_some(1))
+    })
+}
+
+fn normal_direct() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("TOUCHHLE_IOS_SURFACE_LIVE_DIRECT_AFTER_PRESENT").is_none()
+            && std::env::var_os("TOUCHHLE_IOS_STOCK_RB_DRAW_AFTER_PRESENT").is_none()
+            && std::env::var("TOUCHHLE_IOS_NORMAL_DIRECT").as_deref() != Ok("0")
+    })
+}
+
+pub(crate) fn allow_cpu_readback() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("TOUCHHLE_IOS_ALLOW_CPU_READBACK").as_deref() == Ok("1")
     })
 }
 
@@ -603,6 +615,22 @@ pub(crate) fn discard_warmed_direct_attachment(context: Option<u32>) {
             slot.take();
         }
     });
+}
+
+fn rearm_normal_direct(after: u64) {
+    if normal_direct() {
+        DIRECT_REARM_AFTER.store(after, Ordering::Relaxed);
+        ATTACHMENT_PROBED.store(false, Ordering::Relaxed);
+        DIRECT_FRAME_ATTEMPTED.store(false, Ordering::Relaxed);
+        VERIFIED_DIRECT_ATTACHMENT.with(|verified| verified.set(None));
+    }
+}
+
+pub(crate) fn direct_drawable_changed() {
+    if DRAW_PROBE.load(Ordering::Relaxed) == NO_DRAW_PROBE {
+        discard_warmed_direct_attachment(None);
+        rearm_normal_direct(1);
+    }
 }
 
 pub(crate) fn stock_draw_timing_requested(previous_present: u64) -> bool {
@@ -692,9 +720,7 @@ pub(crate) fn cancel_draw_probes_on_background() {
     // attachments when it returns. Never reset an in-flight frame here; the
     // normal present/restore path owns that lease.
     if DRAW_PROBE.load(Ordering::Relaxed) == NO_DRAW_PROBE {
-        ATTACHMENT_PROBED.store(false, Ordering::Relaxed);
-        DIRECT_FRAME_ATTEMPTED.store(false, Ordering::Relaxed);
-        VERIFIED_DIRECT_ATTACHMENT.with(|verified| verified.set(None));
+        rearm_normal_direct(1);
     }
 }
 
@@ -705,7 +731,9 @@ fn fbo_probes() -> (bool, bool) {
         // replace an attachment or fall back to its original renderbuffer.
         let live = live_direct_after_present();
         if let Some(after_present) = live {
-            log!("[IOSPerf] IOSurface live trial requested after_present={after_present} burst_frames={}", warm_burst_frames());
+            let max_frames = warm_burst_frames();
+            let budget = (max_frames != usize::MAX).then_some(max_frames);
+            log!("[IOSPerf] IOSurface direct requested after_present={after_present} frame_budget={budget:?}");
         }
         // Direct attachment verification is self-contained and does not need
         // the one-shot CPU copyback probe. Keep that probe diagnostic-only.
@@ -780,12 +808,13 @@ pub(crate) fn probe_fbo_renderability(dimensions: (i32, i32)) -> bool {
     gl_context_trusted()
 }
 
-pub(crate) fn direct_attachment_probe_pending() -> bool {
+pub(crate) fn direct_attachment_probe_pending(previous_present: u64) -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         live_direct_after_present().is_some()
-            || std::env::var("TOUCHHLE_IOS_SURFACE_DIRECT_ATTACHMENT_PROBE").as_deref() != Ok("0")
+            || std::env::var("TOUCHHLE_IOS_SURFACE_DIRECT_ATTACHMENT_PROBE").as_deref() == Ok("1")
     }) && !ATTACHMENT_PROBED.load(Ordering::Relaxed)
+        && (!normal_direct() || previous_present >= DIRECT_REARM_AFTER.load(Ordering::Relaxed))
         && gl_context_trusted()
         && async_foreground()
 }
@@ -848,8 +877,8 @@ fn prepare_burst_followups(key: DirectAttachmentKey, depth: u32) -> bool {
         burst.ready = ready;
     });
     log!(
-        "[IOSPerf] IOSurface warm burst prepared generation={} fbo={} color_rb={} depth_rb={} slots={frames}",
-        key.generation, key.framebuffer, key.color, depth,
+        "[IOSPerf] IOSurface warm burst prepared generation={} fbo={} color_rb={} depth_rb={} slots={}",
+        key.generation, key.framebuffer, key.color, depth, frames.min(3),
     );
     true
 }
@@ -932,7 +961,13 @@ fn direct_retry_ready(key: DirectAttachmentKey, previous_present: u64) -> bool {
 
 /// The caller has verified that the upcoming operation is the first full
 /// color clear. The attachment is always restored before returning to GL.
-pub(crate) fn probe_direct_attachment(context: u32, framebuffer: u32, color: u32, generation: u64) {
+pub(crate) fn probe_direct_attachment(
+    context: u32,
+    framebuffer: u32,
+    color: u32,
+    generation: u64,
+    previous_present: u64,
+) {
     if ATTACHMENT_PROBED.swap(true, Ordering::Relaxed) {
         return;
     }
@@ -951,6 +986,8 @@ pub(crate) fn probe_direct_attachment(context: u32, framebuffer: u32, color: u32
                 log!("[IOSPerf] IOSurface attachment probe slot retained generation={generation} fbo={framebuffer}");
                 prepare_burst_followups(key, proof.depth_renderbuffer);
             }
+        } else if gl_context_trusted() {
+            rearm_normal_direct(previous_present.saturating_add(120));
         }
         log!(
             "[IOSPerf] IOSurface direct attachment probe fbo={framebuffer} color_rb={color} \
@@ -1050,6 +1087,7 @@ pub(crate) fn begin_live_direct_frame(
 ) -> bool {
     if !live_direct_after_present().is_some_and(|minimum| previous_present >= minimum)
         || DRAW_PROBE.load(Ordering::Relaxed) != NO_DRAW_PROBE
+        || normal_direct() && previous_present < DIRECT_REARM_AFTER.load(Ordering::Relaxed)
     {
         return false;
     }
@@ -1087,6 +1125,7 @@ pub(crate) fn begin_live_direct_frame(
     };
     let Some(surface) = surface else {
         discard_warmed_direct_attachment(None);
+        rearm_normal_direct(previous_present.saturating_add(60));
         if reuse_probe_surface {
             log!("[IOSPerf] IOSurface live event=rejected reason=warmed-attachment-missing accepted=0 retired=0 aborted=0");
             return false;
@@ -1142,6 +1181,7 @@ pub(crate) fn begin_live_direct_frame(
         }
         _ => {
             discard_warmed_direct_attachment(None);
+            rearm_normal_direct(previous_present.saturating_add(60));
             log!("[IOSPerf] IOSurface live event=rejected status={status:#x} accepted=0 retired=0 aborted=0");
             false
         }
@@ -1689,6 +1729,7 @@ pub(crate) fn consume_sealed_clear(
             }
             *active = None;
             DRAW_PROBE.store(NO_DRAW_PROBE, Ordering::Relaxed);
+            rearm_normal_direct(previous_present.saturating_add(30));
         }
         status
     });
@@ -1728,7 +1769,12 @@ fn finish_live_direct_frame(reason: &str, present_owner: Option<u32>) -> bool {
         let draws = frame.draws;
         match status {
             1 => {
-                schedule_direct_retry(frame, reason, started);
+                if normal_direct() {
+                    discard_warmed_direct_attachment(None);
+                    rearm_normal_direct(frame.previous_present.saturating_add(60));
+                } else {
+                    schedule_direct_retry(frame, reason, started);
+                }
                 if frame.sealed {
                     log!(
                         "[IOSPerf] IOSurface publish event=legacy-exit reason={reason} accepted=1 \

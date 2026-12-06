@@ -269,6 +269,7 @@ mod ios {
         {
             return;
         }
+        crate::ios_surface_present::direct_drawable_changed();
         ACTIVE.with(|active| {
             let mut state = active.borrow_mut();
             state.reset(context.to_bits(), drawable.to_bits(), rb, alias);
@@ -508,12 +509,13 @@ mod ios {
                 {
                     stock = Some((stock_draw_target(state, fbo), previous_present));
                 } else {
-                    if crate::ios_surface_present::direct_attachment_probe_pending() {
+                    if crate::ios_surface_present::direct_attachment_probe_pending(previous_present) {
                         crate::ios_surface_present::probe_direct_attachment(
                             state.context,
                             fbo,
                             state.drawable_rb,
                             state.generation,
+                            previous_present,
                         );
                     }
                     consumed = crate::ios_surface_present::begin_live_direct_frame(

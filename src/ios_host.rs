@@ -119,8 +119,16 @@ unsafe extern "C" fn run_core(_: i32, _: *mut *mut c_char) -> i32 {
             args.push("--scale-hack=3".to_owned());
             // Keep the presentation viewport independent of the renderbuffer size.
             std::env::set_var("TOUCHHLE_DS_PRESENT_SCALE", "1");
-            if std::env::var_os("TOUCHHLE_IOS_PRESENT_DRIVEN_COMPOSITE").is_none() {
-                std::env::set_var("TOUCHHLE_IOS_PRESENT_DRIVEN_COMPOSITE", "1");
+            for key in [
+                "TOUCHHLE_IOS_PRESENT_DRIVEN_COMPOSITE",
+                "TOUCHHLE_IOS_DRAWABLE_TOPOLOGY",
+                "TOUCHHLE_IOS_SURFACE_PRESENT",
+                "TOUCHHLE_IOS_SURFACE_LIVE_DEFER_UNFORCED",
+                "TOUCHHLE_IOS_SURFACE_DIRECT_RETRY",
+            ] {
+                if std::env::var_os(key).is_none() {
+                    std::env::set_var(key, "1");
+                }
             }
             if std::env::var("TOUCHHLE_IOS_TEST_FAST_PRESENT").as_deref() == Ok("1") {
                 args.push("--fast-present".to_owned());

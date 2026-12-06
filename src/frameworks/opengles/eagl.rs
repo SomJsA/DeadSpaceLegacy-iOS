@@ -1396,10 +1396,10 @@ pub const CLASSES: ClassExports = objc_classes! {
         }
 
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
-        let gameplay_frame = if crate::ios_gameplay_swaps::enabled()
-            && env.bundle.bundle_identifier() == "com.ea.deadspace.bv"
-            && env.bundle.bundle_version() == "1.3.34"
-        {
+        let original_game = env.bundle.bundle_identifier() == "com.ea.deadspace.bv"
+            && env.bundle.bundle_version() == "1.3.34";
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        let gameplay_frame = if original_game && crate::ios_gameplay_swaps::enabled() {
             _guest_frame
         } else {
             0
@@ -1427,10 +1427,10 @@ pub const CLASSES: ClassExports = objc_classes! {
         #[cfg(not(all(target_os = "ios", feature = "ios-perf-3x")))]
         let copied_to_layer = false;
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        let allow_cpu_readback = !original_game || crate::ios_surface_present::allow_cpu_readback();
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
         {
-            let cpu_readback = !live_published
-                && !copied_to_layer
-                && std::env::var("TOUCHHLE_IOS_ALLOW_CPU_READBACK").as_deref() == Ok("1");
+            let cpu_readback = !copied_to_layer && allow_cpu_readback;
             crate::ios_surface_present::note_presentation_path(
                 _guest_frame,
                 live_published,
@@ -1440,7 +1440,8 @@ pub const CLASSES: ClassExports = objc_classes! {
             );
         }
         if !copied_to_layer {
-            if std::env::var("TOUCHHLE_IOS_ALLOW_CPU_READBACK").as_deref() != Ok("1") {
+            #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+            if !allow_cpu_readback {
                 log_once!(
                     "[IOSPerf] presentation refused: direct publish and GPU copy unavailable; \
                      CPU readback is disabled"
