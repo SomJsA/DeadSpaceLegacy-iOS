@@ -103,6 +103,22 @@ class HostSettingsTest(unittest.TestCase):
                 self.assertFalse(list(out.glob('*.ipa')))
 
 
+    def test_strict_data_host_enables_trial_output_and_hud_support(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            settings = root / 'tools/ios-ci' / SETTINGS_PLIST
+            settings.parent.mkdir(parents=True)
+            settings.write_bytes((IOS_CI / SETTINGS_PLIST).read_bytes())
+            binary = root / 'test-host'
+            binary.write_bytes(b'test fixture')
+            (root / 'touchHLE_default_options.txt').write_bytes(b'')
+            with patch('package_host.inspect_macho', return_value={'architectures': ['arm64']}):
+                app = package(root, binary, device_family='universal', performance=True,
+                              performance_scale=3, strict_aot={})
+            metadata = plistlib.loads((app / 'Info.plist').read_bytes())
+            self.assertTrue(metadata['DSHostTrialHUD'])
+
+
 class WorkflowDispatchTest(unittest.TestCase):
     def test_manual_apple_job_passes_the_device_family_and_keeps_its_outputs(self):
         workflow = json.loads((IOS_CI.parents[1] / '.github/workflows/ios-host.yml').read_bytes())

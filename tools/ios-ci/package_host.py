@@ -143,6 +143,7 @@ def package(root, binary, simulator=False, *, device_family='ipad', performance=
             raise ValueError('Strict AOT packaging requires the 3× device host')
         info['CFBundleDisplayName'] = 'DSL Strict AOT 3×'
         info['DSLStrictAOT'] = True
+        info['DSHostTrialHUD'] = True
         out = out / 'strict-aot'
         ipa_name = ipa_name.replace('DS-NoJIT-', 'DS-AOT-', 1)
     kind = 'simulator' if simulator else 'device'
