@@ -1073,7 +1073,8 @@ static bool restore_direct_color(GLuint color, GLuint depth, EAGLContext *contex
 uint32_t touchhle_ios_surface_direct_frame_begin(void *ptr, GLuint framebuffer, GLuint color,
                                                  GLsizei width, GLsizei height, uint64_t generation,
                                                  uint64_t frame, GLbitfield clear_mask,
-                                                 bool require_prepared_texture) {
+                                                 bool require_prepared_texture,
+                                                 bool completed_consumer) {
     if (!touchhle_ios_surface_async_foreground())
         return PROBE_WRONG_SOURCE_CONTEXT;
     if (gl_context_untrusted)
@@ -1088,12 +1089,19 @@ uint32_t touchhle_ios_surface_direct_frame_begin(void *ptr, GLuint framebuffer, 
         !full_color_clear_mask(clear_mask))
         return PROBE_WRONG_SOURCE_CONTEXT;
     PresentSurface *surface = ptr;
-    // This first version accepts only an unpublished slot. No GLES1 timer
-    // can still be sampling from it when the producer takes ownership.
-    if (!surface || surface->direct_exclusive || surface->direct_readable || surface->consumer.texture ||
+    // The normal entry accepts an unpublished slot. The rollover path may
+    // also pass a retired slot whose GLES1 commands have already finished.
+    if (!surface ||
         CVPixelBufferGetWidth(surface->pixels) != (size_t)width ||
         CVPixelBufferGetHeight(surface->pixels) != (size_t)height)
         return PROBE_TEXTURE;
+    if (completed_consumer) {
+        if (!require_prepared_texture || !surface->direct_exclusive ||
+            !surface->direct_readable || !surface->consumer.texture)
+            return PROBE_TEXTURE;
+    } else if (surface->direct_exclusive || surface->direct_readable || surface->consumer.texture) {
+        return PROBE_TEXTURE;
+    }
 
     PreparedAttachment prepared = surface->prepared_attachment;
     if (require_prepared_texture) {
@@ -1126,7 +1134,8 @@ uint32_t touchhle_ios_surface_direct_frame_begin(void *ptr, GLuint framebuffer, 
         return PROBE_CONTEXT;
 
     int32_t texture_status = 0;
-    GLuint texture = touchhle_ios_surface_texture(surface, true, &texture_status);
+    GLuint texture = completed_consumer ? CVOpenGLESTextureGetName(surface->producer.texture)
+        : touchhle_ios_surface_texture(surface, true, &texture_status);
     if (!direct_bindings_match(producer, window, before)) {
         [restorer release];
         return direct_fail_closed();
@@ -1330,6 +1339,65 @@ uint32_t touchhle_ios_surface_direct_frame_clear_sealed(uint64_t generation, uin
         return direct_fail_closed();
     glClear(clear_mask);
     direct_frame_release(active);
+    return PROBE_OK;
+}
+
+uint32_t touchhle_ios_surface_direct_frame_roll(void *next, uint64_t generation,
+                                                uint64_t frame, uint64_t next_frame,
+                                                GLbitfield clear_mask, bool recycle,
+                                                uint64_t *consumer_finish_us) {
+    *consumer_finish_us = UINT64_MAX;
+    DirectFrame *active = NULL;
+    uint32_t result = direct_frame_lookup(generation, frame, &active);
+    if (result != PROBE_OK)
+        return result;
+    if (!active->sealed || frame == UINT64_MAX || next_frame != frame + 1 ||
+        !full_color_clear_mask(clear_mask) || !full_color_clear_state())
+        return PROBE_DEPTH;
+    DrawableBindings before;
+    GLenum fbo_status;
+    if (!direct_frame_layout(active, &before, &fbo_status))
+        return direct_fail_closed();
+
+    if (recycle) {
+        PresentSurface *surface = next;
+        if (!surface || direct_frame_owns_surface(active, surface) ||
+            !surface->direct_readable || !surface->direct_exclusive ||
+            !surface->consumer.texture || !surface->consumer.context ||
+            surface->consumer.context != active->consumer ||
+            surface->producer.context != active->producer || !surface->producer.texture ||
+            surface->prepared_attachment.window)
+            return PROBE_TEXTURE;
+        // Rust has proved the pool is the only remaining owner before
+        // lending this slot. Complete the earlier GLES1 reads in their owning
+        // context before the same image becomes a GLES2 attachment again.
+        struct timespec started, ended;
+        bool clock_started = clock_gettime(CLOCK_MONOTONIC, &started) == 0;
+        bool finished = touchhle_ios_surface_finish_previous_consumer(surface);
+        if (clock_started && clock_gettime(CLOCK_MONOTONIC, &ended) == 0)
+            *consumer_finish_us = monotonic_elapsed_us(&started, &ended);
+        if (!direct_bindings_match(active->producer, active->window, before))
+            return direct_fail_closed();
+        if (!finished)
+            return PROBE_CONTEXT;
+        surface->prepared_attachment = (PreparedAttachment){
+            .window = active->window, .framebuffer = active->framebuffer,
+            .color = active->color, .depth = active->depth,
+        };
+    }
+
+    // The original color attachment is present but stale. Keep the old
+    // lease until begin has installed the fresh attachment and consumed the
+    // single guest clear. Its recoverable rejects leave the original bound.
+    DirectFrame old = *active;
+    *active = (DirectFrame){0};
+    result = touchhle_ios_surface_direct_frame_begin(next, old.framebuffer, old.color,
+        old.width, old.height, generation, next_frame, clear_mask, true, recycle);
+    if (result != PROBE_OK) {
+        *active = old;
+        return result;
+    }
+    direct_frame_release(&old);
     return PROBE_OK;
 }
 

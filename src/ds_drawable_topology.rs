@@ -489,18 +489,19 @@ mod ios {
                 }
             }
             if let Some(fbo) = state.direct_attachment_target() {
+                let previous_present =
+                    crate::window::DS_FRAME_COUNTER.load(std::sync::atomic::Ordering::Relaxed);
                 if crate::ios_surface_present::consume_sealed_clear(
                     state.context,
                     fbo,
                     state.generation,
+                    previous_present,
                     mask,
                 ) {
                     consumed = true;
                     state.note_color(state.clear_op());
                     return;
                 }
-                let previous_present =
-                    crate::window::DS_FRAME_COUNTER.load(std::sync::atomic::Ordering::Relaxed);
                 if state.stock_draw_timing
                     && mask & !CLEAR_BUFFER_BITS == 0
                     && crate::ios_surface_present::stock_draw_timing_requested(previous_present)

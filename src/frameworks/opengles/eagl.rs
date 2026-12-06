@@ -1406,7 +1406,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         };
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
         let live_published = wait_for_live_publish
-            && ios_gpu_present::publish_live_sealed_surface(env, this, drawable, renderbuffer);
+            && ios_gpu_present::publish_live_sealed_surface(env, this, drawable, renderbuffer, _guest_frame);
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
         let copied_to_layer = {
             if live_published {
@@ -1426,7 +1426,28 @@ pub const CLASSES: ClassExports = objc_classes! {
         };
         #[cfg(not(all(target_os = "ios", feature = "ios-perf-3x")))]
         let copied_to_layer = false;
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        {
+            let cpu_readback = !live_published
+                && !copied_to_layer
+                && std::env::var("TOUCHHLE_IOS_ALLOW_CPU_READBACK").as_deref() == Ok("1");
+            crate::ios_surface_present::note_presentation_path(
+                _guest_frame,
+                live_published,
+                copied_to_layer && !live_published,
+                cpu_readback,
+                !live_published && !copied_to_layer && !cpu_readback,
+            );
+        }
         if !copied_to_layer {
+            if std::env::var("TOUCHHLE_IOS_ALLOW_CPU_READBACK").as_deref() != Ok("1") {
+                log_once!(
+                    "[IOSPerf] presentation refused: direct publish and GPU copy unavailable; \
+                     CPU readback is disabled"
+                );
+                finish_present_pacing(env, present_deadline);
+                return false;
+            }
             // The very slow and inefficient path: not only does glReadPixels()
             // block the thread until rendering finishes, but the result has to be
             // copied back to system RAM, and then will have to be copied to VRAM
@@ -1832,7 +1853,10 @@ unsafe fn present_renderbuffer_es2(
     gles.ActiveTexture(gles2::TEXTURE0);
     gles.BindTexture(gles2::TEXTURE_2D, present_objects.texture);
     gles.BindBuffer(gles2::ARRAY_BUFFER, present_objects.quad_vbo);
-    gles.BindFramebuffer(gles2::FRAMEBUFFER, crate::window::host_default_framebuffer());
+    gles.BindFramebuffer(
+        gles2::FRAMEBUFFER,
+        crate::window::host_default_framebuffer(),
+    );
 
     // Configure the destination viewport (the window) and clear.
     gles.Viewport(
@@ -2669,11 +2693,11 @@ unsafe fn present_renderbuffer(env: &mut Environment, renderbuffer: GLuint, this
     // These draws/copies/samples execute in the same GL context. The driver
     // orders their dependencies; a global CPU wait needlessly drains the GPU
     // queue before every copy. Preserve the CPU path and diagnostic rollback.
-    let skip_present_finish = std::env::var("TOUCHHLE_DS_SKIP_READBACK_FINISH")
-        .as_deref() == Ok("1");
-    let force_gpu_finish = std::env::var("TOUCHHLE_DS_PRESENT_COPY_FINISH")
-        .as_deref() == Ok("1");
-    let present_finish = present_buffer::needs_finish(gpu_present_copy, skip_present_finish, force_gpu_finish);
+    let skip_present_finish =
+        std::env::var("TOUCHHLE_DS_SKIP_READBACK_FINISH").as_deref() == Ok("1");
+    let force_gpu_finish = std::env::var("TOUCHHLE_DS_PRESENT_COPY_FINISH").as_deref() == Ok("1");
+    let present_finish =
+        present_buffer::needs_finish(gpu_present_copy, skip_present_finish, force_gpu_finish);
     if present_finish {
         gles.Finish();
     } else if gpu_present_copy {
@@ -2747,8 +2771,15 @@ unsafe fn present_renderbuffer(env: &mut Environment, renderbuffer: GLuint, this
             }
             if storage_valid {
                 gles.TexSubImage2D(
-                    gles11::TEXTURE_2D, 0, 0, 0, width, height,
-                    gles11::RGBA, gles11::UNSIGNED_BYTE, pixels.as_ptr().cast(),
+                    gles11::TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    width,
+                    height,
+                    gles11::RGBA,
+                    gles11::UNSIGNED_BYTE,
+                    pixels.as_ptr().cast(),
                 );
             } else {
                 gles.TexImage2D(
@@ -2986,11 +3017,17 @@ unsafe fn present_renderbuffer(env: &mut Environment, renderbuffer: GLuint, this
     // this function. In the fallback path, deleting the throwaway FBO
     // also implicitly unbinds it, leaving FRAMEBUFFER_BINDING == 0.
     if used_app_fbo || gpu_present_copy {
-        gles.BindFramebufferOES(gles11::FRAMEBUFFER_OES, crate::window::host_default_framebuffer());
+        gles.BindFramebufferOES(
+            gles11::FRAMEBUFFER_OES,
+            crate::window::host_default_framebuffer(),
+        );
     } else {
         gles.DeleteFramebuffersOES(1, &src_framebuffer);
         #[cfg(target_os = "ios")]
-        gles.BindFramebufferOES(gles11::FRAMEBUFFER_OES, crate::window::host_default_framebuffer());
+        gles.BindFramebufferOES(
+            gles11::FRAMEBUFFER_OES,
+            crate::window::host_default_framebuffer(),
+        );
     }
     {
         static SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -3294,7 +3331,14 @@ unsafe fn present_renderbuffer(env: &mut Environment, renderbuffer: GLuint, this
             Some((width as u32, height as u32)),
         );
     }
-    crate::gles::ds_color_probe::capture(gles, "window", viewport.0 as i32, viewport.1 as i32, viewport.2 as i32, viewport.3 as i32);
+    crate::gles::ds_color_probe::capture(
+        gles,
+        "window",
+        viewport.0 as i32,
+        viewport.1 as i32,
+        viewport.2 as i32,
+        viewport.3 as i32,
+    );
     // DIAGNOSTIC: read the window back-buffer's centre pixel to check whether
     // the present quad actually produced visible content.
     if trace_gl_errors {

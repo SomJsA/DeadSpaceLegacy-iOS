@@ -236,14 +236,13 @@ pub(super) fn publish_live_sealed_surface(
     context: id,
     drawable: id,
     renderbuffer: GLuint,
+    guest_frame: u64,
 ) -> bool {
-    use crate::ios_surface_present::{
-        complete_live_direct_composition, seal_live_direct_frame,
-    };
+    use crate::ios_surface_present::{complete_live_direct_composition, seal_live_direct_frame};
     if async_producer_enabled() || surface_for_present(env, drawable).is_err() {
         return false;
     }
-    let Some(sealed) = seal_live_direct_frame(context.to_bits(), renderbuffer) else {
+    let Some(sealed) = seal_live_direct_frame(context.to_bits(), renderbuffer, guest_frame) else {
         return false;
     };
     let texture = {

@@ -18,8 +18,8 @@ mod submission;
 use submission::{DrawnSurface, Submission};
 #[path = "ios_live_draw_timing.rs"]
 mod draw_timing;
-use draw_timing::{ContextCheck, DrawCall, DrawTiming, StockDrawFrame, Summary};
 pub(crate) use draw_timing::StockDrawTarget;
+use draw_timing::{ContextCheck, DrawCall, DrawTiming, StockDrawFrame, Summary};
 
 extern "C" {
     fn touchhle_ios_surface_create(width: u32, height: u32) -> *mut c_void;
@@ -75,6 +75,7 @@ extern "C" {
         frame: u64,
         clear_mask: u32,
         require_prepared_texture: bool,
+        completed_consumer: bool,
     ) -> u32;
     fn touchhle_ios_surface_direct_frame_finish(
         generation: u64,
@@ -102,6 +103,15 @@ extern "C" {
         generation: u64,
         frame: u64,
         mask: u32,
+    ) -> u32;
+    fn touchhle_ios_surface_direct_frame_roll(
+        next: *mut c_void,
+        generation: u64,
+        frame: u64,
+        next_frame: u64,
+        mask: u32,
+        recycle: bool,
+        consumer_finish_us: *mut u64,
     ) -> u32;
 }
 
@@ -171,7 +181,7 @@ pub(crate) fn gl_context_trusted() -> bool {
 static FBO_PROBED: Once = Once::new();
 static FBO_VERIFIED: AtomicBool = AtomicBool::new(false);
 static COPYBACK_VERIFIED: AtomicBool = AtomicBool::new(false);
-static ATTACHMENT_PROBED: Once = Once::new();
+static ATTACHMENT_PROBED: AtomicBool = AtomicBool::new(false);
 static DIRECT_FRAME_ATTEMPTED: AtomicBool = AtomicBool::new(false);
 const NO_DRAW_PROBE: u8 = 0;
 const DIRECT_DRAW_PROBE: u8 = 1;
@@ -189,6 +199,8 @@ struct LiveDirectFrame {
     color: u32,
     generation: u64,
     previous_present: u64,
+    burst_step: usize,
+    submitted_guest_frame: u64,
     draws: u64,
     accepted_at: Instant,
     sealed: bool,
@@ -196,6 +208,25 @@ struct LiveDirectFrame {
     publication: Submission,
     compositor_defer_until: Option<Instant>,
     draw_timing: Option<DrawTiming>,
+    phase_timing: Option<DirectPhaseTiming>,
+}
+
+struct DirectPhaseTiming {
+    prepare: Duration,
+    accepted_cpu: Option<Duration>,
+    seal_start: Option<Instant>,
+    seal_start_cpu: Option<Duration>,
+    seal_end: Option<Instant>,
+    swap_start: Option<Instant>,
+    swap_end: Option<Instant>,
+}
+
+fn sample_direct_phases(step: usize) -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    step != 0
+        && trace_direct_step(step)
+        && *ENABLED
+            .get_or_init(|| std::env::var("TOUCHHLE_IOS_DIRECT_PHASE_TIMING").as_deref() == Ok("1"))
 }
 
 impl LiveDirectFrame {
@@ -203,7 +234,9 @@ impl LiveDirectFrame {
         if !LIVE_DRAW_TIMING.swap(false, Ordering::Relaxed) {
             return;
         }
-        let Some(timing) = &self.draw_timing else { return };
+        let Some(timing) = &self.draw_timing else {
+            return;
+        };
         log_native_draw_timing(
             "IOSurface live",
             reason,
@@ -211,6 +244,34 @@ impl LiveDirectFrame {
             (self.generation, self.previous_present),
             self.draws,
             timing.summary(self.accepted_at, until),
+        );
+    }
+
+    fn report_phase_timing(&self, restore_end: Instant) {
+        let Some(timing) = &self.phase_timing else {
+            return;
+        };
+        let (Some(seal_start), Some(seal_end), Some(swap_start), Some(swap_end)) = (
+            timing.seal_start,
+            timing.seal_end,
+            timing.swap_start,
+            timing.swap_end,
+        ) else {
+            return;
+        };
+        let render_thread_cpu_us = timing
+            .seal_start_cpu
+            .zip(timing.accepted_cpu)
+            .and_then(|(end, start)| end.checked_sub(start))
+            .map(|elapsed| elapsed.as_micros());
+        log!(
+            "[IOSPerf] IOSurface direct phases generation={} guest_frame={} slot={} \
+             prepare_wall_us={} accepted_to_seal_wall_us={} accepted_to_seal_thread_cpu_us={render_thread_cpu_us:?} \
+             seal_wall_us={} seal_end_to_swap_wall_us={} host_swap_wall_us={} swap_to_restore_wall_us={}",
+            self.generation, self.submitted_guest_frame, self.burst_step,
+            timing.prepare.as_micros(), (seal_start - self.accepted_at).as_micros(),
+            (seal_end - seal_start).as_micros(), (swap_start - seal_end).as_micros(),
+            (swap_end - swap_start).as_micros(), (restore_end - swap_end).as_micros(),
         );
     }
 }
@@ -273,27 +334,206 @@ struct DirectAttachmentKey {
     generation: u64,
 }
 
+#[derive(Clone, Copy)]
+struct DirectRetry {
+    key: DirectAttachmentKey,
+    arm_at: u64,
+    warmed: bool,
+}
+
 thread_local! {
     static LIVE_DIRECT_FRAME: RefCell<Option<LiveDirectFrame>> = const { RefCell::new(None) };
     static STOCK_DRAW_FRAME: RefCell<Option<StockDrawFrame>> = const { RefCell::new(None) };
     static VERIFIED_DIRECT_ATTACHMENT: Cell<Option<DirectAttachmentKey>> = const { Cell::new(None) };
     static WARMED_DIRECT_ATTACHMENT: RefCell<Option<(DirectAttachmentKey, Rc<Surface>)>> =
         const { RefCell::new(None) };
+    static WARM_BURST: RefCell<WarmBurst<Rc<Surface>>> =
+        const { RefCell::new(WarmBurst::new()) };
+    static DIRECT_RETRY: Cell<Option<DirectRetry>> = const { Cell::new(None) };
+    static DIRECT_RETRY_USED: Cell<bool> = const { Cell::new(false) };
+    // Keep the original pool alive independently of the new pool. A UIKit
+    // redraw may have pending GPU reads even after a successful copyback.
+    static RETIRED_DIRECT_SLOTS: RefCell<[Option<Rc<Surface>>; 3]> =
+        const { RefCell::new([None, None, None]) };
+}
+
+// The pool pins its slots so a fallback cannot free an image with GPU work
+// pending. Reuse also requires that the layer has released its reference and
+// that the native bridge has finished the previous GLES1 reader.
+struct WarmBurst<S> {
+    key: Option<DirectAttachmentKey>,
+    ready: [Option<S>; 2],
+    pinned: [Option<S>; 3],
+}
+
+impl<S> WarmBurst<S> {
+    const fn new() -> Self {
+        Self {
+            key: None,
+            ready: [None, None],
+            pinned: [None, None, None],
+        }
+    }
+
+    fn first_step(&self, key: DirectAttachmentKey) -> usize {
+        usize::from(self.key == Some(key) && self.ready[0].is_some())
+    }
+
+    fn take_next(
+        &mut self,
+        key: DirectAttachmentKey,
+        step: usize,
+        previous: u64,
+        next: u64,
+    ) -> Option<S> {
+        if self.key != Some(key) || previous.checked_add(1) != Some(next) {
+            self.disarm(None);
+            return None;
+        }
+        self.ready
+            .get_mut(step.checked_sub(1)?)
+            .and_then(Option::take)
+    }
+
+    fn disarm(&mut self, context: Option<u32>) {
+        if self
+            .key
+            .is_some_and(|key| context.is_none_or(|context| key.context == context))
+        {
+            self.key = None;
+            self.ready = [None, None];
+        }
+    }
+}
+
+impl<S> WarmBurst<Rc<S>> {
+    fn take_recycled(
+        &self,
+        key: DirectAttachmentKey,
+        next_step: usize,
+        previous: u64,
+        next: u64,
+    ) -> Option<Rc<S>> {
+        if next_step <= self.pinned.len()
+            || self.key != Some(key)
+            || previous.checked_add(1) != Some(next)
+        {
+            return None;
+        }
+        let slot = self.pinned[(next_step - 1) % self.pinned.len()].as_ref()?;
+        (Rc::strong_count(slot) == 1).then(|| slot.clone())
+    }
+}
+
+#[cfg(test)]
+mod warm_burst_tests {
+    use super::*;
+
+    const KEY: DirectAttachmentKey = DirectAttachmentKey {
+        context: 1,
+        framebuffer: 3,
+        color: 3,
+        generation: 9,
+    };
+
+    #[test]
+    fn only_three_distinct_slots_can_be_used() {
+        let mut burst = WarmBurst::new();
+        burst.key = Some(KEY);
+        burst.ready = [Some(2), Some(3)];
+        assert_eq!(burst.first_step(KEY), 1);
+        burst.pinned[0] = Some(1);
+        assert_eq!(burst.take_next(KEY, 1, 6346, 6347), Some(2));
+        assert_eq!(burst.take_next(KEY, 1, 6346, 6347), None);
+        assert_eq!(burst.take_next(KEY, 2, 6347, 6348), Some(3));
+        assert_eq!(burst.take_next(KEY, 3, 6348, 6349), None);
+    }
+
+    #[test]
+    fn rejected_sequence_or_new_generation_disarms_without_releasing_pins() {
+        for (key, next) in [
+            (KEY, 6350),
+            (
+                DirectAttachmentKey {
+                    generation: 10,
+                    ..KEY
+                },
+                6347,
+            ),
+        ] {
+            let mut burst = WarmBurst::new();
+            burst.key = Some(KEY);
+            burst.ready = [Some(2), Some(3)];
+            burst.pinned[0] = Some(1);
+            assert_eq!(burst.take_next(key, 1, 6346, next), None);
+            assert_eq!(burst.first_step(KEY), 0);
+            assert_eq!(burst.take_next(KEY, 1, 6346, 6347), None);
+            assert_eq!(burst.pinned[0], Some(1));
+        }
+    }
+
+    #[test]
+    fn reuse_waits_until_the_layer_releases_its_reference() {
+        let mut burst = WarmBurst::new();
+        burst.key = Some(KEY);
+        let layer = Rc::new(1);
+        burst.pinned[0] = Some(layer.clone());
+        burst.pinned[1] = Some(Rc::new(2));
+        assert!(burst.take_recycled(KEY, 4, 6348, 6349).is_none());
+        drop(layer);
+        assert_eq!(*burst.take_recycled(KEY, 4, 6348, 6349).unwrap(), 1);
+        assert_eq!(*burst.take_recycled(KEY, 5, 6349, 6350).unwrap(), 2);
+        assert!(burst.take_recycled(KEY, 4, 6348, 6350).is_none());
+        assert!(burst
+            .take_recycled(
+                DirectAttachmentKey {
+                    generation: 10,
+                    ..KEY
+                },
+                4,
+                6348,
+                6349
+            )
+            .is_none());
+    }
+}
+
+fn warm_burst_frames() -> usize {
+    static FRAMES: OnceLock<usize> = OnceLock::new();
+    *FRAMES.get_or_init(|| {
+        // Normal Play uses the full verified direct burst without an opt-in
+        // environment variable. The old diagnostic override still wins.
+        std::env::var("TOUCHHLE_IOS_SURFACE_WARM_BURST_FRAMES")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .filter(|frames| (2..=3_600).contains(frames))
+            .unwrap_or(3_600)
+    })
+}
+
+fn trace_direct_step(step: usize) -> bool {
+    step <= 4 || step % 30 == 0 || step == warm_burst_frames()
 }
 
 fn live_direct_after_present() -> Option<u64> {
     static AFTER: OnceLock<Option<u64>> = OnceLock::new();
     *AFTER.get_or_init(|| {
+        // A normal Play run starts direct presentation after the first real
+        // present. This is not a frame-number trigger: the value is the current
+        // present generation, so pause/foreground and drawable changes re-arm.
         std::env::var("TOUCHHLE_IOS_SURFACE_LIVE_DIRECT_AFTER_PRESENT")
             .ok()
             .and_then(|value| value.parse().ok())
+            .or(Some(0))
     })
 }
 
 fn reuse_direct_attachment_probe_surface() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var("TOUCHHLE_IOS_SURFACE_REUSE_ATTACHMENT_PROBE").as_deref() == Ok("1")
+        // Warm attachments are the normal path. Explicit =0 keeps the old
+        // allocation-per-burst diagnostic available.
+        std::env::var("TOUCHHLE_IOS_SURFACE_REUSE_ATTACHMENT_PROBE").as_deref() != Ok("0")
             && live_direct_after_present().is_some()
     })
 }
@@ -307,7 +547,53 @@ fn take_warmed_attachment<T>(
         .map(|(_, surface)| surface)
 }
 
+static PRESENT_DIRECT: AtomicU64 = AtomicU64::new(0);
+static PRESENT_GPU_COPY: AtomicU64 = AtomicU64::new(0);
+static PRESENT_CPU_READBACK: AtomicU64 = AtomicU64::new(0);
+static PRESENT_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// Low-frequency, same-process presentation provenance. This is deliberately
+/// separate from per-frame IOSurface events so long runs can be audited without
+/// grepping a multi-hundred-megabyte host log.
+pub(crate) fn note_presentation_path(
+    frame: u64,
+    direct: bool,
+    gpu_copy: bool,
+    cpu_readback: bool,
+    refused: bool,
+) {
+    if direct {
+        PRESENT_DIRECT.fetch_add(1, Ordering::Relaxed);
+    } else if gpu_copy {
+        PRESENT_GPU_COPY.fetch_add(1, Ordering::Relaxed);
+    } else if cpu_readback {
+        PRESENT_CPU_READBACK.fetch_add(1, Ordering::Relaxed);
+    } else if refused {
+        PRESENT_REFUSED.fetch_add(1, Ordering::Relaxed);
+    }
+    if frame > 0 && frame % 120 == 0 {
+        log!(
+            "[IOSPerf] presentation stats frame={frame} pid={} direct={} gpu_copy={} \
+             cpu_readback={} refused={}",
+            std::process::id(),
+            PRESENT_DIRECT.load(Ordering::Relaxed),
+            PRESENT_GPU_COPY.load(Ordering::Relaxed),
+            PRESENT_CPU_READBACK.load(Ordering::Relaxed),
+            PRESENT_REFUSED.load(Ordering::Relaxed),
+        );
+    }
+}
+
 pub(crate) fn discard_warmed_direct_attachment(context: Option<u32>) {
+    DIRECT_RETRY.with(|retry| {
+        if retry
+            .get()
+            .is_some_and(|plan| context.is_none_or(|id| plan.key.context == id))
+        {
+            retry.set(None);
+        }
+    });
+    WARM_BURST.with(|burst| burst.borrow_mut().disarm(context));
     WARMED_DIRECT_ATTACHMENT.with(|slot| {
         let matches = slot
             .borrow()
@@ -350,7 +636,11 @@ pub(crate) fn begin_stock_draw_timing(target: StockDrawTarget, previous_present:
         return;
     }
     STOCK_DRAW_FRAME.with(|active| {
-        *active.borrow_mut() = Some(StockDrawFrame::new(target, previous_present, Instant::now()));
+        *active.borrow_mut() = Some(StockDrawFrame::new(
+            target,
+            previous_present,
+            Instant::now(),
+        ));
     });
     DRAW_PROBE.store(STOCK_DRAW_PROBE, Ordering::Relaxed);
     LIVE_DRAW_TIMING.store(true, Ordering::Relaxed);
@@ -372,9 +662,10 @@ fn finish_stock_draw_timing(reason: &str, present: bool) {
         u32::from(present),
         (frame.target.generation, frame.previous_present),
         frame.draws,
-        frame
-            .timing
-            .summary(frame.started, frame.present_entry.unwrap_or_else(Instant::now)),
+        frame.timing.summary(
+            frame.started,
+            frame.present_entry.unwrap_or_else(Instant::now),
+        ),
     );
 }
 
@@ -397,11 +688,27 @@ pub(crate) fn cancel_draw_probes_on_background() {
     if DRAW_PROBE.load(Ordering::Relaxed) == STOCK_DRAW_PROBE {
         finish_stock_draw_timing("background", false);
     }
+    // A backgrounded run must re-verify the drawable and re-warm its direct
+    // attachments when it returns. Never reset an in-flight frame here; the
+    // normal present/restore path owns that lease.
+    if DRAW_PROBE.load(Ordering::Relaxed) == NO_DRAW_PROBE {
+        ATTACHMENT_PROBED.store(false, Ordering::Relaxed);
+        DIRECT_FRAME_ATTEMPTED.store(false, Ordering::Relaxed);
+        VERIFIED_DIRECT_ATTACHMENT.with(|verified| verified.set(None));
+    }
 }
 
 fn fbo_probes() -> (bool, bool) {
     static ENABLED: OnceLock<(bool, bool)> = OnceLock::new();
     *ENABLED.get_or_init(|| {
+        // A live direct trial requires both safety checks before it can
+        // replace an attachment or fall back to its original renderbuffer.
+        let live = live_direct_after_present();
+        if let Some(after_present) = live {
+            log!("[IOSPerf] IOSurface live trial requested after_present={after_present} burst_frames={}", warm_burst_frames());
+        }
+        // Direct attachment verification is self-contained and does not need
+        // the one-shot CPU copyback probe. Keep that probe diagnostic-only.
         (
             std::env::var("TOUCHHLE_IOS_SURFACE_FBO_PROBE").as_deref() == Ok("1"),
             std::env::var("TOUCHHLE_IOS_SURFACE_COPYBACK_PROBE").as_deref() == Ok("1"),
@@ -476,55 +783,173 @@ pub(crate) fn probe_fbo_renderability(dimensions: (i32, i32)) -> bool {
 pub(crate) fn direct_attachment_probe_pending() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var("TOUCHHLE_IOS_SURFACE_DIRECT_ATTACHMENT_PROBE").as_deref() == Ok("1")
-    }) && !ATTACHMENT_PROBED.is_completed()
-        && FBO_VERIFIED.load(Ordering::Relaxed)
-        && COPYBACK_VERIFIED.load(Ordering::Relaxed)
+        live_direct_after_present().is_some()
+            || std::env::var("TOUCHHLE_IOS_SURFACE_DIRECT_ATTACHMENT_PROBE").as_deref() != Ok("0")
+    }) && !ATTACHMENT_PROBED.load(Ordering::Relaxed)
         && gl_context_trusted()
         && async_foreground()
+}
+
+fn inspect_attachment(
+    key: DirectAttachmentKey,
+    retain: bool,
+) -> (AttachmentProof, Option<Rc<Surface>>) {
+    let mut proof = AttachmentProof::default();
+    let mut retained = std::ptr::null_mut();
+    unsafe {
+        touchhle_ios_surface_attachment_probe(
+            key.framebuffer,
+            key.color,
+            960,
+            1440,
+            &mut proof,
+            if retain {
+                &mut retained
+            } else {
+                std::ptr::null_mut()
+            },
+        );
+    }
+    let surface = NonNull::new(retained).map(|pointer| Rc::new(Surface(pointer)));
+    if !unsafe { touchhle_ios_surface_context_trusted() } {
+        mark_context_untrusted();
+    }
+    (proof, surface)
+}
+
+fn attachment_restored(proof: &AttachmentProof) -> bool {
+    proof.status == 1
+        && proof.attachment_restored != 0
+        && proof.bindings_restored != 0
+        && proof.prior_context_verified != 0
+        && gl_context_trusted()
+}
+
+fn prepare_burst_followups(key: DirectAttachmentKey, depth: u32) -> bool {
+    let frames = warm_burst_frames();
+    if frames == 1 {
+        return false;
+    }
+    let mut ready = [None, None];
+    for (index, next) in ready.iter_mut().take(frames - 1).enumerate() {
+        let (proof, surface) = inspect_attachment(key, true);
+        if !attachment_restored(&proof) || proof.depth_renderbuffer != depth || surface.is_none() {
+            log!(
+                "[IOSPerf] IOSurface warm burst prepare-rejected generation={} slot={} status={:#x}",
+                key.generation, index + 2, proof.status,
+            );
+            return false;
+        }
+        *next = surface;
+    }
+    WARM_BURST.with(|burst| {
+        let mut burst = burst.borrow_mut();
+        burst.key = Some(key);
+        burst.ready = ready;
+    });
+    log!(
+        "[IOSPerf] IOSurface warm burst prepared generation={} fbo={} color_rb={} depth_rb={} slots={frames}",
+        key.generation, key.framebuffer, key.color, depth,
+    );
+    true
+}
+
+fn schedule_direct_retry(frame: &LiveDirectFrame, reason: &str, now: Instant) {
+    // The caller has completed native copyback. A burst can safely try once
+    // more even if its first rendered frame ran over the compositor deadline.
+    if reason != "compositor"
+        || frame.sealed
+        || frame.burst_step == 0
+        || frame.draws == 0
+        || !frame
+            .compositor_defer_until
+            .is_some_and(|deadline| now >= deadline)
+    {
+        return;
+    }
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if !*ENABLED
+        .get_or_init(|| std::env::var("TOUCHHLE_IOS_SURFACE_DIRECT_RETRY").as_deref() == Ok("1"))
+        || DIRECT_RETRY_USED.with(|used| used.replace(true))
+    {
+        return;
+    }
+    let key = DirectAttachmentKey {
+        context: frame.context,
+        framebuffer: frame.framebuffer,
+        color: frame.color,
+        generation: frame.generation,
+    };
+    // Let the stock path submit a few frames after restoring the original
+    // color. Prepare new slots on a safe full clear before the new attempt.
+    let arm_at = frame.previous_present.saturating_add(8);
+    DIRECT_RETRY.with(|retry| {
+        retry.set(Some(DirectRetry {
+            key,
+            arm_at,
+            warmed: false,
+        }))
+    });
+    log!(
+        "[IOSPerf] IOSurface direct retry scheduled generation={} after_present={arm_at} previous_slot={}",
+        key.generation, frame.burst_step,
+    );
+}
+
+fn direct_retry_ready(key: DirectAttachmentKey, previous_present: u64) -> bool {
+    DIRECT_RETRY.with(|retry| {
+        let Some(mut plan) = retry.get() else { return false };
+        if key != plan.key {
+            retry.set(None);
+            return false;
+        }
+        if !plan.warmed {
+            let (proof, surface) = inspect_attachment(key, true);
+            let Some(surface) = surface.filter(|_| attachment_restored(&proof)) else {
+                retry.set(None);
+                log!("[IOSPerf] IOSurface direct retry prepare rejected status={:#x}", proof.status);
+                return false;
+            };
+            if !prepare_burst_followups(key, proof.depth_renderbuffer) {
+                retry.set(None);
+                return false;
+            }
+            let slots = WARM_BURST.with(|burst| std::mem::take(&mut burst.borrow_mut().pinned));
+            RETIRED_DIRECT_SLOTS.with(|retired| *retired.borrow_mut() = slots);
+            WARMED_DIRECT_ATTACHMENT.with(|slot| *slot.borrow_mut() = Some((key, surface)));
+            plan.warmed = true;
+            retry.set(Some(plan));
+            return false;
+        }
+        if previous_present < plan.arm_at {
+            return false;
+        }
+        retry.set(None);
+        log!("[IOSPerf] IOSurface direct retry starting generation={} previous_present={previous_present}", key.generation);
+        true
+    })
 }
 
 /// The caller has verified that the upcoming operation is the first full
 /// color clear. The attachment is always restored before returning to GL.
 pub(crate) fn probe_direct_attachment(context: u32, framebuffer: u32, color: u32, generation: u64) {
-    ATTACHMENT_PROBED.call_once(|| {
-        let mut proof = AttachmentProof::default();
-        let mut retained_surface = std::ptr::null_mut();
-        let retain_out: *mut *mut c_void = if reuse_direct_attachment_probe_surface() {
-            &mut retained_surface
-        } else {
-            std::ptr::null_mut()
+    if ATTACHMENT_PROBED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    {
+        let key = DirectAttachmentKey {
+            context,
+            framebuffer,
+            color,
+            generation,
         };
-        unsafe {
-            touchhle_ios_surface_attachment_probe(
-                framebuffer,
-                color,
-                960,
-                1440,
-                &mut proof,
-                retain_out,
-            );
-        };
-        let surface = NonNull::new(retained_surface).map(|pointer| Rc::new(Surface(pointer)));
-        if !unsafe { touchhle_ios_surface_context_trusted() } {
-            mark_context_untrusted();
-        }
-        if proof.status == 1
-            && proof.attachment_restored != 0
-            && proof.bindings_restored != 0
-            && proof.prior_context_verified != 0
-            && gl_context_trusted()
-        {
-            let key = DirectAttachmentKey {
-                context,
-                framebuffer,
-                color,
-                generation,
-            };
+        let (proof, surface) = inspect_attachment(key, reuse_direct_attachment_probe_surface());
+        if attachment_restored(&proof) {
             VERIFIED_DIRECT_ATTACHMENT.with(|verified| verified.set(Some(key)));
             if let Some(surface) = surface {
                 WARMED_DIRECT_ATTACHMENT.with(|slot| *slot.borrow_mut() = Some((key, surface)));
                 log!("[IOSPerf] IOSurface attachment probe slot retained generation={generation} fbo={framebuffer}");
+                prepare_burst_followups(key, proof.depth_renderbuffer);
             }
         }
         log!(
@@ -543,7 +968,74 @@ pub(crate) fn probe_direct_attachment(context: u32, framebuffer: u32, color: u32
             proof.bindings_restored,
             proof.prior_context_verified,
         );
+    }
+}
+
+fn accept_live_frame(
+    active: &mut Option<LiveDirectFrame>,
+    surface: Rc<Surface>,
+    key: DirectAttachmentKey,
+    previous_present: u64,
+    prepare_started: Instant,
+    warm: bool,
+    burst_step: usize,
+) {
+    let DirectAttachmentKey {
+        context,
+        framebuffer,
+        color,
+        generation,
+    } = key;
+    static DEFER_UNFORCED: OnceLock<bool> = OnceLock::new();
+    let accepted_at = Instant::now();
+    let time_draws = std::env::var("TOUCHHLE_IOS_SURFACE_LIVE_DRAW_TIMING").as_deref() == Ok("1");
+    let compositor_defer_until = DEFER_UNFORCED
+        .get_or_init(|| {
+            std::env::var("TOUCHHLE_IOS_SURFACE_LIVE_DEFER_UNFORCED").as_deref() == Ok("1")
+        })
+        .then(|| accepted_at + Duration::from_millis(200));
+    *active = Some(LiveDirectFrame {
+        surface,
+        context,
+        framebuffer,
+        color,
+        generation,
+        previous_present,
+        burst_step,
+        submitted_guest_frame: 0,
+        draws: 0,
+        accepted_at,
+        sealed: false,
+        composing: false,
+        publication: Submission::default(),
+        compositor_defer_until,
+        draw_timing: time_draws.then(DrawTiming::default),
+        phase_timing: sample_direct_phases(burst_step).then(|| DirectPhaseTiming {
+            prepare: accepted_at - prepare_started,
+            accepted_cpu: host_thread_cpu_time(),
+            seal_start: None,
+            seal_start_cpu: None,
+            seal_end: None,
+            swap_start: None,
+            swap_end: None,
+        }),
     });
+    LIVE_DRAW_TIMING.store(time_draws, Ordering::Relaxed);
+    DRAW_PROBE.store(DIRECT_DRAW_PROBE, Ordering::Relaxed);
+    if trace_direct_step(burst_step) {
+        log!(
+            "[IOSPerf] IOSurface live event=accepted accepted=1 retired=0 aborted=0 \
+              generation={generation} previous_present={previous_present} fbo={framebuffer} \
+              color_rb={color} prepare_us={}",
+            (accepted_at - prepare_started).as_micros()
+        );
+        if warm {
+            log!("[IOSPerf] IOSurface live reused attachment probe slot generation={generation} previous_present={previous_present}");
+        }
+        if burst_step != 0 {
+            log!("[IOSPerf] IOSurface warm burst accepted slot={burst_step} generation={generation} previous_present={previous_present}");
+        }
+    }
 }
 
 /// True means native consumed the clear, or the guest is stopped after a
@@ -579,9 +1071,11 @@ pub(crate) fn begin_live_direct_frame(
         }
         return false;
     }
-    if !gl_context_trusted()
-        || !async_foreground()
-        || DIRECT_FRAME_ATTEMPTED.swap(true, Ordering::Relaxed)
+    if !gl_context_trusted() || !async_foreground() {
+        return false;
+    }
+    if DIRECT_FRAME_ATTEMPTED.swap(true, Ordering::Relaxed)
+        && !direct_retry_ready(key, previous_present)
     {
         return false;
     }
@@ -592,12 +1086,25 @@ pub(crate) fn begin_live_direct_frame(
         Surface::new((960, 1440))
     };
     let Some(surface) = surface else {
+        discard_warmed_direct_attachment(None);
         if reuse_probe_surface {
             log!("[IOSPerf] IOSurface live event=rejected reason=warmed-attachment-missing accepted=0 retired=0 aborted=0");
             return false;
         }
         log!("[IOSPerf] IOSurface live event=rejected reason=allocation accepted=0 retired=0 aborted=0");
         return false;
+    };
+    let burst_step = if reuse_probe_surface && warm_burst_frames() > 1 {
+        WARM_BURST.with(|burst| {
+            let mut burst = burst.borrow_mut();
+            let step = burst.first_step(key);
+            if step != 0 {
+                burst.pinned[0] = Some(surface.clone());
+            }
+            step
+        })
+    } else {
+        0
     };
     let status = unsafe {
         touchhle_ios_surface_direct_frame_begin(
@@ -610,44 +1117,22 @@ pub(crate) fn begin_live_direct_frame(
             previous_present,
             mask,
             reuse_probe_surface,
+            false,
         )
     };
     match status {
         1 => {
-            static DEFER_UNFORCED: OnceLock<bool> = OnceLock::new();
-            let accepted_at = Instant::now();
-            let time_draws =
-                std::env::var("TOUCHHLE_IOS_SURFACE_LIVE_DRAW_TIMING").as_deref() == Ok("1");
-            let compositor_defer_until = DEFER_UNFORCED
-                .get_or_init(|| {
-                    std::env::var("TOUCHHLE_IOS_SURFACE_LIVE_DEFER_UNFORCED").as_deref() == Ok("1")
-                })
-                .then(|| accepted_at + Duration::from_millis(200));
             LIVE_DIRECT_FRAME.with(|active| {
-                *active.borrow_mut() = Some(LiveDirectFrame {
+                accept_live_frame(
+                    &mut active.borrow_mut(),
                     surface,
-                    context,
-                    framebuffer,
-                    color,
-                    generation,
+                    key,
                     previous_present,
-                    draws: 0,
-                    accepted_at,
-                    sealed: false,
-                    composing: false,
-                    publication: Submission::default(),
-                    compositor_defer_until,
-                    draw_timing: time_draws.then(DrawTiming::default),
-                });
+                    prepare_started,
+                    reuse_probe_surface,
+                    burst_step,
+                );
             });
-            LIVE_DRAW_TIMING.store(time_draws, Ordering::Relaxed);
-            DRAW_PROBE.store(DIRECT_DRAW_PROBE, Ordering::Relaxed);
-            log!("[IOSPerf] IOSurface live event=accepted accepted=1 retired=0 aborted=0 \
-                 generation={generation} previous_present={previous_present} fbo={framebuffer} \
-                 color_rb={color} prepare_us={}", (accepted_at - prepare_started).as_micros());
-            if reuse_probe_surface {
-                log!("[IOSPerf] IOSurface live reused attachment probe slot generation={generation} previous_present={previous_present}");
-            }
             true
         }
         0xd502 | 0xd504 => {
@@ -656,6 +1141,7 @@ pub(crate) fn begin_live_direct_frame(
             true
         }
         _ => {
+            discard_warmed_direct_attachment(None);
             log!("[IOSPerf] IOSurface live event=rejected status={status:#x} accepted=0 retired=0 aborted=0");
             false
         }
@@ -733,7 +1219,7 @@ pub(crate) struct NativeDrawStart {
     guest_lr: u32,
 }
 
-fn draw_thread_cpu_time() -> Option<Duration> {
+fn host_thread_cpu_time() -> Option<Duration> {
     let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
     let time = unsafe {
         if libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, time.as_mut_ptr()) != 0 {
@@ -752,13 +1238,17 @@ pub(crate) fn live_direct_native_draw_start() -> Option<NativeDrawStart> {
     }
     let probe = DRAW_PROBE.load(Ordering::Relaxed);
     let guest_lr = with_native_draw_timing(probe, |_, timing| timing.armed_guest_lr.take())??;
-    let cpu = draw_thread_cpu_time();
+    let cpu = host_thread_cpu_time();
     let wall = Instant::now();
     if probe == STOCK_DRAW_PROBE && stock_draw_expired(wall) {
         finish_stock_draw_timing("deadline", false);
         return None;
     }
-    Some(NativeDrawStart { wall, cpu, guest_lr })
+    Some(NativeDrawStart {
+        wall,
+        cpu,
+        guest_lr,
+    })
 }
 
 pub(crate) fn live_direct_native_draw_end(
@@ -769,7 +1259,9 @@ pub(crate) fn live_direct_native_draw_end(
 ) {
     let Some(start) = start else { return };
     let end = Instant::now();
-    let cpu_elapsed = start.cpu.and_then(|begin| draw_thread_cpu_time()?.checked_sub(begin));
+    let cpu_elapsed = start
+        .cpu
+        .and_then(|begin| host_thread_cpu_time()?.checked_sub(begin));
     let probe = DRAW_PROBE.load(Ordering::Relaxed);
     with_native_draw_timing(probe, |accepted, timing| {
         timing.record(
@@ -826,7 +1318,9 @@ pub(crate) fn live_direct_can_publish(context: u32) -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     direct_frame_open()
         && *ENABLED.get_or_init(|| {
-            std::env::var("TOUCHHLE_IOS_SURFACE_SEALED_PUBLISH").as_deref() == Ok("1")
+            // Sealed direct publication is the default. Explicit =0 keeps the
+            // old diagnostic path for A/B.
+            std::env::var("TOUCHHLE_IOS_SURFACE_SEALED_PUBLISH").as_deref() != Ok("0")
         })
         && LIVE_DIRECT_FRAME.with(|active| {
             active
@@ -857,7 +1351,11 @@ impl SealedFrame {
     }
 }
 
-pub(crate) fn seal_live_direct_frame(context: u32, color: u32) -> Option<SealedFrame> {
+pub(crate) fn seal_live_direct_frame(
+    context: u32,
+    color: u32,
+    guest_frame: u64,
+) -> Option<SealedFrame> {
     if !live_direct_can_publish(context) {
         return None;
     }
@@ -867,21 +1365,37 @@ pub(crate) fn seal_live_direct_frame(context: u32, color: u32) -> Option<SealedF
         if frame.color != color {
             return None;
         }
+        if frame.burst_step != 0 && frame.previous_present.checked_add(1) != Some(guest_frame) {
+            WARM_BURST.with(|burst| burst.borrow_mut().disarm(None));
+            log!(
+                "[IOSPerf] IOSurface warm burst present-mismatch slot={} previous_present={} guest_frame={guest_frame}",
+                frame.burst_step, frame.previous_present,
+            );
+            return None;
+        }
         let mut producer_finishes = 0;
         let timing_enabled = frame.draw_timing.is_some();
+        let trace = trace_direct_step(frame.burst_step);
         let mut finish_us = u64::MAX;
-        let finish_out: *mut u64 = if timing_enabled {
+        let finish_out: *mut u64 = if timing_enabled || (frame.burst_step > 3 && trace) {
             &mut finish_us
         } else {
             std::ptr::null_mut()
         };
         let start = Instant::now();
+        if let Some(timing) = &mut frame.phase_timing {
+            timing.seal_start = Some(start);
+            timing.seal_start_cpu = host_thread_cpu_time();
+        }
         let status = unsafe {
             touchhle_ios_surface_direct_frame_seal(
                 frame.surface.0.as_ptr(), frame.generation, frame.previous_present,
                 &mut producer_finishes, finish_out,
             )
         };
+        if let Some(timing) = &mut frame.phase_timing {
+            timing.seal_end = Some(Instant::now());
+        }
         let producer_finish_us = (finish_us != u64::MAX).then_some(finish_us);
         let seal_us = (status == 1 || timing_enabled).then(|| start.elapsed().as_micros());
         if status == 0xd502 {
@@ -899,12 +1413,23 @@ pub(crate) fn seal_live_direct_frame(context: u32, color: u32) -> Option<SealedF
         }
         frame.sealed = true;
         frame.composing = true;
-        log!(
-            "[IOSPerf] IOSurface publish event=sealed accepted=1 sealed=1 consumed=0 reverse_copies=0 \
-             generation={} previous_present={} draws={} producer_finishes={producer_finishes} \
-             seal_us={} producer_finish_us={producer_finish_us:?}",
-            frame.generation, frame.previous_present, frame.draws, seal_us.unwrap(),
-        );
+        if frame.burst_step != 0 {
+            frame.submitted_guest_frame = guest_frame;
+            if trace {
+                log!(
+                    "[IOSPerf] IOSurface warm burst sealed slot={} generation={} guest_frame={guest_frame}",
+                    frame.burst_step, frame.generation,
+                );
+            }
+        }
+        if trace {
+            log!(
+                "[IOSPerf] IOSurface publish event=sealed accepted=1 sealed=1 consumed=0 reverse_copies=0 \
+                 generation={} previous_present={} draws={} producer_finishes={producer_finishes} \
+                 seal_us={} producer_finish_us={producer_finish_us:?}",
+                frame.generation, frame.previous_present, frame.draws, seal_us.unwrap(),
+            );
+        }
         frame.report_draw_timing(start, "seal", status);
         Some(SealedFrame {
             surface: frame.surface.clone(), generation: frame.generation,
@@ -933,30 +1458,61 @@ pub(crate) fn live_direct_compositor_draw(surface: &Rc<Surface>) -> Option<LiveD
         let mut active = active.borrow_mut();
         let frame = active.as_mut().filter(|frame| frame.composing)?;
         let (draw, first) = frame.publication.draw(&frame.surface, surface)?;
-        if first {
+        if first && trace_direct_step(frame.burst_step) {
             log!(
                 "[IOSPerf] IOSurface publish event=first-compositor-draw \
                  accepted=1 sealed=1 consumed=1 reverse_copies=0 ca_swap_returned=0 \
                  generation={} previous_present={}",
-                frame.generation, frame.previous_present,
+                frame.generation,
+                frame.previous_present,
             );
         }
         Some(draw)
     })
 }
 
-pub(crate) fn live_direct_compositor_swap_returned(draw: LiveDirectDraw) {
+pub(crate) fn live_direct_compositor_swap_returned(draw: LiveDirectDraw) -> u64 {
     LIVE_DIRECT_FRAME.with(|active| {
         let mut active = active.borrow_mut();
         if let Some(frame) = active.as_mut().filter(|frame| frame.composing) {
             if frame.publication.record_swap(&frame.surface, draw) {
-                log!(
-                    "[IOSPerf] IOSurface publish event=ca-swap-returned \
-                     accepted=1 sealed=1 consumed=1 reverse_copies=0 ca_swap_returned=1 \
-                     generation={} previous_present={}",
-                    frame.generation, frame.previous_present,
-                );
+                if let Some(timing) = &mut frame.phase_timing {
+                    timing.swap_end = Some(Instant::now());
+                }
+                if trace_direct_step(frame.burst_step) {
+                    log!(
+                        "[IOSPerf] IOSurface publish event=ca-swap-returned \
+                         accepted=1 sealed=1 consumed=1 reverse_copies=0 ca_swap_returned=1 \
+                         generation={} previous_present={}",
+                        frame.generation, frame.previous_present,
+                    );
+                }
+                if frame.submitted_guest_frame != 0 {
+                    if trace_direct_step(frame.burst_step) {
+                        log!(
+                            "[IOSPerf] IOSurface warm burst swap-returned slot={} generation={} guest_frame={}",
+                            frame.burst_step, frame.generation, frame.submitted_guest_frame,
+                        );
+                    }
+                    if crate::ios_gameplay_swaps::enabled() {
+                        return frame.submitted_guest_frame;
+                    }
+                }
             }
+        }
+        0
+    })
+}
+
+pub(crate) fn live_direct_compositor_swap_started() {
+    LIVE_DIRECT_FRAME.with(|active| {
+        let mut active = active.borrow_mut();
+        let timing = active
+            .as_mut()
+            .filter(|frame| frame.composing)
+            .and_then(|frame| frame.phase_timing.as_mut());
+        if let Some(timing) = timing {
+            timing.swap_start = Some(Instant::now());
         }
     });
 }
@@ -984,15 +1540,22 @@ pub(crate) fn complete_live_direct_composition() -> bool {
         frame.composing = false;
         let restored = return_to_live_producer(frame);
         let submitted = frame.publication.swap_returned();
-        if restored && submitted {
+        if restored && submitted && frame.phase_timing.is_some() {
+            frame.report_phase_timing(Instant::now());
+        }
+        if restored && submitted && trace_direct_step(frame.burst_step) {
             log!(
                 "[IOSPerf] IOSurface publish event=ca-submission-complete ca_swap_returned=1 \
                  producer_restored=1 generation={} previous_present={}",
-                frame.generation, frame.previous_present,
+                frame.generation,
+                frame.previous_present,
             );
         }
         (restored, submitted)
     });
+    if !(restored && submitted) {
+        WARM_BURST.with(|burst| burst.borrow_mut().disarm(None));
+    }
     if restored && !submitted {
         // The native original renderbuffer still holds the previous frame.
         // Preserve the pending color before letting legacy rendering proceed.
@@ -1015,7 +1578,13 @@ pub(crate) fn live_direct_before_untracked_clear() -> bool {
 }
 
 /// True consumes or suppresses the pending guest clear.
-pub(crate) fn consume_sealed_clear(context: u32, fbo: u32, generation: u64, mask: u32) -> bool {
+pub(crate) fn consume_sealed_clear(
+    context: u32,
+    fbo: u32,
+    generation: u64,
+    previous_present: u64,
+    mask: u32,
+) -> bool {
     if !direct_frame_is_sealed() {
         return false;
     }
@@ -1023,6 +1592,7 @@ pub(crate) fn consume_sealed_clear(context: u32, fbo: u32, generation: u64, mask
         let mut active = active.borrow_mut();
         let frame = active.as_ref().unwrap();
         if frame.composing {
+            WARM_BURST.with(|burst| burst.borrow_mut().disarm(None));
             return 0xd503;
         }
         if frame.context != context || frame.framebuffer != fbo || frame.generation != generation {
@@ -1032,7 +1602,70 @@ pub(crate) fn consume_sealed_clear(context: u32, fbo: u32, generation: u64, mask
             return 0;
         }
         if !return_to_live_producer(frame) {
+            WARM_BURST.with(|burst| burst.borrow_mut().disarm(None));
             return 0xd503;
+        }
+        if frame.burst_step != 0 {
+            let key = DirectAttachmentKey {
+                context,
+                framebuffer: fbo,
+                color: frame.color,
+                generation,
+            };
+            let from = frame.previous_present;
+            let slot = frame.burst_step + 1;
+            let recycle = slot > 3;
+            let next = WARM_BURST.with(|burst| {
+                let mut burst = burst.borrow_mut();
+                if slot > warm_burst_frames() {
+                    return None;
+                }
+                if recycle {
+                    return burst.take_recycled(key, slot, from, previous_present);
+                }
+                let next = burst.take_next(key, frame.burst_step, from, previous_present)?;
+                burst.pinned[slot - 1] = Some(next.clone());
+                Some(next)
+            });
+            if let Some(surface) = next {
+                let started = Instant::now();
+                let mut consumer_finish_us = u64::MAX;
+                let status = unsafe {
+                    touchhle_ios_surface_direct_frame_roll(
+                        surface.0.as_ptr(),
+                        generation,
+                        from,
+                        previous_present,
+                        mask,
+                        recycle,
+                        &mut consumer_finish_us,
+                    )
+                };
+                if status == 1 {
+                    if trace_direct_step(slot) {
+                        log!(
+                            "[IOSPerf] IOSurface warm burst clear-turnover generation={generation} from_previous_present={from} to_previous_present={previous_present} next_slot={slot} reverse_copies=0"
+                        );
+                        if recycle {
+                            let finish = (consumer_finish_us != u64::MAX).then_some(consumer_finish_us);
+                            log!("[IOSPerf] IOSurface direct slot reused step={slot} consumer_finish_us={finish:?}");
+                        }
+                    }
+                    accept_live_frame(&mut active, surface, key, previous_present, started, true, slot);
+                    return 1;
+                }
+                log!(
+                    "[IOSPerf] IOSurface warm burst turnover-rejected generation={generation} next_slot={slot} status={status:#x}"
+                );
+                if matches!(status, 0xd502 | 0xd503 | 0xd504) {
+                    WARM_BURST.with(|burst| burst.borrow_mut().disarm(None));
+                    return if status == 0xd504 { 0xd502 } else { status };
+                }
+            }
+            if recycle && slot <= warm_burst_frames() {
+                log!("[IOSPerf] IOSurface warm burst recycling unavailable generation={generation} next_slot={slot}");
+            }
+            WARM_BURST.with(|burst| burst.borrow_mut().disarm(None));
         }
         let status = unsafe {
             touchhle_ios_surface_direct_frame_clear_sealed(
@@ -1048,6 +1681,12 @@ pub(crate) fn consume_sealed_clear(context: u32, fbo: u32, generation: u64, mask
                 frame.generation,
                 frame.previous_present,
             );
+            if frame.burst_step != 0 {
+                log!(
+                    "[IOSPerf] IOSurface warm burst clear-exit slot={} generation={generation} previous_present={}",
+                    frame.burst_step, frame.previous_present,
+                );
+            }
             *active = None;
             DRAW_PROBE.store(NO_DRAW_PROBE, Ordering::Relaxed);
         }
@@ -1070,6 +1709,9 @@ fn finish_live_direct_frame(reason: &str, present_owner: Option<u32>) -> bool {
             mark_context_untrusted();
             return false;
         };
+        if frame.burst_step != 0 {
+            WARM_BURST.with(|burst| burst.borrow_mut().disarm(None));
+        }
         if frame.composing || !gl_context_trusted() {
             return false;
         }
@@ -1086,6 +1728,7 @@ fn finish_live_direct_frame(reason: &str, present_owner: Option<u32>) -> bool {
         let draws = frame.draws;
         match status {
             1 => {
+                schedule_direct_retry(frame, reason, started);
                 if frame.sealed {
                     log!(
                         "[IOSPerf] IOSurface publish event=legacy-exit reason={reason} accepted=1 \

@@ -41,6 +41,7 @@ pub(super) struct State {
 #[derive(Default)]
 struct SwapContent {
     live_draw: Option<crate::ios_surface_present::LiveDirectDraw>,
+    live_gameplay_visible: bool,
     guest_frame: u64,
 }
 
@@ -104,7 +105,9 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
                 // EAGL submitted a new game frame. Defer redundant NSRunLoop
                 // redraws briefly and keep the normal timer for UIKit-only UI.
                 state.recent_game_frame_until = now.checked_add(Duration::from_millis(200));
-                log_once!("[IOSPerf] present-driven composition active (200 ms UIKit timer fallback)");
+                log_once!(
+                    "[IOSPerf] present-driven composition active (200 ms UIKit timer fallback)"
+                );
             } else if let Some(due) = state.recent_game_frame_until.filter(|due| *due > now) {
                 return Some(due);
             }
@@ -162,7 +165,11 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
         let advance_by = ns_time_interval_to_duration_or_zero(interval)
             .checked_mul(advance_by)
             .unwrap_or(Duration::ZERO);
-        Some(recomposite_next.checked_add(advance_by).unwrap_or(recomposite_next))
+        Some(
+            recomposite_next
+                .checked_add(advance_by)
+                .unwrap_or(recomposite_next),
+        )
     } else {
         // Apple's NSTimer/CADisplayLink "missed deadline" handling is
         // tolerant of bogus intervals: if the guest hands us a negative
@@ -259,8 +266,16 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
             // APPLE_texture_2D_limited_npot treats an NPOT texture using
             // REPEAT as incomplete, so sampling it behaves as untextured.
             // The composited screen is commonly 320x480, not power-of-two.
-            gles.TexParameteri(gles11::TEXTURE_2D, gles11::TEXTURE_WRAP_S, gles11::CLAMP_TO_EDGE as _);
-            gles.TexParameteri(gles11::TEXTURE_2D, gles11::TEXTURE_WRAP_T, gles11::CLAMP_TO_EDGE as _);
+            gles.TexParameteri(
+                gles11::TEXTURE_2D,
+                gles11::TEXTURE_WRAP_S,
+                gles11::CLAMP_TO_EDGE as _,
+            );
+            gles.TexParameteri(
+                gles11::TEXTURE_2D,
+                gles11::TEXTURE_WRAP_T,
+                gles11::CLAMP_TO_EDGE as _,
+            );
 
             gles.GenFramebuffersOES(1, &mut framebuffer);
             gles.BindFramebufferOES(gles11::FRAMEBUFFER_OES, framebuffer);
@@ -277,9 +292,18 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
             let _ = gles.GetError(); // Просто сбрасываем флаг текущей ошибки, чтобы он не висел
             let status = gles.CheckFramebufferStatusOES(gles11::FRAMEBUFFER_OES);
             #[cfg(target_os = "ios")]
-            assert_eq!(status, gles11::FRAMEBUFFER_COMPLETE_OES, "iOS composition framebuffer incomplete: {status:#x}");
+            assert_eq!(
+                status,
+                gles11::FRAMEBUFFER_COMPLETE_OES,
+                "iOS composition framebuffer incomplete: {status:#x}"
+            );
             #[cfg(target_os = "ios")]
-            log!("[IOSHost] composition texture {}x{} uses CLAMP_TO_EDGE; FBO={:#x}", fb_width, fb_height, status);
+            log!(
+                "[IOSHost] composition texture {}x{} uses CLAMP_TO_EDGE; FBO={:#x}",
+                fb_width,
+                fb_height,
+                status
+            );
         }
         env.framework_state
             .core_animation
@@ -444,7 +468,10 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
     // default framebuffer (0) so we need to unbind our internal framebuffer.
     unsafe {
         gles.BindTexture(gles11::TEXTURE_2D, texture);
-        gles.BindFramebufferOES(gles11::FRAMEBUFFER_OES, crate::window::host_default_framebuffer());
+        gles.BindFramebufferOES(
+            gles11::FRAMEBUFFER_OES,
+            crate::window::host_default_framebuffer(),
+        );
         present_frame(
             gles.as_mut(),
             present_frame_args.0,
@@ -456,17 +483,25 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
         );
     }
     std::mem::drop(gles);
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    if swap_content.live_draw.is_some() {
+        crate::ios_surface_present::live_direct_compositor_swap_started();
+    }
     let _swap_returned = window.swap_window();
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     if _swap_returned {
+        if let Some(draw) = swap_content.live_draw {
+            let burst_frame =
+                crate::ios_surface_present::live_direct_compositor_swap_returned(draw);
+            if swap_content.live_gameplay_visible {
+                swap_content.guest_frame = swap_content.guest_frame.max(burst_frame);
+            }
+        }
         window.observe_ios_gameplay_swap(
             swap_content.guest_frame,
             (fb_width, fb_height),
             present_frame_args.0,
         );
-        if let Some(draw) = swap_content.live_draw {
-            crate::ios_surface_present::live_direct_compositor_swap_returned(draw);
-        }
     }
 
     crate::frameworks::store_kit::maybe_unlock_mtx(env);
@@ -508,8 +543,7 @@ unsafe fn composite_layer_recursive(
     layer: id,
     cumulative_transform: Matrix<4>,
     opacity: CGFloat,
-    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
-    swap_content: &mut SwapContent,
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))] swap_content: &mut SwapContent,
 ) -> bool {
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     if !super::ca_eagl_layer::poll_async_surface(env, layer, true) {
@@ -847,12 +881,18 @@ unsafe fn composite_layer_recursive(
         );
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
         {
+            let visible = opacity > 0.0
+                && host_obj.bounds.size.width > 0.0
+                && host_obj.bounds.size.height > 0.0;
             let guest_frame = if let Some(frame) = host_obj.surface_frame.as_ref() {
                 if let Some(trace) = frame.trace.as_ref() {
                     trace.consumed(Instant::now());
                 }
-                if let Some(draw) = crate::ios_surface_present::live_direct_compositor_draw(&frame.surface) {
+                if let Some(draw) =
+                    crate::ios_surface_present::live_direct_compositor_draw(&frame.surface)
+                {
                     swap_content.live_draw = Some(draw);
+                    swap_content.live_gameplay_visible |= visible;
                 }
                 frame.guest_frame
             } else if host_obj.presented_pixels.is_some() {
@@ -860,11 +900,7 @@ unsafe fn composite_layer_recursive(
             } else {
                 0
             };
-            if guest_frame != 0
-                && opacity > 0.0
-                && host_obj.bounds.size.width > 0.0
-                && host_obj.bounds.size.height > 0.0
-            {
+            if guest_frame != 0 && visible {
                 // A swap contains a single composite even when the traversal
                 // draws the gameplay texture more than once.
                 swap_content.guest_frame = swap_content.guest_frame.max(guest_frame);
@@ -1011,4 +1047,3 @@ unsafe fn upload_rgba8_pixels(gles: &mut dyn GLES, pixels: &[u8], dimensions: (u
         gles11::CLAMP_TO_EDGE as _,
     );
 }
-
