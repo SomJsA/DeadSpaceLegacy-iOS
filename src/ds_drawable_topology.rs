@@ -74,6 +74,7 @@ struct Topology {
     context: u32,
     drawable: u32,
     drawable_rb: u32,
+    dimensions: Option<(i32, i32)>,
     unverified_host_alias: Option<u32>,
     draw: Option<u32>,
     read: Option<u32>,
@@ -229,7 +230,7 @@ impl Topology {
 mod ios {
     use super::*;
     use crate::gles::GLES;
-    use crate::ios_surface_present::StockDrawTarget;
+    use crate::ios_surface_present::{DirectAttachmentKey, StockDrawTarget};
     use crate::{objc::id, Environment};
     use std::cell::RefCell;
     use std::sync::OnceLock;
@@ -273,6 +274,9 @@ mod ios {
         ACTIVE.with(|active| {
             let mut state = active.borrow_mut();
             state.reset(context.to_bits(), drawable.to_bits(), rb, alias);
+            state.dimensions = i32::try_from(dimensions.0).ok()
+                .zip(i32::try_from(dimensions.1).ok())
+                .filter(|&(width, height)| width > 0 && height > 0);
             state.stock_draw_timing = dimensions == (960, 1440)
                 && env.options.scale_hack.get() == 3
                 && env.options.force_composition
@@ -489,13 +493,19 @@ mod ios {
                     state.color_mask = Some(mask.into_iter().all(|v| v != 0));
                 }
             }
-            if let Some(fbo) = state.direct_attachment_target() {
+            if let Some((fbo, dimensions)) = state.direct_attachment_target().zip(state.dimensions) {
+                let key = DirectAttachmentKey {
+                    context: state.context,
+                    drawable: state.drawable,
+                    framebuffer: fbo,
+                    color: state.drawable_rb,
+                    generation: state.generation,
+                    dimensions,
+                };
                 let previous_present =
                     crate::window::DS_FRAME_COUNTER.load(std::sync::atomic::Ordering::Relaxed);
                 if crate::ios_surface_present::consume_sealed_clear(
-                    state.context,
-                    fbo,
-                    state.generation,
+                    key,
                     previous_present,
                     mask,
                 ) {
@@ -510,19 +520,10 @@ mod ios {
                     stock = Some((stock_draw_target(state, fbo), previous_present));
                 } else {
                     if crate::ios_surface_present::direct_attachment_probe_pending(previous_present) {
-                        crate::ios_surface_present::probe_direct_attachment(
-                            state.context,
-                            fbo,
-                            state.drawable_rb,
-                            state.generation,
-                            previous_present,
-                        );
+                        crate::ios_surface_present::probe_direct_attachment(key, previous_present);
                     }
                     consumed = crate::ios_surface_present::begin_live_direct_frame(
-                        state.context,
-                        fbo,
-                        state.drawable_rb,
-                        state.generation,
+                        key,
                         previous_present,
                         mask,
                     );

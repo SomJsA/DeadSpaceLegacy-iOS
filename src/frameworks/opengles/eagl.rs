@@ -1398,6 +1398,8 @@ pub const CLASSES: ClassExports = objc_classes! {
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
         let original_game = env.bundle.bundle_identifier() == "com.ea.deadspace.bv"
             && env.bundle.bundle_version() == "1.3.34";
+        // The context's retained renderbuffer-to-CAEAGLLayer association above
+        // establishes the source. The compositor records it only after a swap.
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
         let gameplay_frame = if original_game && crate::ios_gameplay_swaps::enabled() {
             _guest_frame
@@ -1421,7 +1423,7 @@ pub const CLASSES: ClassExports = objc_classes! {
                 if !crate::ios_surface_present::gl_context_trusted() {
                     return false;
                 }
-                copied || ios_gpu_present::copy_to_layer(env, this, drawable, renderbuffer)
+                copied || ios_gpu_present::copy_to_layer(env, this, drawable, renderbuffer, gameplay_frame)
             }
         };
         #[cfg(not(all(target_os = "ios", feature = "ios-perf-3x")))]
@@ -1510,7 +1512,7 @@ pub const CLASSES: ClassExports = objc_classes! {
                 width,
                 height,
                 #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
-                if (width, height) == (960, 1440) { gameplay_frame } else { 0 },
+                gameplay_frame,
             );
         }
 

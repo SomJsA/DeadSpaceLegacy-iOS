@@ -67,6 +67,7 @@ pub(super) fn copy_to_layer(
     context: id,
     drawable: id,
     renderbuffer: GLuint,
+    gameplay_frame: u64,
 ) -> bool {
     let host = env.objc.borrow::<EAGLContextHostObject>(context);
     let Some(group) = host.compositor_sharegroup else {
@@ -151,7 +152,7 @@ pub(super) fn copy_to_layer(
             .readback_fbo = Some(fbo);
     }
     if copied {
-        present_gpu_texture(env, drawable, dimensions);
+        present_gpu_texture(env, drawable, dimensions, gameplay_frame);
         log_once!("[IOSPerf] GPU layer present active: {width}x{height} shared RGB texture");
     }
     copied
@@ -242,7 +243,7 @@ pub(super) fn publish_live_sealed_surface(
     if async_producer_enabled() || surface_for_present(env, drawable).is_err() {
         return false;
     }
-    let Some(sealed) = seal_live_direct_frame(context.to_bits(), renderbuffer, guest_frame) else {
+    let Some(sealed) = seal_live_direct_frame(context.to_bits(), drawable.to_bits(), renderbuffer, guest_frame) else {
         return false;
     };
     let texture = {
@@ -256,7 +257,7 @@ pub(super) fn publish_live_sealed_surface(
                 drawable,
                 Frame {
                     surface: sealed.surface,
-                    dimensions: (960, 1440),
+                    dimensions: sealed.dimensions,
                     texture,
                     trace: None,
                     guest_frame: 0,
@@ -472,7 +473,7 @@ pub(super) fn copy_es2_surface_to_layer(
                 trace: None,
                 // A completed copy carries the same guest identity whether it
                 // publishes immediately or waits for an asynchronous fence.
-                guest_frame: if dimensions == (960, 1440) { gameplay_frame } else { 0 },
+                guest_frame: gameplay_frame,
             },
             fence,
         ))

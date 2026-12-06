@@ -890,7 +890,20 @@ static bool direct_storage_compatible(GLuint color, GLuint depth, GLsizei width,
     glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_DEPTH_SIZE, &proof->depth_bits);
     bool depth_size = renderbuffer_dimensions(width, height);
     glBindRenderbuffer(GL_RENDERBUFFER, (GLuint)bindings.renderbuffer);
-    return color_size && depth_size && proof->color_format == GL_RGBA8_OES && proof->depth_bits == 24;
+    return color_size && depth_size && proof->color_format == GL_RGBA8_OES
+        && proof->depth_bits > 0;
+}
+
+static bool direct_single_sample(GLuint color, GLuint depth, DrawableBindings bindings) {
+    if (!bindings.separate_read)
+        return true;
+    GLint color_samples = 0, depth_samples = 0;
+    glBindRenderbuffer(GL_RENDERBUFFER, color);
+    glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_SAMPLES_APPLE, &color_samples);
+    glBindRenderbuffer(GL_RENDERBUFFER, depth);
+    glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_SAMPLES_APPLE, &depth_samples);
+    glBindRenderbuffer(GL_RENDERBUFFER, (GLuint)bindings.renderbuffer);
+    return color_samples <= 1 && depth_samples <= 1;
 }
 
 static bool full_color_clear_state(void) {
@@ -930,6 +943,12 @@ void touchhle_ios_surface_attachment_probe(GLuint framebuffer, GLuint color,
         context.API != kEAGLRenderingAPIOpenGLES2 || !window ||
         !prior_context_matches(context, window) || !framebuffer || !color)
         return;
+    GLint maximum = 0;
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maximum);
+    if (width <= 0 || height <= 0 || width > maximum || height > maximum) {
+        proof->status = PROBE_TEXTURE;
+        return;
+    }
 
     proof->prior_context_verified = true;
     const char *extensions = (const char *)glGetString(GL_EXTENSIONS);
@@ -939,7 +958,8 @@ void touchhle_ios_surface_attachment_probe(GLuint framebuffer, GLuint color,
     proof->original_fbo_status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
     if (proof->original_fbo_status != GL_FRAMEBUFFER_COMPLETE)
         return;
-    if (!direct_drawable_layout(color, width, height, before, proof)) {
+    if (!direct_drawable_layout(color, width, height, before, proof) ||
+        !direct_single_sample(color, proof->depth_renderbuffer, before)) {
         proof->prior_context_verified = prior_context_matches(context, window);
         proof->bindings_restored = proof->prior_context_verified &&
             same_drawable_bindings(before, drawable_bindings(before.separate_read));
@@ -1085,7 +1105,7 @@ uint32_t touchhle_ios_surface_direct_frame_begin(void *ptr, GLuint framebuffer, 
     SDL_Window *window = SDL_GL_GetCurrentWindow();
     if (!producer || producer.API != kEAGLRenderingAPIOpenGLES2 || !window ||
         !prior_context_matches(producer, window) || !framebuffer || !color ||
-        width != 960 || height != 1440 || !generation || !frame ||
+        width <= 0 || height <= 0 || !generation || !frame ||
         !full_color_clear_mask(clear_mask))
         return PROBE_WRONG_SOURCE_CONTEXT;
     PresentSurface *surface = ptr;

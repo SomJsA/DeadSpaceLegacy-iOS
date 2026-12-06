@@ -196,9 +196,11 @@ fn direct_frame_open() -> bool {
 struct LiveDirectFrame {
     surface: Rc<Surface>,
     context: u32,
+    drawable: u32,
     framebuffer: u32,
     color: u32,
     generation: u64,
+    dimensions: (i32, i32),
     previous_present: u64,
     burst_step: usize,
     submitted_guest_frame: u64,
@@ -210,6 +212,19 @@ struct LiveDirectFrame {
     compositor_defer_until: Option<Instant>,
     draw_timing: Option<DrawTiming>,
     phase_timing: Option<DirectPhaseTiming>,
+}
+
+impl LiveDirectFrame {
+    fn attachment_key(&self) -> DirectAttachmentKey {
+        DirectAttachmentKey {
+            context: self.context,
+            drawable: self.drawable,
+            framebuffer: self.framebuffer,
+            color: self.color,
+            generation: self.generation,
+            dimensions: self.dimensions,
+        }
+    }
 }
 
 struct DirectPhaseTiming {
@@ -328,11 +343,13 @@ fn log_native_draw_timing(
 static LIVE_DRAW_TIMING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct DirectAttachmentKey {
-    context: u32,
-    framebuffer: u32,
-    color: u32,
-    generation: u64,
+pub(crate) struct DirectAttachmentKey {
+    pub(crate) context: u32,
+    pub(crate) drawable: u32,
+    pub(crate) framebuffer: u32,
+    pub(crate) color: u32,
+    pub(crate) generation: u64,
+    pub(crate) dimensions: (i32, i32),
 }
 
 #[derive(Clone, Copy)]
@@ -432,9 +449,11 @@ mod warm_burst_tests {
 
     const KEY: DirectAttachmentKey = DirectAttachmentKey {
         context: 1,
+        drawable: 2,
         framebuffer: 3,
         color: 3,
         generation: 9,
+        dimensions: (960, 1440),
     };
 
     #[test]
@@ -448,6 +467,20 @@ mod warm_burst_tests {
         assert_eq!(burst.take_next(KEY, 1, 6346, 6347), None);
         assert_eq!(burst.take_next(KEY, 2, 6347, 6348), Some(3));
         assert_eq!(burst.take_next(KEY, 3, 6348, 6349), None);
+    }
+
+    #[test]
+    fn cached_attachment_is_not_eligible_for_different_drawables_or_extents() {
+        let cached = RefCell::new(Some((KEY, 3)));
+        assert_eq!(take_warmed_attachment(&cached, KEY), Some(3));
+        for key in [
+            DirectAttachmentKey { drawable: 4, ..KEY },
+            DirectAttachmentKey { dimensions: (960, 1707), ..KEY },
+            DirectAttachmentKey { dimensions: (1440, 960), ..KEY },
+        ] {
+            cached.replace(Some((KEY, 3)));
+            assert_eq!(take_warmed_attachment(&cached, key), None);
+        }
     }
 
     #[test]
@@ -772,7 +805,7 @@ pub(crate) fn fbo_renderability_probe_pending() -> bool {
 pub(crate) fn probe_fbo_renderability(dimensions: (i32, i32)) -> bool {
     FBO_PROBED.call_once(|| {
         let (width, height) = dimensions;
-        if dimensions != (960, 1440) {
+        if width <= 0 || height <= 0 {
             log!("[IOSPerf] IOSurface renderability probe skipped size={width}x{height}");
             return;
         }
@@ -847,8 +880,8 @@ fn inspect_attachment(
         touchhle_ios_surface_attachment_probe(
             key.framebuffer,
             key.color,
-            960,
-            1440,
+            key.dimensions.0,
+            key.dimensions.1,
             &mut proof,
             if retain {
                 &mut retained
@@ -921,12 +954,7 @@ fn schedule_direct_retry(frame: &LiveDirectFrame, reason: &str, now: Instant) {
     {
         return;
     }
-    let key = DirectAttachmentKey {
-        context: frame.context,
-        framebuffer: frame.framebuffer,
-        color: frame.color,
-        generation: frame.generation,
-    };
+    let key = frame.attachment_key();
     // Let the stock path submit a few frames after restoring the original
     // color. Prepare new slots on a safe full clear before the new attempt.
     let arm_at = frame.previous_present.saturating_add(8);
@@ -980,22 +1008,16 @@ fn direct_retry_ready(key: DirectAttachmentKey, previous_present: u64) -> bool {
 /// The caller has verified that the upcoming operation is the first full
 /// color clear. The attachment is always restored before returning to GL.
 pub(crate) fn probe_direct_attachment(
-    context: u32,
-    framebuffer: u32,
-    color: u32,
-    generation: u64,
+    key: DirectAttachmentKey,
     previous_present: u64,
 ) {
     if ATTACHMENT_PROBED.swap(true, Ordering::Relaxed) {
         return;
     }
     {
-        let key = DirectAttachmentKey {
-            context,
-            framebuffer,
-            color,
-            generation,
-        };
+        let DirectAttachmentKey {
+            framebuffer, color, generation, dimensions: (width, height), ..
+        } = key;
         let (proof, surface) = inspect_attachment(key, reuse_direct_attachment_probe_surface());
         if attachment_restored(&proof) {
             VERIFIED_DIRECT_ATTACHMENT.with(|verified| verified.set(Some(key)));
@@ -1008,7 +1030,7 @@ pub(crate) fn probe_direct_attachment(
             rearm_normal_direct(previous_present.saturating_add(120));
         }
         log!(
-            "[IOSPerf] IOSurface direct attachment probe fbo={framebuffer} color_rb={color} \
+            "[IOSPerf] IOSurface direct attachment probe fbo={framebuffer} color_rb={color} size={width}x{height} \
              status={:#x} original={:#x} attached={:#x} restored={:#x} depth_rb={} \
              color_format={:#x} depth_bits={} attachment_restored={} bindings_restored={} \
              prior_context_verified={}",
@@ -1037,9 +1059,11 @@ fn accept_live_frame(
 ) {
     let DirectAttachmentKey {
         context,
+        drawable,
         framebuffer,
         color,
         generation,
+        dimensions,
     } = key;
     static DEFER_UNFORCED: OnceLock<bool> = OnceLock::new();
     let accepted_at = Instant::now();
@@ -1052,9 +1076,11 @@ fn accept_live_frame(
     *active = Some(LiveDirectFrame {
         surface,
         context,
+        drawable,
         framebuffer,
         color,
         generation,
+        dimensions,
         previous_present,
         burst_step,
         submitted_guest_frame: 0,
@@ -1096,10 +1122,7 @@ fn accept_live_frame(
 /// True means native consumed the clear, or the guest is stopped after a
 /// fatal native failure. Only a recoverable rejection may run the old clear.
 pub(crate) fn begin_live_direct_frame(
-    context: u32,
-    framebuffer: u32,
-    color: u32,
-    generation: u64,
+    key: DirectAttachmentKey,
     previous_present: u64,
     mask: u32,
 ) -> bool {
@@ -1109,12 +1132,7 @@ pub(crate) fn begin_live_direct_frame(
     {
         return false;
     }
-    let key = DirectAttachmentKey {
-        context,
-        framebuffer,
-        color,
-        generation,
-    };
+    let DirectAttachmentKey { framebuffer, color, generation, dimensions: (width, height), .. } = key;
     let reuse_probe_surface = reuse_direct_attachment_probe_surface();
     let verified = VERIFIED_DIRECT_ATTACHMENT.with(Cell::get);
     if verified != Some(key) {
@@ -1139,7 +1157,7 @@ pub(crate) fn begin_live_direct_frame(
     let surface = if reuse_probe_surface {
         WARMED_DIRECT_ATTACHMENT.with(|slot| take_warmed_attachment(slot, key))
     } else {
-        Surface::new((960, 1440))
+        Surface::new((width as u32, height as u32))
     };
     let Some(surface) = surface else {
         discard_warmed_direct_attachment(None);
@@ -1168,8 +1186,8 @@ pub(crate) fn begin_live_direct_frame(
             surface.0.as_ptr(),
             framebuffer,
             color,
-            960,
-            1440,
+            width,
+            height,
             generation,
             previous_present,
             mask,
@@ -1390,6 +1408,7 @@ pub(crate) fn live_direct_can_publish(context: u32) -> bool {
 
 pub(crate) struct SealedFrame {
     pub(crate) surface: Rc<Surface>,
+    pub(crate) dimensions: (u32, u32),
     generation: u64,
     previous_present: u64,
 }
@@ -1411,6 +1430,7 @@ impl SealedFrame {
 
 pub(crate) fn seal_live_direct_frame(
     context: u32,
+    drawable: u32,
     color: u32,
     guest_frame: u64,
 ) -> Option<SealedFrame> {
@@ -1420,7 +1440,7 @@ pub(crate) fn seal_live_direct_frame(
     LIVE_DIRECT_FRAME.with(|active| {
         let mut active = active.borrow_mut();
         let frame = active.as_mut()?;
-        if frame.color != color {
+        if frame.drawable != drawable || frame.color != color {
             return None;
         }
         if frame.burst_step != 0 && frame.previous_present.checked_add(1) != Some(guest_frame) {
@@ -1471,8 +1491,8 @@ pub(crate) fn seal_live_direct_frame(
         }
         frame.sealed = true;
         frame.composing = true;
+        frame.submitted_guest_frame = guest_frame;
         if frame.burst_step != 0 {
-            frame.submitted_guest_frame = guest_frame;
             if trace {
                 log!(
                     "[IOSPerf] IOSurface warm burst sealed slot={} generation={} guest_frame={guest_frame}",
@@ -1490,7 +1510,9 @@ pub(crate) fn seal_live_direct_frame(
         }
         frame.report_draw_timing(start, "seal", status);
         Some(SealedFrame {
-            surface: frame.surface.clone(), generation: frame.generation,
+            surface: frame.surface.clone(),
+            dimensions: (frame.dimensions.0 as u32, frame.dimensions.1 as u32),
+            generation: frame.generation,
             previous_present: frame.previous_present,
         })
     })
@@ -1637,9 +1659,7 @@ pub(crate) fn live_direct_before_untracked_clear() -> bool {
 
 /// True consumes or suppresses the pending guest clear.
 pub(crate) fn consume_sealed_clear(
-    context: u32,
-    fbo: u32,
-    generation: u64,
+    key: DirectAttachmentKey,
     previous_present: u64,
     mask: u32,
 ) -> bool {
@@ -1653,7 +1673,7 @@ pub(crate) fn consume_sealed_clear(
             WARM_BURST.with(|burst| burst.borrow_mut().disarm(None));
             return 0xd503;
         }
-        if frame.context != context || frame.framebuffer != fbo || frame.generation != generation {
+        if frame.attachment_key() != key {
             return 0;
         }
         if !frame.publication.swap_returned() {
@@ -1664,12 +1684,7 @@ pub(crate) fn consume_sealed_clear(
             return 0xd503;
         }
         if frame.burst_step != 0 {
-            let key = DirectAttachmentKey {
-                context,
-                framebuffer: fbo,
-                color: frame.color,
-                generation,
-            };
+            let generation = key.generation;
             let from = frame.previous_present;
             let slot = frame.burst_step + 1;
             let recycle = slot > 3;

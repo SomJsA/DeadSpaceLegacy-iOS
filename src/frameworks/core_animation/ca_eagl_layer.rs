@@ -294,7 +294,7 @@ pub fn present_pixels(
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     {
         host_obj.surface_frame = None;
-        host_obj.presented_pixel_guest_frame = guest_frame;
+        host_obj.presented_legacy_guest_frame = guest_frame;
     }
     host_obj.presented_pixels = Some((pixels, width, height));
     host_obj.presented_gpu_size = None;
@@ -472,12 +472,18 @@ pub(crate) fn gpu_texture_for_present(
 }
 
 #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
-pub(crate) fn present_gpu_texture(env: &mut Environment, layer: id, dimensions: (u32, u32)) {
+pub(crate) fn present_gpu_texture(
+    env: &mut Environment,
+    layer: id,
+    dimensions: (u32, u32),
+    guest_frame: u64,
+) {
     clear_async_surface(env, layer);
     let host = env.objc.borrow_mut::<CALayerHostObject>(layer);
     host.presented_pixels = None;
     host.surface_frame = None;
     host.presented_gpu_size = Some(dimensions);
+    host.presented_legacy_guest_frame = guest_frame;
     host.gles_texture_is_up_to_date = true;
 }
 
