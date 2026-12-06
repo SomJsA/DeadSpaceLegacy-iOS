@@ -42,6 +42,30 @@ bool touchhle_ios_perf_low_power_mode_enabled(void) {
 }
 
 static NSString *const nativeEffectsKey = @"DSHostAdvancedLighting";
+static NSString *const textLayersKey = @"DSHostTextLayers";
+static NSString *const hdLanguageKey = @"DSHostHDTextLanguage";
+static NSString *const launcherLanguageKey = @"DSHostLauncherLanguage";
+
+bool touchhle_ios_text_is_chinese(void) {
+    NSString *preference = [[NSUserDefaults standardUserDefaults] stringForKey:launcherLanguageKey];
+    if (preference) return [preference isEqualToString:@"zh"];
+    return [[NSLocale preferredLanguages].firstObject hasPrefix:@"zh"];
+}
+
+uint32_t touchhle_ios_text_preferences(void) {
+    @autoreleasepool {
+        id legacy = [[NSUserDefaults standardUserDefaults] objectForKey:textLayersKey];
+        // R4D saved three individual bits. Keep an explicit off across upgrades.
+        return ![legacy isKindOfClass:NSNumber.class] || [legacy integerValue] != 0 ? 7 : 0;
+    }
+}
+
+uint32_t touchhle_ios_hd_language(void) {
+    @autoreleasepool {
+        NSInteger language = [[NSUserDefaults standardUserDefaults] integerForKey:hdLanguageKey];
+        return language >= 0 && language < 8 ? (uint32_t)language : 0;
+    }
+}
 
 bool touchhle_ios_advanced_lighting_preference(void) {
     @autoreleasepool {
@@ -83,6 +107,12 @@ int32_t touchhle_ios_fps_limit_preference(void) {
 @property(nonatomic, retain) UIButton *importGame;
 @property(nonatomic, retain) UIButton *saves;
 @property(nonatomic, retain) UILabel *messageLabel;
+@property(nonatomic, retain) UISwitch *hdText;
+@property(nonatomic, retain) UIButton *hdLanguage;
+@property(nonatomic, retain) UISwitch *lighting;
+@property(nonatomic, retain) UILabel *displayStatus;
+@property(nonatomic, retain) UIStackView *page;
+@property(nonatomic, retain) UIStackView *navigation;
 @property(nonatomic, copy) NSString *pickedPath;
 @property(nonatomic) BOOL playRequested;
 @property(nonatomic) int32_t folderAction;
@@ -92,6 +122,7 @@ int32_t touchhle_ios_fps_limit_preference(void) {
 @end
 
 static BOOL launcherSettingsDirty;
+static BOOL launcherLanguageDirty;
 static bool includedGamePresent;
 static bool localGamePresent;
 static int32_t gameSourceRequest;
@@ -113,12 +144,11 @@ typedef struct {
     int32_t tier;
     uint32_t text_layers;
     uint32_t advanced_lighting;
+    uint32_t hd_language;
 } TouchHLEPortablePreferences;
 
 typedef bool (*TouchHLEFolderAccess)(const char *, void *);
 static NSString *const textureTierKey = @"DSTextureTier";
-
-extern bool touchhle_ios_text_is_chinese(void);
 
 static NSString *localized(NSString *english, NSString *chinese) {
     return touchhle_ios_text_is_chinese() ? chinese : english;
@@ -157,24 +187,16 @@ static UIMenu *numberMenu(NSString *title, NSString *key, NSArray<NSString *> *l
     return [UIMenu menuWithTitle:title children:choices];
 }
 
-static UIMenu *textLayerMenu(void) {
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    NSInteger mask = [defaults integerForKey:@"DSHostTextLayers"];
-    NSArray<NSString *> *titles = @[localized(@"Subtitles", @"字幕"),
-        localized(@"Chapter Titles", @"章节标题"), localized(@"Objectives", @"任务目标")];
-    NSMutableArray<UIAction *> *actions = [NSMutableArray arrayWithCapacity:titles.count];
-    for (NSUInteger index = 0; index < titles.count; index++) {
-        NSInteger bit = 1 << index;
-        UIAction *action = [UIAction actionWithTitle:titles[index] image:nil identifier:nil
-            handler:^(UIAction *item) {
-                (void)item;
-                NSInteger saved = [defaults integerForKey:@"DSHostTextLayers"];
-                [defaults setInteger:saved ^ bit forKey:@"DSHostTextLayers"];
-            }];
-        action.state = (mask & bit) ? UIMenuElementStateOn : UIMenuElementStateOff;
-        [actions addObject:action];
-    }
-    return [UIMenu menuWithTitle:localized(@"HD Text", @"高清文字") children:actions];
+static NSArray<NSString *> *hdLanguageLabels(void) {
+    return @[@"中文 - 贴吧汉化组", @"English - Original", @"Français - Original",
+        @"Deutsch - Original", @"Italiano - Original", @"한국어 - Original", @"Español - Original",
+        localized(@"日本語 - original placeholders; uses English", @"日本語 - 原包为占位文本，使用 English")];
+}
+
+static void refreshHDLanguage(UIButton *button) {
+    UIButtonConfiguration *configuration = button.configuration;
+    configuration.title = hdLanguageLabels()[touchhle_ios_hd_language()];
+    button.configuration = configuration;
 }
 
 static UIButton *launcherButton(NSString *title, NSString *identifier, BOOL primary) {
@@ -201,17 +223,99 @@ static UIButton *launcherButton(NSString *title, NSString *identifier, BOOL prim
     return button;
 }
 
+static UILabel *launcherLabel(NSString *text, CGFloat size, unsigned int color, UIFontWeight weight) {
+    UILabel *label = [[[UILabel alloc] init] autorelease];
+    label.numberOfLines = 0;
+    label.text = text;
+    label.font = [UIFont systemFontOfSize:size weight:weight];
+    label.textColor = launcherColor(color);
+    return label;
+}
+
+static UIStackView *launcherSection(NSString *title, NSArray<UIView *> *rows) {
+    UILabel *heading = launcherLabel(title, 15, launcherAccent, UIFontWeightSemibold);
+    heading.accessibilityTraits |= UIAccessibilityTraitHeader;
+    UIStackView *section = [[[UIStackView alloc] initWithArrangedSubviews:
+        [@[heading] arrayByAddingObjectsFromArray:rows]] autorelease];
+    section.axis = UILayoutConstraintAxisVertical;
+    section.spacing = 6;
+    section.layoutMarginsRelativeArrangement = YES;
+    section.layoutMargins = UIEdgeInsetsMake(12, 14, 12, 14);
+    section.backgroundColor = launcherColor(launcherPanel);
+    section.layer.borderWidth = 1;
+    section.layer.borderColor = launcherColor(launcherLine).CGColor;
+    section.layer.cornerRadius = 8;
+    return section;
+}
+
+static UIView *launcherSwitchRow(NSString *title, UISwitch *control) {
+    UILabel *label = launcherLabel(title, 14, launcherText, UIFontWeightSemibold);
+    [control setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    control.onTintColor = launcherColor(launcherAccent);
+    control.accessibilityLabel = title;
+    UIStackView *row = [[[UIStackView alloc] initWithArrangedSubviews:@[label, control]] autorelease];
+    row.alignment = UIStackViewAlignmentCenter;
+    row.spacing = 12;
+    return row;
+}
+
+static UIButton *launcherSectionButton(NSString *title, UIScrollView *scroll, UIView *section) {
+    UIButton *button = launcherButton(title, nil, NO);
+    __block UIScrollView *target = scroll;
+    [button addAction:[UIAction actionWithHandler:^(UIAction *action) {
+        (void)action;
+        CGRect row = [section convertRect:section.bounds toView:target];
+        CGFloat limit = MAX(0, target.contentSize.height - CGRectGetHeight(target.bounds));
+        [target setContentOffset:CGPointMake(0, MAX(0, MIN(limit, CGRectGetMinY(row) - 8))) animated:YES];
+    }] forControlEvents:UIControlEventPrimaryActionTriggered];
+    return button;
+}
+
 @implementation TouchHLEHostOverlay
 - (void)dealloc {
     [_play release];
     [_importGame release];
     [_saves release];
     [_messageLabel release];
+    [_hdText release];
+    [_hdLanguage release];
+    [_lighting release];
+    [_displayStatus release];
+    [_page release];
+    [_navigation release];
     [_pickedPath release];
     [super dealloc];
 }
 
 - (void)startGame { self.playRequested = YES; }
+
+- (void)setHDTextEnabled:(UISwitch *)control {
+    [[NSUserDefaults standardUserDefaults] setInteger:control.on ? 7 : 0 forKey:textLayersKey];
+    launcherSettingsDirty = YES;
+}
+
+- (void)setLightingEnabled:(UISwitch *)control {
+    [[NSUserDefaults standardUserDefaults] setBool:control.on forKey:nativeEffectsKey];
+    launcherSettingsDirty = YES;
+}
+
+- (void)toggleLauncherLanguage {
+    [[NSUserDefaults standardUserDefaults] setObject:touchhle_ios_text_is_chinese() ? @"en" : @"zh"
+                                            forKey:launcherLanguageKey];
+    launcherLanguageDirty = YES;
+    launcherSettingsDirty = YES;
+}
+
+- (void)layoutSubviews {
+    BOOL wide = self.bounds.size.width >= 600;
+    UILayoutConstraintAxis axis = wide ? UILayoutConstraintAxisHorizontal : UILayoutConstraintAxisVertical;
+    if (self.page.axis != axis) {
+        self.page.axis = axis;
+        self.navigation.axis = wide ? UILayoutConstraintAxisVertical : UILayoutConstraintAxisHorizontal;
+        self.navigation.distribution = wide ? UIStackViewDistributionFill : UIStackViewDistributionFillEqually;
+    }
+    [super layoutSubviews];
+}
 
 - (void)chooseGame {
     UIViewController *controller = self.window.rootViewController;
@@ -306,8 +410,18 @@ bool touchhle_ios_landing_set(SDL_Window *sdlWindow, const char *text, const cha
     if (!view) return false;
     @autoreleasepool {
         TouchHLEHostOverlay *overlay = host_overlay(window);
+        if (overlay && launcherLanguageDirty) {
+            [overlay removeFromSuperview];
+            objc_setAssociatedObject(window, &hostOverlayKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            overlay = nil;
+        }
+        launcherLanguageDirty = NO;
         if (overlay) {
             overlay.messageLabel.text = [NSString stringWithUTF8String:text];
+            overlay.hdText.on = touchhle_ios_text_preferences() != 0;
+            overlay.lighting.on = touchhle_ios_advanced_lighting_preference();
+            overlay.displayStatus.text = [NSString stringWithUTF8String:subtitle];
+            refreshHDLanguage(overlay.hdLanguage);
             UIButton *button = settings_button(overlay);
             UIButtonConfiguration *configuration = button.configuration;
             configuration.subtitle = [NSString stringWithUTF8String:subtitle];
@@ -320,40 +434,76 @@ bool touchhle_ios_landing_set(SDL_Window *sdlWindow, const char *text, const cha
         overlay.backgroundColor = launcherColor(launcherBackground);
         overlay.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
 
-        UILabel *brand = [[[UILabel alloc] init] autorelease];
-        brand.text = @"DEAD SPACE";
-        brand.font = [UIFont monospacedSystemFontOfSize:25 weight:UIFontWeightBold];
-        brand.textColor = launcherColor(launcherText);
+        UILabel *brand = launcherLabel(@"DEAD SPACE MOBILE", 25, launcherText, UIFontWeightBold);
         brand.accessibilityTraits |= UIAccessibilityTraitHeader;
-        UILabel *section = [[[UILabel alloc] init] autorelease];
-        section.text = localized(@"GAME DATA", @"游戏资料");
-        section.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
-        section.textColor = launcherColor(launcherAccent);
-        section.accessibilityTraits |= UIAccessibilityTraitHeader;
-        UILabel *label = [[[UILabel alloc] init] autorelease];
-        label.userInteractionEnabled = NO;
-        label.numberOfLines = 0;
-        label.textColor = launcherColor(launcherText);
-        label.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
-        label.text = [NSString stringWithUTF8String:text];
+        UILabel *label = launcherLabel([NSString stringWithUTF8String:text], 14, launcherText, UIFontWeightRegular);
         overlay.messageLabel = label;
 
-        UIStackView *card = [[[UIStackView alloc] initWithArrangedSubviews:@[section, label]] autorelease];
-        card.axis = UILayoutConstraintAxisVertical;
-        card.spacing = 6;
-        card.layoutMarginsRelativeArrangement = YES;
-        card.layoutMargins = UIEdgeInsetsMake(14, 14, 14, 14);
-        card.backgroundColor = launcherColor(launcherPanel);
-        card.layer.borderColor = launcherColor(launcherLine).CGColor;
-        card.layer.borderWidth = 1;
-        card.layer.cornerRadius = 8;
-        UIStackView *body = [[[UIStackView alloc] initWithArrangedSubviews:@[brand, card]] autorelease];
+        overlay.hdText = [[[UISwitch alloc] init] autorelease];
+        overlay.hdText.accessibilityIdentifier = @"launcher-hd-text";
+        overlay.hdText.on = touchhle_ios_text_preferences() != 0;
+        [overlay.hdText addTarget:overlay action:@selector(setHDTextEnabled:) forControlEvents:UIControlEventValueChanged];
+        UIView *textToggle = launcherSwitchRow(localized(@"HD text component (chapters / objectives / subtitles)",
+            @"高清文字组件（章节 / 任务 / 字幕）"), overlay.hdText);
+        overlay.hdLanguage = launcherButton(@"", @"launcher-hd-language", NO);
+        overlay.hdLanguage.accessibilityLabel = localized(@"HD Language", @"高清语言");
+        overlay.hdLanguage.showsMenuAsPrimaryAction = YES;
+        refreshHDLanguage(overlay.hdLanguage);
+        __block UIButton *languageButton = overlay.hdLanguage;
+        overlay.hdLanguage.menu = [UIMenu menuWithChildren:@[[UIDeferredMenuElement elementWithUncachedProvider:
+            ^(void (^complete)(NSArray<UIMenuElement *> *)) {
+                NSArray<NSString *> *labels = hdLanguageLabels();
+                NSMutableArray<UIAction *> *choices = [NSMutableArray arrayWithCapacity:labels.count];
+                for (NSUInteger i = 0; i < labels.count; i++) {
+                    UIAction *choice = [UIAction actionWithTitle:labels[i] image:nil identifier:nil
+                        handler:^(UIAction *action) {
+                            (void)action;
+                            [[NSUserDefaults standardUserDefaults] setInteger:(NSInteger)i forKey:hdLanguageKey];
+                            launcherSettingsDirty = YES;
+                            refreshHDLanguage(languageButton);
+                        }];
+                    choice.state = i == touchhle_ios_hd_language() ? UIMenuElementStateOn : UIMenuElementStateOff;
+                    [choices addObject:choice];
+                }
+                complete(choices);
+            }]]];
+        UIStackView *quality = launcherSection(localized(@"HD Text", @"高清文字"), @[textToggle,
+            launcherLabel(localized(@"HD Language", @"高清语言"), 13, launcherText, UIFontWeightMedium), overlay.hdLanguage]);
+        overlay.lighting = [[[UISwitch alloc] init] autorelease];
+        overlay.lighting.accessibilityIdentifier = @"launcher-advanced-lighting";
+        overlay.lighting.on = touchhle_ios_advanced_lighting_preference();
+        [overlay.lighting addTarget:overlay action:@selector(setLightingEnabled:) forControlEvents:UIControlEventValueChanged];
+        overlay.displayStatus = launcherLabel([NSString stringWithUTF8String:subtitle], 13, launcherText, UIFontWeightRegular);
+        UIStackView *display = launcherSection(localized(@"Display and Lighting", @"显示与光影"), @[
+            launcherSwitchRow(localized(@"Advanced Lighting", @"高级光影"), overlay.lighting), overlay.displayStatus]);
+        UIStackView *data = launcherSection(localized(@"Saves and Files", @"存档与文件"), @[label]);
+        UIStackView *body = [[[UIStackView alloc] initWithArrangedSubviews:@[quality, display, data]] autorelease];
         body.translatesAutoresizingMaskIntoConstraints = NO;
         body.axis = UILayoutConstraintAxisVertical;
         body.spacing = 14;
         UIScrollView *scroll = [[[UIScrollView alloc] init] autorelease];
         scroll.translatesAutoresizingMaskIntoConstraints = NO;
         [scroll addSubview:body];
+        overlay.navigation = [[[UIStackView alloc] initWithArrangedSubviews:@[
+            launcherSectionButton(localized(@"HD Text", @"高清文字"), scroll, quality),
+            launcherSectionButton(localized(@"Display", @"显示与光影"), scroll, display),
+            launcherSectionButton(localized(@"Saves", @"存档与文件"), scroll, data),
+        ]] autorelease];
+        overlay.navigation.spacing = 6;
+        overlay.navigation.distribution = UIStackViewDistributionFillEqually;
+        [overlay.navigation setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+        UIView *spacer = [[[UIView alloc] init] autorelease];
+        UIStackView *navigation = [[[UIStackView alloc] initWithArrangedSubviews:@[overlay.navigation, spacer]] autorelease];
+        navigation.axis = UILayoutConstraintAxisVertical;
+        overlay.page = [[[UIStackView alloc] initWithArrangedSubviews:@[navigation, scroll]] autorelease];
+        overlay.page.translatesAutoresizingMaskIntoConstraints = NO;
+        overlay.page.spacing = 10;
+        UIButton *language = launcherButton(touchhle_ios_text_is_chinese() ? @"English" : @"中文", @"launcher-language", NO);
+        [language addTarget:overlay action:@selector(toggleLauncherLanguage) forControlEvents:UIControlEventPrimaryActionTriggered];
+        UIStackView *header = [[[UIStackView alloc] initWithArrangedSubviews:@[brand, language]] autorelease];
+        header.translatesAutoresizingMaskIntoConstraints = NO;
+        header.alignment = UIStackViewAlignmentCenter;
+        header.spacing = 8;
 
         TouchHLESettingsButton *button = [[TouchHLESettingsButton alloc] initWithFrame:CGRectZero];
         button.translatesAutoresizingMaskIntoConstraints = NO;
@@ -431,11 +581,6 @@ bool touchhle_ios_landing_set(SDL_Window *sdlWindow, const char *text, const cha
                     numberMenu(localized(@"Frame Rate", @"帧率"), @"DSHostFrameRateLimit",
                         @[localized(@"Unlimited", @"无上限"), localized(@"Game Options", @"游戏设置"), @"30 FPS", @"60 FPS", @"70 FPS"],
                         @[@(-1), @0, @30, @60, @70], -1),
-                    numberMenu(localized(@"Advanced Lighting", @"高级光影"), nativeEffectsKey,
-                        @[localized(@"On (4S device profile)", @"开启（4S 设备配置）"),
-                          localized(@"Off (3GS device profile)", @"关闭（3GS 设备配置）")],
-                        @[@1, @0], 1),
-                    textLayerMenu(),
                     numberMenu(localized(@"Texture Tier on Import", @"导入纹理档位"), textureTierKey,
                         @[localized(@"Original", @"原版"), @"2×", @"4×", @"6×"], @[@0, @2, @4, @6], 2),
                 ]];
@@ -455,14 +600,18 @@ bool touchhle_ios_landing_set(SDL_Window *sdlWindow, const char *text, const cha
         actions.axis = UILayoutConstraintAxisHorizontal;
         actions.distribution = UIStackViewDistributionFillEqually;
         actions.spacing = 8;
-        [overlay addSubview:scroll];
+        [overlay addSubview:header];
+        [overlay addSubview:overlay.page];
         [overlay addSubview:actions];
         [overlay addSubview:button];
         [NSLayoutConstraint activateConstraints:@[
-            [scroll.leadingAnchor constraintEqualToAnchor:overlay.leadingAnchor constant:16],
-            [scroll.trailingAnchor constraintEqualToAnchor:overlay.trailingAnchor constant:-16],
-            [scroll.topAnchor constraintEqualToAnchor:overlay.topAnchor constant:14],
-            [scroll.bottomAnchor constraintEqualToAnchor:actions.topAnchor constant:-8],
+            [header.leadingAnchor constraintEqualToAnchor:overlay.leadingAnchor constant:16],
+            [header.trailingAnchor constraintEqualToAnchor:overlay.trailingAnchor constant:-16],
+            [header.topAnchor constraintEqualToAnchor:overlay.topAnchor constant:8],
+            [overlay.page.leadingAnchor constraintEqualToAnchor:header.leadingAnchor],
+            [overlay.page.trailingAnchor constraintEqualToAnchor:header.trailingAnchor],
+            [overlay.page.topAnchor constraintEqualToAnchor:header.bottomAnchor constant:8],
+            [overlay.page.bottomAnchor constraintEqualToAnchor:actions.topAnchor constant:-8],
             [body.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor],
             [body.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor],
             [body.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor],
@@ -652,16 +801,18 @@ void touchhle_ios_get_portable_preferences(TouchHLEPortablePreferences *out) {
     NSInteger tier = touchhle_ios_landing_tier();
     out->fps = (fps == -1 || fps == 30 || fps == 60 || fps == 70) ? (int32_t)fps : 0;
     out->tier = (tier == 0 || tier == 4 || tier == 6) ? (int32_t)tier : 2;
-    out->text_layers = (uint32_t)[defaults integerForKey:@"DSHostTextLayers"] & 7;
+    out->text_layers = touchhle_ios_text_preferences();
     out->advanced_lighting = touchhle_ios_advanced_lighting_preference() ? 1 : 0;
+    out->hd_language = touchhle_ios_hd_language();
 }
 
 bool touchhle_ios_set_portable_preferences(const TouchHLEPortablePreferences *values) {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     [defaults setInteger:values->fps forKey:@"DSHostFrameRateLimit"];
     [defaults setInteger:values->tier forKey:textureTierKey];
-    [defaults setInteger:values->text_layers forKey:@"DSHostTextLayers"];
+    [defaults setInteger:values->text_layers forKey:textLayersKey];
     [defaults setInteger:values->advanced_lighting forKey:nativeEffectsKey];
+    [defaults setInteger:values->hd_language forKey:hdLanguageKey];
     // The pending portable preset is cleared from the generation only after
     // the launcher has written these values.
     return [defaults synchronize];

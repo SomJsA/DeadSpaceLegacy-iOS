@@ -16,7 +16,6 @@ pub(crate) struct State {
     owner: (u32, u32),
     index: Option<u32>,
     pending: bool,
-    played: bool,
     serial: u32,
     last: u64,
 }
@@ -56,12 +55,12 @@ pub(crate) fn observe(env: &mut Environment) {
     let index = {
         let state = &mut env.framework_state.opengles.ds_objective;
         if state.owner != owner {
-            if !state.pending { state.index = None; }
-            state.owner = owner; state.played = false;
+            if !state.pending || owner == (0, 0) { state.index = None; }
+            state.owner = owner;
         }
-        if owner == (0,0) || (phase == 0 && state.played) { state.index = None; state.played = false; }
+        // The locator reopens the same popup without calling its initializer.
+        // Phase and HUD eligibility hide it without discarding the mapped text.
         state.pending = false;
-        if matches!(phase, 1..=3) { state.played = true; }
         state.index
     };
     let show = owner != (0,0) && index.is_some() && READY.load(Ordering::Acquire)
@@ -85,7 +84,7 @@ pub(crate) fn handle_breakpoint(env: &mut Environment) -> bool {
     let id = wide(env,env.cpu.regs()[1]);
     let index = id.as_deref().and_then(crate::ds_subtitle_overlay::text_entry);
     let state=&mut env.framework_state.opengles.ds_objective;
-    state.index=index; state.pending=true; state.played=false; state.serial=state.serial.wrapping_add(1);
+    state.index=index; state.pending=true; state.serial=state.serial.wrapping_add(1);
     echo!("[DSobjective-event] serial={} id={:?} mapped={}",state.serial,id,index.is_some());
     env.cpu.regs_mut()[crate::cpu::Cpu::LR]=policy::CALL_SITE+4;
     env.cpu.regs_mut()[crate::cpu::Cpu::PC]=0x002f_80d0;

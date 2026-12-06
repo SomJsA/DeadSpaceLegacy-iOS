@@ -29,11 +29,12 @@ pub(crate) struct HostPreferences {
     pub tier: i32,
     pub text_layers: u32,
     pub advanced_lighting: u32,
+    pub hd_language: u32,
 }
 
 impl Default for HostPreferences {
     fn default() -> Self {
-        Self { fps: 0, tier: 0, text_layers: 0, advanced_lighting: 1 }
+        Self { fps: 0, tier: 0, text_layers: 7, advanced_lighting: 1, hd_language: 0 }
     }
 }
 
@@ -44,6 +45,7 @@ impl HostPreferences {
             "tier": self.tier,
             "text_layers": self.text_layers,
             "advanced_lighting": self.advanced_lighting != 0,
+            "hd_language": self.hd_language,
         })
     }
 
@@ -58,7 +60,11 @@ impl HostPreferences {
             Some(value) => u32::from(value.as_bool().ok_or("Invalid advanced lighting preference")?),
             None => 1,
         };
-        Ok(Self { fps, tier, text_layers, advanced_lighting })
+        let hd_language = match data.get("hd_language") {
+            Some(value) => value.as_u64().filter(|value| *value < 8).ok_or("Invalid HD language preference")? as u32,
+            None => 0,
+        };
+        Ok(Self { fps, tier, text_layers, advanced_lighting, hd_language })
     }
 }
 

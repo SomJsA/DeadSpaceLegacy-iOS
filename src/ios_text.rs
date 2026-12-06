@@ -2,7 +2,11 @@
 //! Display the verified native subtitle, objective and chapter events in UIKit.
 use crate::{ds_chapter_overlay, ds_objective_overlay, ds_subtitle_overlay};
 use serde_json::Value;
-use std::{cell::RefCell, ffi::{c_char, CString}, sync::OnceLock};
+use std::{
+    cell::RefCell,
+    ffi::{c_char, CString},
+    sync::OnceLock,
+};
 
 const SUBTITLE: u32 = 1;
 const CHAPTER: u32 = 2;
@@ -10,38 +14,76 @@ const OBJECTIVE: u32 = 4;
 
 extern "C" {
     fn touchhle_ios_text_preferences() -> u32;
-    fn touchhle_ios_text_is_chinese() -> bool;
+    fn touchhle_ios_hd_language() -> u32;
     fn touchhle_ios_text_present(
         window: *mut sdl2_sys::SDL_Window,
         subtitle: *const c_char,
         chapter: *const c_char,
         objective: *const c_char,
         style_json: *const c_char,
-        stretch: bool,
+        viewport: *const u32,
+        width: u32,
+        height: u32,
         revision: u64,
     ) -> bool;
+}
+
+// Matches Android HdTextLanguage. The Japanese bank contains placeholders.
+const LANGUAGES: [(&str, &str); 8] = [
+    ("CHS_CN", "zh-Hans,zh"),
+    ("ENG_US", "en-US,en"),
+    ("FRE_FR", "fr-FR,fr"),
+    ("GER_DE", "de-DE,de"),
+    ("ITA_IT", "it-IT,it"),
+    ("KOR_KR", "ko-KR,ko"),
+    ("SPA_ES", "es-ES,es"),
+    ("ENG_US", "en-US,en"),
+];
+
+fn selected_language() -> (&'static str, &'static str) {
+    LANGUAGES
+        .get(unsafe { touchhle_ios_hd_language() } as usize)
+        .copied()
+        .unwrap_or(LANGUAGES[0])
+}
+
+pub fn preferred_languages_argument() -> String {
+    format!("--preferred-languages={}", selected_language().1)
 }
 
 struct TextCatalog {
     numbered: Vec<String>,
     chapters: [String; 12],
+    objective_label: String,
 }
 
 impl TextCatalog {
-    fn read(chinese: bool) -> Option<Self> {
+    fn read(bank: &str) -> Option<Self> {
         let data: Value = serde_json::from_str(include_str!("ds_overlay_texts.json")).ok()?;
+        let native: Value =
+            serde_json::from_str(include_str!("ds_overlay_native_languages.json")).ok()?;
+        let chinese = bank == "CHS_CN";
+        let localized = &native["languages"][bank];
         let records = data["entries"].as_array()?;
         let ids: Vec<_> = include_str!("ds_subtitle_ids.txt").lines().collect();
         if ids.len() != records.len() {
             return None;
         }
         let mut numbered = Vec::with_capacity(records.len());
-        let preferred = if chinese { "text" } else { "english" };
         for (record, id) in records.iter().zip(&ids) {
             if record["id"].as_str()? != *id {
                 return None;
             }
-            let text = record[preferred].as_str()?.trim();
+            let english = record["english"].as_str()?;
+            let text = if chinese {
+                record["text"].as_str()?
+            } else {
+                localized[*id]
+                    .as_str()
+                    .filter(|text| !text.trim().is_empty())
+                    .unwrap_or(english)
+            }
+            .trim();
             if text.is_empty() || text.contains('\0') {
                 return None;
             }
@@ -54,8 +96,27 @@ impl TextCatalog {
             let number_index = ids.iter().position(|id| *id == number)?;
             let title_index = ids.iter().position(|id| *id == title)?;
             *chapter = format!("{}\n{}", numbered[number_index], numbered[title_index]);
+            if chinese {
+                let english = records[title_index]["english"].as_str()?.trim();
+                if !english.is_empty() {
+                    chapter.push('\n');
+                    chapter.push_str(english);
+                }
+            }
         }
-        Some(Self { numbered, chapters })
+        let objective_label = if chinese {
+            "目标："
+        } else {
+            localized["CURRENT_OBJECTIVE"]
+                .as_str()
+                .unwrap_or("Current Objective:")
+        }
+        .to_owned();
+        Some(Self {
+            numbered,
+            chapters,
+            objective_label,
+        })
     }
 
     fn get(&self, layer: usize, snapshot: u64) -> Option<&str> {
@@ -78,7 +139,6 @@ impl TextCatalog {
 struct LaunchText {
     flags: u32,
     catalog: TextCatalog,
-    stretch: bool,
 }
 
 static TEXT: OnceLock<LaunchText> = OnceLock::new();
@@ -101,7 +161,7 @@ pub fn configure() {
     if flags == 0 {
         return;
     }
-    let Some(catalog) = TextCatalog::read(unsafe { touchhle_ios_text_is_chinese() }) else {
+    let Some(catalog) = TextCatalog::read(selected_language().0) else {
         eprintln!("[IOSHost] HD text table validation failed; keeping the original text");
         return;
     };
@@ -114,12 +174,18 @@ pub fn configure() {
             std::env::set_var(key, "1");
         }
     }
-    let stretch = std::env::var("TOUCHHLE_DS_VIEWPORT_STRETCH").as_deref() == Ok("1");
-    let _ = TEXT.set(LaunchText { flags, catalog, stretch });
+    let _ = TEXT.set(LaunchText { flags, catalog });
 }
 
-pub(crate) fn present(window: *mut sdl2_sys::SDL_Window) {
-    let Some(settings) = TEXT.get() else { return; };
+pub(crate) fn present(
+    window: *mut sdl2_sys::SDL_Window,
+    geometry: impl FnOnce() -> ((u32, u32, u32, u32), (u32, u32)),
+) {
+    let Some(settings) = TEXT.get() else {
+        return;
+    };
+    let ((x, y, w, h), (width, height)) = geometry();
+    let viewport = [x, y, w, h];
     VISIBLE.with_borrow_mut(|visible| {
         let snapshots = [
             ds_subtitle_overlay::ios_snapshot(),
@@ -128,18 +194,34 @@ pub(crate) fn present(window: *mut sdl2_sys::SDL_Window) {
         ];
         for (layer, snapshot) in snapshots.into_iter().enumerate() {
             if visible.snapshots[layer] != snapshot {
-                visible.labels[layer] = settings.catalog.get(layer, snapshot)
-                    .and_then(|text| CString::new(text).ok());
+                visible.labels[layer] = settings.catalog.get(layer, snapshot).and_then(|text| {
+                    if layer == 2 {
+                        CString::new(format!("{}\n{}", settings.catalog.objective_label, text)).ok()
+                    } else {
+                        CString::new(text).ok()
+                    }
+                });
                 visible.snapshots[layer] = snapshot;
                 visible.revision = visible.revision.wrapping_add(1);
             }
         }
-        let ptr = |index: usize| visible.labels[index].as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+        let ptr = |index: usize| {
+            visible.labels[index]
+                .as_ref()
+                .map_or(std::ptr::null(), |s| s.as_ptr())
+        };
         let style = concat!(include_str!("ds_overlay_default.json"), "\0");
         let ready = unsafe {
             touchhle_ios_text_present(
-                window, ptr(0), ptr(1), ptr(2), style.as_ptr().cast(),
-                settings.stretch, visible.revision,
+                window,
+                ptr(0),
+                ptr(1),
+                ptr(2),
+                style.as_ptr().cast(),
+                viewport.as_ptr(),
+                width,
+                height,
+                visible.revision,
             )
         };
         if ready != visible.was_ready {

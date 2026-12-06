@@ -102,6 +102,8 @@ mod ios_text;
 #[cfg(target_os = "ios")]
 pub use ios_text::configure as configure_ios_text;
 #[cfg(target_os = "ios")]
+pub use ios_text::preferred_languages_argument as ios_preferred_text_languages_argument;
+#[cfg(target_os = "ios")]
 pub use ios_landing::show as show_ios_launcher;
 #[cfg(target_os = "ios")]
 pub use ios_settings::current_ios_fps_limit_argument;
@@ -420,11 +422,15 @@ pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
     let app_id = bundle.bundle_identifier();
 
     #[cfg(target_os = "ios")]
-    if app_id == "com.ea.deadspace.bv"
-        && bundle.bundle_version() == "1.3.34"
-        && std::env::var_os("TOUCHHLE_DS_ES2_FOG_FIX").is_none()
-    {
-        std::env::set_var("TOUCHHLE_DS_ES2_FOG_FIX", "1");
+    if app_id == "com.ea.deadspace.bv" && bundle.bundle_version() == "1.3.34" {
+        for (name, value) in [
+            ("TOUCHHLE_DS_ES2_FOG_FIX", "1"),
+            ("TOUCHHLE_DS_PVRTC_AMBIENT_DIM", "0"),
+        ] {
+            if std::env::var_os(name).is_none() {
+                std::env::set_var(name, value);
+            }
+        }
     }
 
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]

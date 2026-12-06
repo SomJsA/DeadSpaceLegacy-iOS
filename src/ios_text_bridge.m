@@ -10,10 +10,104 @@
 
 extern UIWindow *touchhle_ios_window(SDL_Window *window);
 
+@interface TouchHLEWrappedText : UIView
+@property(nonatomic, retain) NSTextStorage *storage;
+@property(nonatomic, retain) NSLayoutManager *manager;
+@property(nonatomic, retain) NSTextContainer *container;
+- (CGFloat)fitText:(NSString *)text color:(UIColor *)color width:(CGFloat)width
+            height:(CGFloat)height lines:(NSUInteger)maxLines from:(CGFloat)minimum
+                to:(CGFloat)maximum lineHeight:(CGFloat)spacing;
+@end
+
+@implementation TouchHLEWrappedText
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        self.opaque = NO;
+        self.backgroundColor = UIColor.clearColor;
+        self.storage = [[[NSTextStorage alloc] init] autorelease];
+        self.manager = [[[NSLayoutManager alloc] init] autorelease];
+        self.container = [[[NSTextContainer alloc] initWithSize:CGSizeMake(1, 100000)] autorelease];
+        self.container.lineFragmentPadding = 0;
+        self.container.lineBreakMode = NSLineBreakByWordWrapping;
+        [self.storage addLayoutManager:self.manager];
+        [self.manager addTextContainer:self.container];
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [_storage release];
+    [_manager release];
+    [_container release];
+    [super dealloc];
+}
+
+- (CGFloat)measure:(NSString *)text color:(UIColor *)color fontSize:(CGFloat)size
+       lineHeight:(CGFloat)spacing lines:(NSUInteger *)lines {
+    NSMutableParagraphStyle *paragraph = [[[NSMutableParagraphStyle alloc] init] autorelease];
+    paragraph.alignment = NSTextAlignmentCenter;
+    paragraph.lineBreakMode = NSLineBreakByWordWrapping;
+    paragraph.lineHeightMultiple = spacing;
+    UIFont *font = [UIFont systemFontOfSize:size weight:UIFontWeightSemibold];
+    NSAttributedString *value = [[[NSAttributedString alloc] initWithString:text
+        attributes:@{NSFontAttributeName:font, NSForegroundColorAttributeName:color,
+                     NSParagraphStyleAttributeName:paragraph}] autorelease];
+    [self.storage setAttributedString:value];
+    NSRange glyphs = [self.manager glyphRangeForTextContainer:self.container];
+    __block NSUInteger count = 0;
+    [self.manager enumerateLineFragmentsForGlyphRange:glyphs
+        usingBlock:^(CGRect rect, CGRect used, NSTextContainer *container, NSRange glyphRange, BOOL *stop) {
+            (void)rect; (void)used; (void)container; (void)glyphRange; (void)stop;
+            count++;
+        }];
+    *lines = count;
+    return ceil(CGRectGetMaxY([self.manager usedRectForTextContainer:self.container]));
+}
+
+- (CGFloat)fitText:(NSString *)text color:(UIColor *)color width:(CGFloat)width
+            height:(CGFloat)height lines:(NSUInteger)maxLines from:(CGFloat)minimum
+                to:(CGFloat)maximum lineHeight:(CGFloat)spacing {
+    self.hidden = text.length == 0;
+    if (self.hidden) return 0;
+    self.container.size = CGSizeMake(MAX(1, width), 100000);
+    // Measure the same glyph layout that is drawn. Truncating the three-line
+    // measurement would incorrectly report an overlong caption as fitting.
+    NSUInteger lines = 0;
+    CGFloat hi = MAX(minimum, maximum), lo = minimum;
+    CGFloat used = [self measure:text color:color fontSize:hi lineHeight:spacing lines:&lines];
+    if (lines > maxLines || used > height) {
+        for (NSUInteger attempt = 0; attempt < 14; attempt++) {
+            CGFloat size = (lo + hi) / 2;
+            used = [self measure:text color:color fontSize:size lineHeight:spacing lines:&lines];
+            if (lines <= maxLines && used <= height) lo = size;
+            else hi = size;
+        }
+        used = [self measure:text color:color fontSize:lo lineHeight:spacing lines:&lines];
+    }
+    [self setNeedsDisplay];
+    return ceil(used);
+}
+
+- (void)drawRect:(CGRect)dirtyRect {
+    (void)dirtyRect;
+    CGContextRef context = UIGraphicsGetCurrentContext();
+    CGContextSaveGState(context);
+    CGContextSetShadowWithColor(context, CGSizeMake(0, 1), 0.8, UIColor.blackColor.CGColor);
+    [self.manager drawGlyphsForGlyphRange:[self.manager glyphRangeForTextContainer:self.container]
+                                  atPoint:CGPointZero];
+    CGContextRestoreGState(context);
+}
+@end
+
 @interface TouchHLETextCard : UIView
-@property(nonatomic, retain) UILabel *heading;
-@property(nonatomic, retain) UILabel *body;
+@property(nonatomic, retain) TouchHLEWrappedText *heading;
+@property(nonatomic, retain) TouchHLEWrappedText *body;
+@property(nonatomic, retain) TouchHLEWrappedText *secondary;
 @property(nonatomic, retain) NSDictionary *style;
+@property(nonatomic, copy) NSString *headingText;
+@property(nonatomic, copy) NSString *bodyText;
+@property(nonatomic, copy) NSString *secondaryText;
+@property(nonatomic) BOOL chapter;
 - (void)placeInViewport:(CGRect)viewport scale:(CGFloat)scale;
 @end
 
@@ -21,9 +115,8 @@ extern UIWindow *touchhle_ios_window(SDL_Window *window);
 @property(nonatomic, retain) TouchHLETextCard *subtitle;
 @property(nonatomic, retain) TouchHLETextCard *chapter;
 @property(nonatomic, retain) TouchHLETextCard *objective;
-@property(nonatomic) CGFloat aspect;
 @property(nonatomic) CGFloat referenceHeight;
-@property(nonatomic) BOOL stretch;
+@property(nonatomic) CGRect normalizedViewport;
 @property(nonatomic) uint64_t revision;
 @end
 
@@ -37,15 +130,11 @@ extern UIWindow *touchhle_ios_window(SDL_Window *window);
 
 - (void)layoutSubviews {
     [super layoutSubviews];
-    CGRect viewport = self.bounds;
-    if (CGRectIsEmpty(viewport)) return;
-    if (!self.stretch) {
-        CGFloat aspect = viewport.size.width >= viewport.size.height ? self.aspect : 1 / self.aspect;
-        CGFloat width = MIN(viewport.size.width, viewport.size.height * aspect);
-        CGFloat height = width / aspect;
-        viewport = CGRectMake(CGRectGetMidX(viewport) - width / 2,
-                              CGRectGetMidY(viewport) - height / 2, width, height);
-    }
+    CGRect v = self.normalizedViewport, b = self.bounds;
+    if (CGRectIsEmpty(v) || CGRectIsEmpty(b)) return;
+    CGRect viewport = CGRectMake(b.origin.x + v.origin.x * b.size.width,
+                                 b.origin.y + v.origin.y * b.size.height,
+                                 v.size.width * b.size.width, v.size.height * b.size.height);
     CGFloat scale = viewport.size.height / self.referenceHeight;
     for (TouchHLETextCard *card in @[self.subtitle, self.objective, self.chapter]) {
         if (!card.hidden) [card placeInViewport:viewport scale:scale];
@@ -55,13 +144,7 @@ extern UIWindow *touchhle_ios_window(SDL_Window *window);
 
 static char gameTextKey;
 
-uint32_t touchhle_ios_text_preferences(void) {
-    return (uint32_t)[[NSUserDefaults standardUserDefaults] integerForKey:@"DSHostTextLayers"];
-}
-
-bool touchhle_ios_text_is_chinese(void) {
-    return [[NSLocale preferredLanguages].firstObject hasPrefix:@"zh"];
-}
+extern bool touchhle_ios_text_is_chinese(void);
 
 static UILabel *textLabel(UIFont *font, NSTextAlignment alignment, NSInteger lines) {
     UILabel *label = [[[UILabel alloc] initWithFrame:CGRectZero] autorelease];
@@ -92,45 +175,50 @@ static UIColor *cardColor(NSString *hex, CGFloat alpha) {
 - (void)dealloc {
     [_heading release];
     [_body release];
+    [_secondary release];
     [_style release];
+    [_headingText release];
+    [_bodyText release];
+    [_secondaryText release];
     [super dealloc];
 }
 
 - (void)placeInViewport:(CGRect)viewport scale:(CGFloat)scale {
     NSDictionary *style = self.style;
-    CGFloat width = viewport.size.width * [style[@"width"] doubleValue] / 100;
+    CGFloat width = MIN(viewport.size.width - 4 * scale, viewport.size.width * [style[@"width"] doubleValue] / 100);
     CGFloat maxHeight = viewport.size.height * [style[@"maxHeight"] doubleValue] / 100;
-    CGFloat padding = [style[@"padding"] doubleValue] * scale;
+    BOOL objective = style[@"label"] != nil;
+    BOOL bilingual = self.secondaryText.length != 0;
+    BOOL hasHeading = self.headingText.length != 0;
+    CGFloat padding = self.chapter ? MAX(2 * scale, width * 0.018) : [style[@"padding"] doubleValue] * scale;
     CGFloat textWidth = MAX(1, width - 2 * padding);
-    BOOL hasHeading = self.heading.text.length != 0;
-    BOOL isObjective = style[@"label"] != nil;
-    BOOL bottom = [style[@"anchor"] isEqualToString:@"bottom-center"];
-    NSNumber *headingSize = isObjective ? style[@"labelFontSize"] : style[@"secondaryFontSize"];
-    CGFloat headingHeight = 0;
-    CGFloat gap = 0;
-    if (hasHeading) {
-        self.heading.font = [UIFont systemFontOfSize:MAX(1, headingSize.doubleValue * scale)
-                                              weight:UIFontWeightSemibold];
-        headingHeight = ceil(self.heading.font.lineHeight);
-        gap = [(isObjective ? style[@"labelGap"] : style[@"gap"]) doubleValue] * scale;
-        self.heading.frame = CGRectMake(padding, padding, textWidth, headingHeight);
-    }
-    self.heading.hidden = !hasHeading;
-    CGFloat bodyTop = padding + headingHeight + gap;
-    CGFloat maxBodyHeight = MAX(1, maxHeight - bodyTop - padding);
-    CGFloat fontSize = MAX(1, [style[@"fontSize"] doubleValue] * scale);
-    self.body.font = [UIFont systemFontOfSize:fontSize weight:UIFontWeightSemibold];
-    CGFloat bodyHeight = ceil([self.body sizeThatFits:CGSizeMake(textWidth, CGFLOAT_MAX)].height);
-    while (bodyHeight > maxBodyHeight && self.body.font.pointSize > MAX(1, fontSize * 0.7)) {
-        self.body.font = [self.body.font fontWithSize:MAX(1, self.body.font.pointSize - 1)];
-        bodyHeight = ceil([self.body sizeThatFits:CGSizeMake(textWidth, CGFLOAT_MAX)].height);
-    }
-    bodyHeight = MIN(maxBodyHeight, bodyHeight);
-    CGFloat height = bodyTop + bodyHeight + padding;
-    self.body.frame = CGRectMake(padding, bodyTop, textWidth, bodyHeight);
+    CGFloat gap = self.chapter ? maxHeight * 0.035 : [style[@"labelGap"] doubleValue] * scale;
+    CGFloat labelHeight = self.chapter ? MAX(16 * scale, maxHeight * 0.189) : [style[@"labelFontSize"] doubleValue] * scale;
+    CGFloat lineSpacing = [style[@"lineHeight"] doubleValue];
+    CGFloat contentHeight = MAX(1, maxHeight - 2 * padding);
+    CGFloat headingHeight = [self.heading fitText:self.headingText
+        color:cardColor(style[@"labelColor"] ?: style[@"color"], 1)
+        width:textWidth height:contentHeight lines:1 from:0.5 to:labelHeight lineHeight:1];
+    CGFloat available = MAX(1, contentHeight - headingHeight - (hasHeading ? gap : 0) - (bilingual ? gap : 0));
+    CGFloat maxBodyFont = self.chapter ? available * (bilingual ? 0.57 : 0.9)
+        : [(objective ? style[@"maxFontSize"] : style[@"fontSize"]) doubleValue] * scale;
+    CGFloat bodyHeight = [self.body fitText:self.bodyText color:cardColor(style[@"color"], 1)
+        width:textWidth height:(bilingual ? available * 0.57 : available)
+        lines:(self.chapter ? 1 : objective ? 2 : 3) from:0.5 to:maxBodyFont lineHeight:lineSpacing];
+    CGFloat secondaryHeight = [self.secondary fitText:self.secondaryText
+        color:cardColor(style[@"secondaryColor"] ?: style[@"color"], 1) width:textWidth
+        height:MAX(1, available - bodyHeight) lines:1 from:0.5
+        to:MAX(1, available * 0.43) lineHeight:1];
+    CGFloat used = headingHeight + bodyHeight + secondaryHeight + (hasHeading ? gap : 0) + (bilingual ? gap : 0);
+    CGFloat height = objective ? maxHeight : MIN(maxHeight, used + 2 * padding);
+    CGFloat top = MAX(padding, (height - used) / 2);
+    self.heading.frame = CGRectMake(padding, top, textWidth, headingHeight);
+    if (hasHeading) top += headingHeight + gap;
+    self.body.frame = CGRectMake(padding, top, textWidth, bodyHeight);
+    self.secondary.frame = CGRectMake(padding, top + bodyHeight + gap, textWidth, secondaryHeight);
     CGFloat x = CGRectGetMinX(viewport) + viewport.size.width * [style[@"x"] doubleValue] / 100 - width / 2;
     CGFloat y = CGRectGetMinY(viewport) + viewport.size.height * [style[@"y"] doubleValue] / 100
-        - (bottom ? height : height / 2);
+        - ([style[@"anchor"] isEqualToString:@"bottom-center"] ? height : height / 2);
     self.frame = CGRectMake(MAX(CGRectGetMinX(viewport), MIN(x, CGRectGetMaxX(viewport) - width)),
                             MAX(CGRectGetMinY(viewport), MIN(y, CGRectGetMaxY(viewport) - height)),
                             width, height);
@@ -139,69 +227,91 @@ static UIColor *cardColor(NSString *hex, CGFloat alpha) {
 }
 @end
 
-static TouchHLETextCard *makeCard(NSDictionary *style) {
+static TouchHLETextCard *makeCard(NSDictionary *style, BOOL chapter) {
     TouchHLETextCard *card = [[[TouchHLETextCard alloc] initWithFrame:CGRectZero] autorelease];
     card.style = style;
+    card.chapter = chapter;
     card.hidden = YES;
     card.clipsToBounds = YES;
-    BOOL projection = [style[@"projectionBackground"] boolValue];
-    card.backgroundColor = cardColor(style[@"background"], projection ? 0.38 : [style[@"opacity"] doubleValue]);
-    card.layer.borderColor = cardColor(style[@"stroke"], projection ? 0.45 : 0).CGColor;
-    UIFont *font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
-    card.heading = textLabel(font, NSTextAlignmentCenter, 1);
-    card.heading.textColor = cardColor(style[@"labelColor"] ?: style[@"secondaryColor"] ?: style[@"color"], 1);
-    card.body = textLabel(font, NSTextAlignmentCenter, 3);
-    card.body.textColor = cardColor(style[@"color"], 1);
-    card.body.hidden = NO;
-    [card addSubview:card.heading];
-    [card addSubview:card.body];
+    card.backgroundColor = cardColor(style[@"background"], [style[@"projectionBackground"] boolValue]
+        ? 0.38 : [style[@"opacity"] doubleValue]);
+    card.layer.borderColor = cardColor(style[@"stroke"], 0.45).CGColor;
+    card.heading = [[[TouchHLEWrappedText alloc] initWithFrame:CGRectZero] autorelease];
+    card.body = [[[TouchHLEWrappedText alloc] initWithFrame:CGRectZero] autorelease];
+    card.secondary = [[[TouchHLEWrappedText alloc] initWithFrame:CGRectZero] autorelease];
+    for (UIView *view in @[card.heading, card.body, card.secondary])
+        [card addSubview:view];
     return card;
 }
 
-static TouchHLEGameText *makeTextView(const char *styleJSON, BOOL stretch) {
+static TouchHLEGameText *makeTextView(const char *styleJSON) {
     NSData *data = [NSData dataWithBytes:styleJSON length:strlen(styleJSON)];
     NSDictionary *root = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
     NSDictionary *layers = root[@"layers"];
     NSDictionary *reference = root[@"reference"];
     if (!layers[@"subtitle"] || !layers[@"chapter"] || !layers[@"objective"]
-        || [reference[@"aspect"] doubleValue] <= 0 || [reference[@"height"] doubleValue] <= 0) return nil;
+        || [reference[@"height"] doubleValue] <= 0) return nil;
     TouchHLEGameText *view = [[[TouchHLEGameText alloc] initWithFrame:CGRectZero] autorelease];
     view.translatesAutoresizingMaskIntoConstraints = NO;
     view.userInteractionEnabled = NO;
     view.accessibilityElementsHidden = YES;
     view.revision = UINT64_MAX;
-    view.aspect = [reference[@"aspect"] doubleValue];
     view.referenceHeight = [reference[@"height"] doubleValue];
-    view.stretch = stretch;
-    view.subtitle = makeCard(layers[@"subtitle"]);
-    view.chapter = makeCard(layers[@"chapter"]);
-    view.objective = makeCard(layers[@"objective"]);
+    view.subtitle = makeCard(layers[@"subtitle"], NO);
+    view.chapter = makeCard(layers[@"chapter"], YES);
+    view.objective = makeCard(layers[@"objective"], NO);
     for (TouchHLETextCard *card in @[view.subtitle, view.objective, view.chapter])
         [view addSubview:card];
     return view;
 }
 
-static void setCardText(TouchHLETextCard *card, NSString *heading, const char *value) {
+static void setCardText(TouchHLETextCard *card, const char *value, BOOL hasHeading) {
     NSString *text = value ? [NSString stringWithUTF8String:value] : nil;
-    card.heading.text = heading;
-    card.body.text = text;
+    NSString *heading = nil, *secondary = nil;
+    if (hasHeading && text) {
+        NSRange split = [text rangeOfString:@"\n"];
+        if (split.location != NSNotFound) {
+            heading = [text substringToIndex:split.location];
+            text = [text substringFromIndex:split.location + 1];
+        }
+    }
+    if (card.chapter && text) {
+        NSRange split = [text rangeOfString:@"\n"];
+        if (split.location != NSNotFound) {
+            secondary = [text substringFromIndex:split.location + 1];
+            text = [text substringToIndex:split.location];
+        }
+    }
+    card.headingText = heading;
+    card.bodyText = text;
+    card.secondaryText = secondary;
     card.hidden = text.length == 0;
 }
 
 bool touchhle_ios_text_present(SDL_Window *window, const char *subtitle,
                               const char *chapter, const char *objective, const char *styleJSON,
-                              bool stretch, uint64_t revision) {
+                              const uint32_t rect[4], uint32_t width, uint32_t height,
+                              uint64_t revision) {
     if (![NSThread isMainThread]) return false;
     UIWindow *host = touchhle_ios_window(window);
     UIView *drawable = host.rootViewController.view;
     if (!drawable || drawable.window != host || CGRectIsEmpty(drawable.bounds)) return false;
     TouchHLEGameText *view = objc_getAssociatedObject(host, &gameTextKey);
+    // OpenGL's viewport origin is at the bottom left. The overlay lives in
+    // UIKit points on the same output and follows any actual viewport change.
+    if (!width || !height || !rect[2] || !rect[3] || (uint64_t)rect[0]+rect[2] > width
+        || (uint64_t)rect[1]+rect[3] > height) {
+        view.hidden = YES;
+        return false;
+    }
+    CGRect viewport = CGRectMake((CGFloat)rect[0]/width, (CGFloat)(height-rect[1]-rect[3])/height,
+                                 (CGFloat)rect[2]/width, (CGFloat)rect[3]/height);
     BOOL needsAttach = !view || view.superview != drawable;
-    if (!needsAttach && view.revision == revision) return true;
-
+    if (!needsAttach && !view.hidden && view.revision == revision
+        && CGRectEqualToRect(view.normalizedViewport, viewport)) return true;
     @autoreleasepool {
         if (!view) {
-            view = makeTextView(styleJSON, stretch);
+            view = makeTextView(styleJSON);
             if (!view) return false;
             objc_setAssociatedObject(host, &gameTextKey, view, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
@@ -215,15 +325,15 @@ bool touchhle_ios_text_present(SDL_Window *window, const char *subtitle,
                 [view.bottomAnchor constraintEqualToAnchor:drawable.bottomAnchor],
             ]];
         }
-        setCardText(view.subtitle, nil, subtitle);
-        const char *title = chapter ? strchr(chapter, '\n') : NULL;
-        NSString *number = title ? [[[NSString alloc] initWithBytes:chapter
-            length:(NSUInteger)(title - chapter) encoding:NSUTF8StringEncoding] autorelease] : nil;
-        setCardText(view.chapter, number, title ? title + 1 : chapter);
-        NSString *objectiveLabel = touchhle_ios_text_is_chinese() ? view.objective.style[@"label"] : @"Objective:";
-        setCardText(view.objective, objectiveLabel, objective);
+        view.hidden = NO;
+        view.normalizedViewport = viewport;
+        if (view.revision != revision) {
+            setCardText(view.subtitle, subtitle, NO);
+            setCardText(view.chapter, chapter, YES);
+            setCardText(view.objective, objective, YES);
+            view.revision = revision;
+        }
         [view setNeedsLayout];
-        view.revision = revision;
     }
     return true;
 }
