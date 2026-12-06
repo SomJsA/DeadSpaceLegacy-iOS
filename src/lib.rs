@@ -109,6 +109,8 @@ mod ds_guest_pc_trace;
 
 #[cfg(all(target_os = "ios", feature = "ios-perf-capture"))]
 pub mod ios_frame_stages;
+#[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+pub use ds_execution_profile::start_capture_window as start_ios_execution_capture_window;
 
 #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
 mod ios_gameplay_swaps;

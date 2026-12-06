@@ -558,6 +558,9 @@ impl GuestFile {
 
 impl Read for GuestFile {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        let _timing = (buf.len() >= 16 * 1024)
+            .then(|| crate::ds_execution_profile::exact_host_scope("<guest-read-16KiB>"));
         match self {
             GuestFile::File(file) => file.read(buf),
             GuestFile::IpaBundleFile(file) => file.read(buf),

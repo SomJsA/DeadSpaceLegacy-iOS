@@ -147,7 +147,6 @@ impl BundleData {
             BundleData::Zip { zip, bundle_path } => {
                 let archive = Rc::new(RefCell::new(zip));
                 let archive_cache = Rc::new(RefCell::new(HashMap::new()));
-                let metadata_map = Rc::new(RefCell::new(HashMap::new()));
 
                 let mut archive_guard = (*archive).borrow_mut();
 
@@ -165,7 +164,7 @@ impl BundleData {
                                 FsNode::bundle_zip_file(IpaFileRef {
                                     archive: archive.clone(),
                                     archive_files_cache: archive_cache.clone(),
-                                    metadata_map: metadata_map.clone(),
+                                    metadata: ArchivedFileMetadata::from_zip(&file),
                                     index: i,
                                 }),
                             );
@@ -199,10 +198,18 @@ impl BundleData {
 
 #[derive(Debug)]
 struct ArchivedFileMetadata {
-    /// Unix timestamp of file modification
-    last_modified: i64,
+    last_modified: zip::DateTime,
     /// Uncompressed file size
     size: u64,
+}
+
+impl ArchivedFileMetadata {
+    fn from_zip(file: &zip::read::ZipFile<'_>) -> Self {
+        Self {
+            last_modified: file.last_modified(),
+            size: file.size(),
+        }
+    }
 }
 
 /// Shared (refcounted) copy of the decompressed version of a file in an IPA.
@@ -217,7 +224,7 @@ type DecompressedFile = Rc<[u8]>;
 pub struct IpaFileRef {
     archive: Rc<RefCell<ZipArchive<std::fs::File>>>,
     archive_files_cache: Rc<RefCell<HashMap<usize, DecompressedFile>>>,
-    metadata_map: Rc<RefCell<HashMap<usize, ArchivedFileMetadata>>>,
+    metadata: ArchivedFileMetadata,
     index: usize,
 }
 
@@ -231,28 +238,12 @@ impl IpaFileRef {
         // be OK as early iOS IPA files are relatively small in size.
         let mut archive_cache = (*self.archive_files_cache).borrow_mut();
         archive_cache.entry(self.index).or_insert_with(|| {
-            // Read the zip entry into an owned buffer inside its own block so
-            // the `archive` RefMut is released before we touch the caches.
             let mut archive = (*self.archive).borrow_mut();
-            let decoded: Option<(Vec<u8>, ArchivedFileMetadata)> = match archive
-                .by_index(self.index)
-            {
+            let decoded = match archive.by_index(self.index) {
                 Ok(mut file) => {
-                    let modified = file.last_modified();
-                    // This is not the cleanest way!
-                    // TODO: just use `time` or `chrono` crates for time conversions
-                    // (this also entails a lot of refactoring in [crate::libc:time])
-                    let tm = tm::from(
-                        modified.year(),
-                        modified.month(),
-                        modified.day(),
-                        modified.hour(),
-                        modified.minute(),
-                        modified.second(),
-                    );
-                    let timestamp = calendar_date_to_timestamp(tm);
-                    let size = file.size();
                     let mut buf = Vec::new();
+                    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+                    let _timing = crate::ds_execution_profile::exact_host_scope("<IPA-decompress>");
                     if let Err(e) = file.read_to_end(&mut buf) {
                         log!(
                             "Warning: IpaFileRef::open(): IO error decompressing IPA entry {}: {}; returning partial buffer ({} bytes) to guest.",
@@ -261,13 +252,7 @@ impl IpaFileRef {
                             buf.len()
                         );
                     }
-                    Some((
-                        buf,
-                        ArchivedFileMetadata {
-                            last_modified: timestamp.into(),
-                            size,
-                        },
-                    ))
+                    Some(buf)
                 }
                 Err(ZipError::Io(e)) => {
                     log!(
@@ -286,20 +271,7 @@ impl IpaFileRef {
                     None
                 }
             };
-            drop(archive);
-
-            match decoded {
-                Some((buf, meta)) => {
-                    (*self.metadata_map)
-                        .borrow_mut()
-                        .entry(self.index)
-                        .or_insert(meta);
-                    Rc::from(buf)
-                }
-                None => {
-                    Rc::from(Vec::new())
-                }
-            }
+            Rc::from(decoded.unwrap_or_default())
         });
         let cached_file = Rc::clone(archive_cache.get(&self.index).unwrap());
         IpaFile {
@@ -308,26 +280,15 @@ impl IpaFileRef {
     }
 
     pub fn get_last_modified(&self) -> time_t {
-        if !self.metadata_map.borrow().contains_key(&self.index) {
-            // This will force metadata loading
-            // TODO: get metadata without reading the file
-            _ = self.open();
-        }
-        self.metadata_map
-            .borrow()
-            .get(&self.index)
-            .unwrap()
-            .last_modified
-            .try_into()
-            .unwrap()
+        let modified = self.metadata.last_modified;
+        let date = tm::from(
+            modified.year(), modified.month(), modified.day(), modified.hour(),
+            modified.minute(), modified.second(),
+        );
+        calendar_date_to_timestamp(date)
     }
     pub fn get_size(&self) -> u64 {
-        if !self.metadata_map.borrow().contains_key(&self.index) {
-            // This will force metadata loading
-            // TODO: get metadata without reading the file
-            _ = self.open();
-        }
-        self.metadata_map.borrow().get(&self.index).unwrap().size
+        self.metadata.size
     }
 }
 

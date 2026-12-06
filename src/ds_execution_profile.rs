@@ -32,6 +32,8 @@ impl Metric {
 struct Profile {
     since: Option<Instant>,
     guest: Metric,
+    guest_threads: HashMap<usize, Metric>,
+    sleep_requests: HashMap<usize, Metric>,
     host: HashMap<&'static str, Metric>,
 }
 impl Profile {
@@ -46,6 +48,8 @@ impl Profile {
     fn reset(&mut self, now: Instant) {
         self.since = Some(now);
         self.guest = Metric::default();
+        self.guest_threads.clear();
+        self.sleep_requests.clear();
         self.host.clear();
     }
 }
@@ -104,12 +108,38 @@ pub fn begin_exact() -> Option<Sample> {
         weight: 1,
     })
 }
-pub fn end_guest(sample: Option<Sample>) {
+pub fn end_guest(sample: Option<Sample>, thread: usize) {
     if let Some(sample) = sample {
         let elapsed = sample.start.elapsed();
         #[cfg(all(target_os = "ios", feature = "ios-perf-capture"))]
         crate::ios_frame_stages::guest(elapsed, sample.weight);
-        PROFILE.with(|p| p.borrow_mut().guest.add(elapsed, sample.weight));
+        PROFILE.with(|p| {
+            let mut p = p.borrow_mut();
+            p.guest.add(elapsed, sample.weight);
+            p.guest_threads
+                .entry(thread)
+                .or_default()
+                .add(elapsed, sample.weight);
+        });
+    }
+}
+
+pub fn requested_sleep(thread: usize, duration: Duration) {
+    if enabled() {
+        PROFILE.with(|p| {
+            p.borrow_mut()
+                .sleep_requests
+                .entry(thread)
+                .or_default()
+                .add(duration, 1);
+        });
+    }
+}
+
+#[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+pub fn start_capture_window() {
+    if enabled() {
+        PROFILE.with(|p| p.borrow_mut().reset(Instant::now()));
     }
 }
 pub fn end_host(symbol: &'static str, sample: Option<Sample>) {
@@ -163,21 +193,47 @@ pub fn present(frame: u64, _presenting_thread: usize) {
             .map(|(&s, m)| (s, m.samples, m.calls, m.elapsed, m.max))
             .collect();
         rows.sort_unstable_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(b.0)));
-        rows.truncate(12);
+        let mut sampled_rows = 0;
+        rows.retain(|(symbol, ..)| {
+            if symbol.starts_with('<') {
+                true
+            } else {
+                sampled_rows += 1;
+                sampled_rows <= 12
+            }
+        });
+        let mut threads: Vec<_> = p.guest_threads.iter()
+            .map(|(&id, metric)| (id, metric.samples, metric.elapsed, metric.max))
+            .collect();
+        threads.sort_unstable_by_key(|&(id, _, elapsed, _)| (std::cmp::Reverse(elapsed), id));
+        threads.truncate(8);
+        let mut sleeps: Vec<_> = p.sleep_requests.iter()
+            .map(|(&id, metric)| (id, metric.calls, metric.elapsed, metric.max))
+            .collect();
+        sleeps.sort_unstable_by_key(|&(id, _, elapsed, _)| (std::cmp::Reverse(elapsed), id));
+        sleeps.truncate(8);
         let result = (
             window,
             p.guest.samples,
             p.guest.calls,
             p.guest.elapsed,
             rows,
+            threads,
+            sleeps,
         );
         p.reset(now);
         Some(result)
     });
-    if let Some((window, samples, runs, guest, rows)) = report {
+    if let Some((window, samples, runs, guest, rows, threads, sleeps)) = report {
         log!("[DSexecution] frame={} sample_shift={} window_ms={:.3} estimated_guest_jit_ms={:.3} estimated_guest_runs={} guest_samples={} host_rows=estimated_inclusive_completed_wall_not_cpu", frame,sample_shift(),window.as_secs_f64()*1000.0,guest.as_secs_f64()*1000.0,runs,samples);
         for (symbol, samples, calls, elapsed, max) in rows {
             log!("[DSexecution] host symbol={} samples={} estimated_calls={} estimated_inclusive_ms={:.3} sample_max_ms={:.3}",symbol,samples,calls,elapsed.as_secs_f64()*1000.0,max.as_secs_f64()*1000.0);
+        }
+        for (id, samples, elapsed, max) in threads {
+            log!("[DSexecution] guest thread={id} samples={samples} estimated_execution_ms={:.3} sample_max_ms={:.3}", elapsed.as_secs_f64() * 1000.0, max.as_secs_f64() * 1000.0);
+        }
+        for (id, calls, elapsed, max) in sleeps {
+            log!("[DSexecution] sleep_request thread={id} calls={calls} requested_ms={:.3} requested_max_ms={:.3}", elapsed.as_secs_f64() * 1000.0, max.as_secs_f64() * 1000.0);
         }
     }
 }

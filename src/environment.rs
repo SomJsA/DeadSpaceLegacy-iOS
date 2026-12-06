@@ -1322,6 +1322,7 @@ impl Environment {
             self.current_thread,
             duration
         );
+        crate::ds_execution_profile::requested_sleep(self.current_thread, duration);
         let until = Instant::now().checked_add(duration).unwrap();
         self.yield_thread(ThreadBlock::Sleeping(until));
     }
@@ -2372,7 +2373,7 @@ impl Environment {
                 let state = self
                     .cpu
                     .run_or_step(&mut self.mem, self.remaining_ticks.as_mut());
-                crate::ds_execution_profile::end_guest(profile_start);
+                crate::ds_execution_profile::end_guest(profile_start, self.current_thread);
                 match self.handle_cpu_state(state) {
                     ThreadNextAction::Continue => {}
                     ThreadNextAction::ReturnToHost => return,
