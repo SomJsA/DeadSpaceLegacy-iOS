@@ -4141,10 +4141,11 @@ impl Window {
     pub(crate) fn observe_ios_gameplay_swap(
         &self,
         guest_frame: u64,
+        path: crate::ios_gameplay_swaps::PresentationPath,
         composition_size: (u32, u32),
         viewport: (u32, u32, u32, u32),
     ) {
-        crate::ios_gameplay_swaps::record(guest_frame);
+        crate::ios_gameplay_swaps::record(guest_frame, path);
         if crate::ios_gameplay_swaps::trial_hud_enabled() {
             crate::ios_gameplay_swaps::show_trial_hud(
                 self.window.raw(),

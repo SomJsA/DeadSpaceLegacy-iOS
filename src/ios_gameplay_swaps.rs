@@ -17,6 +17,8 @@ extern "C" {
         fps: f64,
         p95_ms: f64,
         p99_ms: f64,
+        presentation_path: PresentationPath,
+        last_frame_age_ms: u32,
         source_width: u32,
         source_height: u32,
         view_x: u32,
@@ -26,16 +28,28 @@ extern "C" {
     ) -> bool;
 }
 
+#[derive(Clone, Copy, Default)]
+#[repr(u32)]
+pub(crate) enum PresentationPath {
+    #[default]
+    Unknown = 0,
+    Direct = 1,
+    GpuCopy = 2,
+    CpuReadback = 3,
+}
+
 /// Completion timestamps for distinct frames submitted by the compositor.
 #[derive(Default)]
 struct FrameWindow {
     last_frame: Option<Instant>,
+    last_path: PresentationPath,
     intervals: VecDeque<(Instant, Duration)>,
     last_refresh: Option<Instant>,
 }
 
 impl FrameWindow {
-    fn push(&mut self, now: Instant) {
+    fn push(&mut self, now: Instant, path: PresentationPath) {
+        self.last_path = path;
         if let Some(last) = self.last_frame.replace(now) {
             let interval = now.duration_since(last);
             if !interval.is_zero() {
@@ -101,20 +115,20 @@ pub(crate) fn show_trial_hud(
 ) {
     TRIAL_FRAMES.with_borrow_mut(|frames| {
         let now = Instant::now();
-        if frames.last_frame.is_none()
-            || frames
-                .last_refresh
-                .is_some_and(|last| now.duration_since(last) < HUD_REFRESH)
-        {
+        let Some(last_frame) = frames.last_frame else { return };
+        if frames.last_refresh.is_some_and(|last| now.duration_since(last) < HUD_REFRESH) {
             return;
         }
         let (fps, p95_ms, p99_ms) = frames.stats(now);
+        let age_ms = now.duration_since(last_frame).as_millis().try_into().unwrap_or(u32::MAX);
         let shown = unsafe {
             touchhle_ios_trial_hud_present(
                 window,
                 fps,
                 p95_ms,
                 p99_ms,
+                frames.last_path,
+                age_ms,
                 source_width,
                 source_height,
                 x,
@@ -212,7 +226,7 @@ pub(crate) fn enabled() -> bool {
     })
 }
 
-pub(crate) fn record(guest_frame: u64) {
+pub(crate) fn record(guest_frame: u64, path: PresentationPath) {
     let Some(sequence) = COUNTER.record(guest_frame) else {
         return;
     };
@@ -223,7 +237,7 @@ pub(crate) fn record(guest_frame: u64) {
     }
     let now = Instant::now();
     if hud {
-        TRIAL_FRAMES.with_borrow_mut(|frames| frames.push(now));
+        TRIAL_FRAMES.with_borrow_mut(|frames| frames.push(now, path));
     }
     if let Some(trace) = trace {
         // The sequence exposes dropped samples without blocking the render
@@ -258,9 +272,9 @@ mod tests {
         chapter(12);
         foreground(false);
         assert_eq!(playtest_activity(), (1, 80, 12, 0));
-        record(101);
-        record(101);
-        record(102);
+        record(101, PresentationPath::GpuCopy);
+        record(101, PresentationPath::CpuReadback);
+        record(102, PresentationPath::Direct);
         let first = trace.try_recv().unwrap();
         let second = trace.try_recv().unwrap();
         assert_eq!((first.sequence, first.guest_frame), (1, 101));
@@ -274,11 +288,12 @@ mod tests {
         let start = Instant::now();
         let mut frames = FrameWindow::default();
         for tick in 0..=20 {
-            frames.push(start + Duration::from_millis(10 * tick));
+            frames.push(start + Duration::from_millis(10 * tick), PresentationPath::Direct);
         }
         let stalled = start + Duration::from_millis(400);
-        frames.push(stalled);
+        frames.push(stalled, PresentationPath::GpuCopy);
         assert_eq!(frames.stats(stalled), (52.5, 10.0, 200.0));
+        assert!(matches!(frames.last_path, PresentationPath::GpuCopy));
         assert_eq!(
             frames.stats(stalled + HUD_WINDOW + Duration::from_millis(1)),
             (0.0, 0.0, 0.0),

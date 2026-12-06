@@ -43,6 +43,7 @@ struct SwapContent {
     live_draw: Option<crate::ios_surface_present::LiveDirectDraw>,
     live_gameplay_visible: bool,
     guest_frame: u64,
+    path: crate::ios_gameplay_swaps::PresentationPath,
 }
 
 struct MiscGlObjects {
@@ -490,15 +491,18 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
     let _swap_returned = window.swap_window();
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     if _swap_returned {
+        use crate::ios_gameplay_swaps::PresentationPath;
         if let Some(draw) = swap_content.live_draw {
             let burst_frame =
                 crate::ios_surface_present::live_direct_compositor_swap_returned(draw);
-            if swap_content.live_gameplay_visible {
-                swap_content.guest_frame = swap_content.guest_frame.max(burst_frame);
+            if swap_content.live_gameplay_visible && burst_frame > swap_content.guest_frame {
+                swap_content.guest_frame = burst_frame;
+                swap_content.path = PresentationPath::Direct;
             }
         }
         window.observe_ios_gameplay_swap(
             swap_content.guest_frame,
+            swap_content.path,
             (fb_width, fb_height),
             present_frame_args.0,
         );
@@ -881,10 +885,11 @@ unsafe fn composite_layer_recursive(
         );
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
         {
+            use crate::ios_gameplay_swaps::PresentationPath;
             let visible = opacity > 0.0
                 && host_obj.bounds.size.width > 0.0
                 && host_obj.bounds.size.height > 0.0;
-            let guest_frame = if let Some(frame) = host_obj.surface_frame.as_ref() {
+            let (guest_frame, path) = if let Some(frame) = host_obj.surface_frame.as_ref() {
                 if let Some(trace) = frame.trace.as_ref() {
                     trace.consumed(Instant::now());
                 }
@@ -894,16 +899,17 @@ unsafe fn composite_layer_recursive(
                     swap_content.live_draw = Some(draw);
                     swap_content.live_gameplay_visible |= visible;
                 }
-                frame.guest_frame
+                (frame.guest_frame, PresentationPath::GpuCopy)
             } else if host_obj.presented_pixels.is_some() {
-                host_obj.presented_pixel_guest_frame
+                (host_obj.presented_pixel_guest_frame, PresentationPath::CpuReadback)
             } else {
-                0
+                (0, PresentationPath::Unknown)
             };
-            if guest_frame != 0 && visible {
+            if visible && guest_frame > swap_content.guest_frame {
                 // A swap contains a single composite even when the traversal
                 // draws the gameplay texture more than once.
-                swap_content.guest_frame = swap_content.guest_frame.max(guest_frame);
+                swap_content.guest_frame = guest_frame;
+                swap_content.path = path;
             }
         }
         if substitute_alpha {

@@ -131,7 +131,29 @@ bool touchhle_ios_trial_hud_enabled(void) {
     return [value isKindOfClass:NSNumber.class] && [value boolValue];
 }
 
+static char trialDiagnosticsKey;
+
+static NSString *trialPresentationPath(uint32_t path, bool chinese) {
+    switch (path) {
+        case 1: return chinese ? @"直渲" : @"Direct";
+        case 2: return chinese ? @"GPU 复制" : @"GPU copy";
+        case 3: return chinese ? @"CPU 读回" : @"CPU readback";
+        default: return chinese ? @"待确认" : @"Unknown";
+    }
+}
+
+static NSString *trialThermalState(NSProcessInfoThermalState state, bool chinese) {
+    switch (state) {
+        case NSProcessInfoThermalStateNominal: return chinese ? @"正常" : @"Nominal";
+        case NSProcessInfoThermalStateFair: return chinese ? @"升温" : @"Fair";
+        case NSProcessInfoThermalStateSerious: return chinese ? @"较热" : @"Serious";
+        case NSProcessInfoThermalStateCritical: return chinese ? @"过热" : @"Critical";
+        default: return chinese ? @"未知" : @"Unknown";
+    }
+}
+
 bool touchhle_ios_trial_hud_present(SDL_Window *window, double fps, double p95, double p99,
+                                  uint32_t presentationPath, uint32_t lastFrameAgeMs,
                                   uint32_t sourceWidth, uint32_t sourceHeight,
                                   uint32_t x, uint32_t y, uint32_t width, uint32_t height) {
     if (![NSThread isMainThread]) return false;
@@ -143,7 +165,7 @@ bool touchhle_ios_trial_hud_present(SDL_Window *window, double fps, double p95, 
         UILabel *label = objc_getAssociatedObject(host, &trialLabelKey);
         if (!label) {
             label = textLabel([UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightSemibold],
-                              NSTextAlignmentLeft, 2);
+                              NSTextAlignmentLeft, 3);
             label.backgroundColor = [UIColor colorWithWhite:0 alpha:0.76];
             label.layer.cornerRadius = 5.0;
             label.clipsToBounds = YES;
@@ -189,8 +211,25 @@ bool touchhle_ios_trial_hud_present(SDL_Window *window, double fps, double p95, 
         NSString *metrics = p95 > 0.0
             ? [NSString stringWithFormat:@"FPS %.1f   P95 %.1f ms   P99 %.1f ms", fps, p95, p99]
             : @"FPS ...   P95 ...   P99 ...";
-        label.text = [NSString stringWithFormat:@"  %@  \n  Render %u×%u  ·  View %u×%u  ",
-                      metrics, sourceWidth, sourceHeight, width, height];
+        bool chinese = touchhle_ios_text_is_chinese();
+        NSProcessInfo *info = NSProcessInfo.processInfo;
+        NSProcessInfoThermalState thermal = info.thermalState;
+        bool lowPower = info.isLowPowerModeEnabled;
+        NSString *path = trialPresentationPath(presentationPath, chinese);
+        NSString *heat = trialThermalState(thermal, chinese);
+        NSString *power = lowPower ? (chinese ? @"  ·  低电量模式" : @"  ·  Low Power") : @"";
+        NSString *stale = lastFrameAgeMs >= 1500
+            ? [NSString stringWithFormat:(chinese ? @"  ·  %.1f 秒无新帧" : @"  ·  No new frame %.1fs"), lastFrameAgeMs / 1000.0]
+            : @"";
+        NSString *diagnostics = [NSString stringWithFormat:@"path=%u thermal=%ld low_power=%u",
+                                 presentationPath, (long)thermal, (unsigned int)lowPower];
+        if (![diagnostics isEqualToString:objc_getAssociatedObject(host, &trialDiagnosticsKey)]) {
+            fprintf(stderr, "[IOSTrialHUD] %s\n", diagnostics.UTF8String);
+            objc_setAssociatedObject(host, &trialDiagnosticsKey, diagnostics, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        label.text = [NSString stringWithFormat:@"  %@  \n  Render %u×%u  ·  View %u×%u  \n  %@ %@  ·  %@ %@%@%@  ",
+                      metrics, sourceWidth, sourceHeight, width, height,
+                      chinese ? @"呈现" : @"Path", path, chinese ? @"热态" : @"Thermal", heat, power, stale];
         label.hidden = NO;
     }
     return true;
