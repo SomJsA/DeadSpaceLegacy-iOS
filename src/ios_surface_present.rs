@@ -1810,7 +1810,11 @@ fn finish_live_direct_frame(reason: &str, present_owner: Option<u32>) -> bool {
                 PRESENT_GPU_COPYBACK.fetch_add(1, Ordering::Relaxed);
                 if normal_direct() {
                     discard_warmed_direct_attachment(None);
-                    rearm_normal_direct(frame.previous_present.saturating_add(60));
+                    // An established burst has already recycled its IOSurface
+                    // slots. Retry after one stock frame and a newly verified
+                    // full clear. Keep the longer backoff for early failures.
+                    let retry_frames = if frame.burst_step > 3 { 2 } else { 60 };
+                    rearm_normal_direct(previous_present.saturating_add(retry_frames));
                 } else {
                     schedule_direct_retry(frame, reason, started);
                 }
@@ -1973,7 +1977,11 @@ pub(crate) fn live_direct_before_bind(target: u32, framebuffer: u32) -> bool {
                 }
             }
     } else {
-        finish_live_direct_frame("bind", None)
+        let restored = finish_live_direct_frame("bind", None);
+        if restored {
+            log!("[IOSPerf] IOSurface direct exit binding target={target:#x} framebuffer={framebuffer}");
+        }
+        restored
     }
 }
 
