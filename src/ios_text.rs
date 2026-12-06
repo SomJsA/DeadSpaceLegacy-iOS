@@ -16,6 +16,8 @@ extern "C" {
         subtitle: *const c_char,
         chapter: *const c_char,
         objective: *const c_char,
+        style_json: *const c_char,
+        stretch: bool,
         revision: u64,
     ) -> bool;
 }
@@ -76,6 +78,7 @@ impl TextCatalog {
 struct LaunchText {
     flags: u32,
     catalog: TextCatalog,
+    stretch: bool,
 }
 
 static TEXT: OnceLock<LaunchText> = OnceLock::new();
@@ -111,7 +114,8 @@ pub fn configure() {
             std::env::set_var(key, "1");
         }
     }
-    let _ = TEXT.set(LaunchText { flags, catalog });
+    let stretch = std::env::var("TOUCHHLE_DS_VIEWPORT_STRETCH").as_deref() == Ok("1");
+    let _ = TEXT.set(LaunchText { flags, catalog, stretch });
 }
 
 pub(crate) fn present(window: *mut sdl2_sys::SDL_Window) {
@@ -131,7 +135,13 @@ pub(crate) fn present(window: *mut sdl2_sys::SDL_Window) {
             }
         }
         let ptr = |index: usize| visible.labels[index].as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
-        let ready = unsafe { touchhle_ios_text_present(window, ptr(0), ptr(1), ptr(2), visible.revision) };
+        let style = concat!(include_str!("ds_overlay_default.json"), "\0");
+        let ready = unsafe {
+            touchhle_ios_text_present(
+                window, ptr(0), ptr(1), ptr(2), style.as_ptr().cast(),
+                settings.stretch, visible.revision,
+            )
+        };
         if ready != visible.was_ready {
             ds_subtitle_overlay::ios_set_ready(ready && settings.flags & SUBTITLE != 0);
             ds_chapter_overlay::ios_set_ready(ready && settings.flags & CHAPTER != 0);

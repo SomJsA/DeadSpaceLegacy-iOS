@@ -396,15 +396,15 @@ impl AotCpu {
     }
 
     pub fn note_host_arm_patch(&mut self, address: u32, instruction: u32) {
-        match instruction {
-            ARM_NOP | ARM_BKPT => {
-                self.arm_patches.insert(address, instruction);
-            }
-            // A compatibility hook restoring the original instruction
-            // again uses its statically compiled implementation.
-            _ => {
-                self.arm_patches.remove(&address);
-            }
+        let simple_patch = matches!(instruction, ARM_NOP | ARM_BKPT);
+        #[cfg(any(target_os = "ios", test))]
+        let simple_patch =
+            simple_patch || crate::ds_subtitle_policy::aot_skip_target(address, instruction).is_some();
+        if simple_patch {
+            self.arm_patches.insert(address, instruction);
+        } else {
+            // Restoring the original instruction resumes its compiled code.
+            self.arm_patches.remove(&address);
         }
     }
 
@@ -532,7 +532,11 @@ impl AotCpu {
                         if read_word(mem, pc) != Some(instruction) {
                             break fault(pc, false, read_word(mem, pc), "host ARM patch differs");
                         }
-                        frame.regs[Cpu::PC] = pc.wrapping_add(4);
+                        let next = pc.wrapping_add(4);
+                        #[cfg(any(target_os = "ios", test))]
+                        let next = crate::ds_subtitle_policy::aot_skip_target(pc, instruction)
+                            .unwrap_or(next);
+                        frame.regs[Cpu::PC] = next;
                         frame.ticks_left -= 1;
                         if COUNT {
                             self.profile.as_mut().unwrap().counters.patch_ticks += 1;
@@ -1530,6 +1534,30 @@ mod tests {
         assert_eq!(cpu.context.regs[0], 11);
         assert_eq!(cpu.context.regs[Cpu::PC], 0x100c);
         assert_eq!(budget, 0);
+    }
+
+    #[test]
+    fn subtitle_draw_gates_branch_and_then_restore_compiled_execution() {
+        for (site, original, skip) in crate::ds_subtitle_policy::SITES {
+            let mut cpu = AotCpu::new(false);
+            let mut mem = Mem::new();
+            cpu.context.regs[Cpu::PC] = site;
+            cpu.context.cpsr &= !(1 << 30); // Original BEQ would not branch with Z clear.
+            cpu.note_host_arm_patch(site + 4, skip);
+            assert!(!cpu.arm_patches.contains_key(&(site + 4)));
+            cpu.note_host_arm_patch(site, skip);
+            mem.bytes_at_mut(Ptr::from_bits(site), 4).copy_from_slice(&skip.to_le_bytes());
+            let mut budget = 1;
+            assert_eq!(cpu.run(&mut mem, Some(&mut budget), |_, _| None, |_| None), CpuState::Normal);
+            assert_eq!(
+                Some(cpu.context.regs[Cpu::PC]),
+                crate::ds_subtitle_policy::aot_skip_target(site, skip)
+            );
+            assert_eq!(budget, 0);
+
+            cpu.note_host_arm_patch(site, original);
+            assert!(!cpu.arm_patches.contains_key(&site));
+        }
     }
 
     #[test]

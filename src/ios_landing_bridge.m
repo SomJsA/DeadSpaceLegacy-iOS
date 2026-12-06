@@ -118,6 +118,26 @@ typedef struct {
 typedef bool (*TouchHLEFolderAccess)(const char *, void *);
 static NSString *const textureTierKey = @"DSTextureTier";
 
+extern bool touchhle_ios_text_is_chinese(void);
+
+static NSString *localized(NSString *english, NSString *chinese) {
+    return touchhle_ios_text_is_chinese() ? chinese : english;
+}
+
+static UIColor *launcherColor(unsigned int rgb) {
+    return [UIColor colorWithRed:((rgb >> 16) & 255) / 255.0
+                           green:((rgb >> 8) & 255) / 255.0
+                            blue:(rgb & 255) / 255.0 alpha:1];
+}
+
+// Shared palette with the Android launcher.
+static const unsigned int launcherBackground = 0x070b11;
+static const unsigned int launcherPanel = 0x0c151e;
+static const unsigned int launcherAlt = 0x11202b;
+static const unsigned int launcherLine = 0x27414f;
+static const unsigned int launcherAccent = 0x66e0e8;
+static const unsigned int launcherText = 0xebf7f9;
+
 static UIMenu *numberMenu(NSString *title, NSString *key, NSArray<NSString *> *labels,
                           NSArray<NSNumber *> *values, NSInteger preset) {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
@@ -140,7 +160,8 @@ static UIMenu *numberMenu(NSString *title, NSString *key, NSArray<NSString *> *l
 static UIMenu *textLayerMenu(void) {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     NSInteger mask = [defaults integerForKey:@"DSHostTextLayers"];
-    NSArray<NSString *> *titles = @[@"Subtitles", @"Chapter Titles", @"Objectives"];
+    NSArray<NSString *> *titles = @[localized(@"Subtitles", @"字幕"),
+        localized(@"Chapter Titles", @"章节标题"), localized(@"Objectives", @"任务目标")];
     NSMutableArray<UIAction *> *actions = [NSMutableArray arrayWithCapacity:titles.count];
     for (NSUInteger index = 0; index < titles.count; index++) {
         NSInteger bit = 1 << index;
@@ -153,13 +174,27 @@ static UIMenu *textLayerMenu(void) {
         action.state = (mask & bit) ? UIMenuElementStateOn : UIMenuElementStateOff;
         [actions addObject:action];
     }
-    return [UIMenu menuWithTitle:@"HD Text" children:actions];
+    return [UIMenu menuWithTitle:localized(@"HD Text", @"高清文字") children:actions];
 }
 
-static UIButton *launcherButton(NSString *title, NSString *identifier) {
+static UIButton *launcherButton(NSString *title, NSString *identifier, BOOL primary) {
     UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
-    UIButtonConfiguration *configuration = [UIButtonConfiguration tintedButtonConfiguration];
+    UIButtonConfiguration *configuration = [UIButtonConfiguration filledButtonConfiguration];
     configuration.title = title;
+    configuration.baseForegroundColor = launcherColor(primary ? launcherBackground : launcherText);
+    configuration.baseBackgroundColor = launcherColor(primary ? launcherAccent : launcherAlt);
+    UIBackgroundConfiguration *background = configuration.background;
+    background.strokeColor = launcherColor(primary ? launcherAccent : launcherLine);
+    background.strokeWidth = 1;
+    background.cornerRadius = 7;
+    configuration.background = background;
+    configuration.titleLineBreakMode = NSLineBreakByWordWrapping;
+    configuration.contentInsets = NSDirectionalEdgeInsetsMake(5, 4, 5, 4);
+    configuration.titleTextAttributesTransformer = ^NSDictionary *(NSDictionary *attributes) {
+        NSMutableDictionary *updated = [NSMutableDictionary dictionaryWithDictionary:attributes];
+        updated[NSFontAttributeName] = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+        return updated;
+    };
     button.configuration = configuration;
     button.accessibilityIdentifier = identifier;
     [button.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
@@ -282,50 +317,78 @@ bool touchhle_ios_landing_set(SDL_Window *sdlWindow, const char *text, const cha
         }
         overlay = [[TouchHLEHostOverlay alloc] initWithFrame:CGRectZero];
         overlay.translatesAutoresizingMaskIntoConstraints = NO;
+        overlay.backgroundColor = launcherColor(launcherBackground);
+        overlay.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
 
-        UILabel *label = [[UILabel alloc] init];
-        label.translatesAutoresizingMaskIntoConstraints = NO;
+        UILabel *brand = [[[UILabel alloc] init] autorelease];
+        brand.text = @"DEAD SPACE";
+        brand.font = [UIFont monospacedSystemFontOfSize:25 weight:UIFontWeightBold];
+        brand.textColor = launcherColor(launcherText);
+        brand.accessibilityTraits |= UIAccessibilityTraitHeader;
+        UILabel *section = [[[UILabel alloc] init] autorelease];
+        section.text = localized(@"GAME DATA", @"游戏资料");
+        section.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+        section.textColor = launcherColor(launcherAccent);
+        section.accessibilityTraits |= UIAccessibilityTraitHeader;
+        UILabel *label = [[[UILabel alloc] init] autorelease];
         label.userInteractionEnabled = NO;
         label.numberOfLines = 0;
-        label.textAlignment = NSTextAlignmentCenter;
-        label.textColor = [UIColor whiteColor];
-        label.backgroundColor = [UIColor clearColor];
-        label.font = [UIFont systemFontOfSize:25 weight:UIFontWeightMedium];
+        label.textColor = launcherColor(launcherText);
+        label.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
         label.text = [NSString stringWithUTF8String:text];
         overlay.messageLabel = label;
+
+        UIStackView *card = [[[UIStackView alloc] initWithArrangedSubviews:@[section, label]] autorelease];
+        card.axis = UILayoutConstraintAxisVertical;
+        card.spacing = 6;
+        card.layoutMarginsRelativeArrangement = YES;
+        card.layoutMargins = UIEdgeInsetsMake(14, 14, 14, 14);
+        card.backgroundColor = launcherColor(launcherPanel);
+        card.layer.borderColor = launcherColor(launcherLine).CGColor;
+        card.layer.borderWidth = 1;
+        card.layer.cornerRadius = 8;
+        UIStackView *body = [[[UIStackView alloc] initWithArrangedSubviews:@[brand, card]] autorelease];
+        body.translatesAutoresizingMaskIntoConstraints = NO;
+        body.axis = UILayoutConstraintAxisVertical;
+        body.spacing = 14;
+        UIScrollView *scroll = [[[UIScrollView alloc] init] autorelease];
+        scroll.translatesAutoresizingMaskIntoConstraints = NO;
+        [scroll addSubview:body];
 
         TouchHLESettingsButton *button = [[TouchHLESettingsButton alloc] initWithFrame:CGRectZero];
         button.translatesAutoresizingMaskIntoConstraints = NO;
         UIButtonConfiguration *configuration = [UIButtonConfiguration plainButtonConfiguration];
-        configuration.title = @"Host Settings";
+        configuration.title = localized(@"Host Settings", @"宿主设置");
         configuration.subtitle = [NSString stringWithUTF8String:subtitle];
-        configuration.baseForegroundColor = [UIColor systemCyanColor];
+        configuration.baseForegroundColor = launcherColor(launcherAccent);
         button.configuration = configuration;
         button.accessibilityIdentifier = @"host-settings-button";
-        button.accessibilityHint = @"Opens this app's page in iOS Settings";
+        button.accessibilityHint = localized(@"Opens this app's page in iOS Settings", @"打开此应用的系统设置");
         [button addTarget:button action:@selector(openHostSettings)
             forControlEvents:UIControlEventPrimaryActionTriggered];
 
-        overlay.play = launcherButton(@"Play", @"launcher-play");
-        overlay.importGame = launcherButton(@"Import", @"launcher-import");
+        overlay.play = launcherButton(localized(@"Play", @"启动游戏"), @"launcher-play", YES);
+        overlay.importGame = launcherButton(localized(@"Import", @"导入"), @"launcher-import", NO);
         [overlay.play addTarget:overlay action:@selector(startGame)
             forControlEvents:UIControlEventPrimaryActionTriggered];
         [overlay.importGame addTarget:overlay action:@selector(chooseGame)
             forControlEvents:UIControlEventPrimaryActionTriggered];
-        overlay.saves = launcherButton(@"Saves", @"launcher-saves");
+        overlay.saves = launcherButton(localized(@"Saves", @"存档"), @"launcher-saves", NO);
         overlay.saves.showsMenuAsPrimaryAction = YES;
         NSMutableArray<UIAction *> *slots = [NSMutableArray arrayWithCapacity:3];
         for (int32_t slot = 0; slot < 3; slot++) {
-            [slots addObject:[UIAction actionWithTitle:[NSString stringWithFormat:@"Story Slot %d", slot + 1]
+            [slots addObject:[UIAction actionWithTitle:[NSString stringWithFormat:localized(@"Story Slot %d", @"剧情存档 %d"), slot + 1]
                 image:nil identifier:nil handler:^(UIAction *action) {
                     (void)action;
                     saveSlotRequest = slot;
                 }]];
         }
-        UIMenu *editor = [UIMenu menuWithTitle:@"Save Editor" children:slots];
+        UIMenu *editor = [UIMenu menuWithTitle:localized(@"Save Editor", @"存档编辑器") children:slots];
         NSArray<NSString *> *folderLabels = @[
-            @"Export Game and Saves", @"Export Game, Saves and HD Textures",
-            @"Rescue Saves and Settings", @"Restore Data Folder",
+            localized(@"Export Game and Saves", @"导出游戏与存档"),
+            localized(@"Export Game, Saves and HD Textures", @"导出游戏、存档和高清纹理"),
+            localized(@"Rescue Saves and Settings", @"抢救存档与设置"),
+            localized(@"Restore Data Folder", @"恢复游戏资料夹"),
         ];
         // Under manual retain/release, a __block reference does not retain the
         // view through the menu that it owns.
@@ -344,10 +407,11 @@ bool touchhle_ios_landing_set(SDL_Window *sdlWindow, const char *text, const cha
                     if (!root || root.presentedViewController) return;
                     UIAlertController *hint = [UIAlertController
                         alertControllerWithTitle:folderLabels[i]
-                        message:@"Choose iCloud Drive or another Files provider outside this app."
+                        message:localized(@"Choose iCloud Drive or another Files provider outside this app.",
+                            @"请选择 iCloud Drive 或其他独立于本应用的文件位置。")
                         preferredStyle:UIAlertControllerStyleAlert];
-                    [hint addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-                    [hint addAction:[UIAlertAction actionWithTitle:@"Choose Folder" style:UIAlertActionStyleDefault
+                    [hint addAction:[UIAlertAction actionWithTitle:localized(@"Cancel", @"取消") style:UIAlertActionStyleCancel handler:nil]];
+                    [hint addAction:[UIAlertAction actionWithTitle:localized(@"Choose Folder", @"选择文件夹") style:UIAlertActionStyleDefault
                         handler:^(UIAlertAction *confirm) {
                             (void)confirm;
                             TouchHLEHostOverlay *activeOverlay = owner;
@@ -357,29 +421,30 @@ bool touchhle_ios_landing_set(SDL_Window *sdlWindow, const char *text, const cha
                     [root presentViewController:hint animated:YES completion:nil];
                 }]];
         }
-        UIMenu *portability = [UIMenu menuWithTitle:@"Data Folder" children:folderItems];
+        UIMenu *portability = [UIMenu menuWithTitle:localized(@"Data Folder", @"游戏资料夹") children:folderItems];
         overlay.saves.menu = [UIMenu menuWithChildren:@[editor, portability]];
-        UIButton *options = launcherButton(@"Options", @"launcher-options");
+        UIButton *options = launcherButton(localized(@"Options", @"选项"), @"launcher-options", NO);
         options.showsMenuAsPrimaryAction = YES;
         options.menu = [UIMenu menuWithChildren:@[
             [UIDeferredMenuElement elementWithUncachedProvider:^(void (^complete)(NSArray<UIMenuElement *> *)) {
                 NSMutableArray<UIMenuElement *> *items = [NSMutableArray arrayWithArray:@[
-                    numberMenu(@"Frame Rate", @"DSHostFrameRateLimit",
-                        @[@"Unlimited", @"Game Options", @"30 FPS", @"60 FPS", @"70 FPS"],
+                    numberMenu(localized(@"Frame Rate", @"帧率"), @"DSHostFrameRateLimit",
+                        @[localized(@"Unlimited", @"无上限"), localized(@"Game Options", @"游戏设置"), @"30 FPS", @"60 FPS", @"70 FPS"],
                         @[@(-1), @0, @30, @60, @70], -1),
-                    numberMenu(@"Advanced Lighting", nativeEffectsKey,
-                        @[@"On (4S device profile)", @"Off (3GS device profile)"],
+                    numberMenu(localized(@"Advanced Lighting", @"高级光影"), nativeEffectsKey,
+                        @[localized(@"On (4S device profile)", @"开启（4S 设备配置）"),
+                          localized(@"Off (3GS device profile)", @"关闭（3GS 设备配置）")],
                         @[@1, @0], 1),
                     textLayerMenu(),
-                    numberMenu(@"Texture Tier on Import", textureTierKey,
-                        @[@"Original", @"2×", @"4×", @"6×"], @[@0, @2, @4, @6], 2),
+                    numberMenu(localized(@"Texture Tier on Import", @"导入纹理档位"), textureTierKey,
+                        @[localized(@"Original", @"原版"), @"2×", @"4×", @"6×"], @[@0, @2, @4, @6], 2),
                 ]];
                 if (includedGamePresent && localGamePresent) {
-                    UIAction *included = [UIAction actionWithTitle:@"Use Included Game" image:nil identifier:nil
+                    UIAction *included = [UIAction actionWithTitle:localized(@"Use Included Game", @"使用内置游戏") image:nil identifier:nil
                         handler:^(UIAction *action) { (void)action; gameSourceRequest = 1; }];
-                    UIAction *local = [UIAction actionWithTitle:@"Use Local Game" image:nil identifier:nil
+                    UIAction *local = [UIAction actionWithTitle:localized(@"Use Local Game", @"使用本地游戏") image:nil identifier:nil
                         handler:^(UIAction *action) { (void)action; gameSourceRequest = 2; }];
-                    [items addObject:[UIMenu menuWithTitle:@"Game Data" children:@[included, local]]];
+                    [items addObject:[UIMenu menuWithTitle:localized(@"Game Data", @"游戏资料") children:@[included, local]]];
                 }
                 complete(items);
             }]
@@ -390,22 +455,22 @@ bool touchhle_ios_landing_set(SDL_Window *sdlWindow, const char *text, const cha
         actions.axis = UILayoutConstraintAxisHorizontal;
         actions.distribution = UIStackViewDistributionFillEqually;
         actions.spacing = 8;
-        [overlay addSubview:label];
+        [overlay addSubview:scroll];
         [overlay addSubview:actions];
         [overlay addSubview:button];
-        // Keep the instructions centered when there is space. Move them up
-        // when the footer needs room, including in landscape.
-        NSLayoutConstraint *centerMessage = [label.centerYAnchor constraintEqualToAnchor:overlay.centerYAnchor];
-        centerMessage.priority = UILayoutPriorityDefaultLow;
         [NSLayoutConstraint activateConstraints:@[
-            [label.leadingAnchor constraintEqualToAnchor:overlay.leadingAnchor constant:32],
-            [label.trailingAnchor constraintEqualToAnchor:overlay.trailingAnchor constant:-32],
-            [label.topAnchor constraintGreaterThanOrEqualToAnchor:overlay.topAnchor constant:12],
-            [label.bottomAnchor constraintLessThanOrEqualToAnchor:actions.topAnchor constant:-8],
+            [scroll.leadingAnchor constraintEqualToAnchor:overlay.leadingAnchor constant:16],
+            [scroll.trailingAnchor constraintEqualToAnchor:overlay.trailingAnchor constant:-16],
+            [scroll.topAnchor constraintEqualToAnchor:overlay.topAnchor constant:14],
+            [scroll.bottomAnchor constraintEqualToAnchor:actions.topAnchor constant:-8],
+            [body.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor],
+            [body.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor],
+            [body.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor],
+            [body.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor],
+            [body.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor],
             [actions.leadingAnchor constraintEqualToAnchor:overlay.leadingAnchor constant:16],
             [actions.trailingAnchor constraintEqualToAnchor:overlay.trailingAnchor constant:-16],
             [actions.bottomAnchor constraintEqualToAnchor:button.topAnchor constant:-8],
-            centerMessage,
             [button.centerXAnchor constraintEqualToAnchor:overlay.centerXAnchor],
             [button.leadingAnchor constraintGreaterThanOrEqualToAnchor:overlay.leadingAnchor constant:16],
             [button.trailingAnchor constraintLessThanOrEqualToAnchor:overlay.trailingAnchor constant:-16],
@@ -417,7 +482,6 @@ bool touchhle_ios_landing_set(SDL_Window *sdlWindow, const char *text, const cha
         [overlay release];
         [actions release];
         [button release];
-        [label release];
     }
     return true;
 }
@@ -486,12 +550,13 @@ void touchhle_ios_landing_show_save(SDL_Window *window, uint32_t slot,
                                    uint32_t present, const uint32_t *values) {
     UIViewController *root = touchhle_ios_window(window).rootViewController;
     if (!root || root.presentedViewController) return;
-    NSString *title = [NSString stringWithFormat:@"Story Slot %u", slot + 1];
+    NSString *title = [NSString stringWithFormat:localized(@"Story Slot %u", @"剧情存档 %u"), slot + 1];
     UIAlertController *editor = [UIAlertController alertControllerWithTitle:title
-        message:@"Credits · Power Nodes · RIG Level (0–4)"
+        message:localized(@"Credits · Power Nodes · RIG Level (0–4)", @"信用点 · 能量节点 · 护甲等级（0–4）")
         preferredStyle:UIAlertControllerStyleAlert];
     const uint32_t initial0 = values[0], initial1 = values[1], initial2 = values[2];
-    NSArray<NSString *> *names = @[@"Credits", @"Power Nodes", @"RIG Level"];
+    NSArray<NSString *> *names = @[localized(@"Credits", @"信用点"),
+        localized(@"Power Nodes", @"能量节点"), localized(@"RIG Level", @"护甲等级")];
     for (NSUInteger field = 0; field < names.count; field++) {
         NSString *name = names[field];
         BOOL available = (present & (1 << field)) != 0;
@@ -505,8 +570,8 @@ void touchhle_ios_landing_show_save(SDL_Window *window, uint32_t slot,
         }];
     }
     NSArray<UITextField *> *fields = editor.textFields;
-    [editor addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    [editor addAction:[UIAlertAction actionWithTitle:@"Save" style:UIAlertActionStyleDefault
+    [editor addAction:[UIAlertAction actionWithTitle:localized(@"Cancel", @"取消") style:UIAlertActionStyleCancel handler:nil]];
+    [editor addAction:[UIAlertAction actionWithTitle:localized(@"Save", @"保存") style:UIAlertActionStyleDefault
         handler:^(UIAlertAction *action) {
             (void)action;
             uint32_t original[] = {initial0, initial1, initial2};
@@ -517,10 +582,10 @@ void touchhle_ios_landing_show_save(SDL_Window *window, uint32_t slot,
                 NSScanner *scan = [NSScanner scannerWithString:fields[field].text ?: @""];
                 long long number = 0;
                 if (![scan scanLongLong:&number] || !scan.isAtEnd || number < 0 || number > limits[field]) {
-                    UIAlertController *error = [UIAlertController alertControllerWithTitle:@"Invalid save value"
-                        message:[NSString stringWithFormat:@"%@ must be in 0–%u.", names[field], limits[field]]
+                    UIAlertController *error = [UIAlertController alertControllerWithTitle:localized(@"Invalid save value", @"存档数值无效")
+                        message:[NSString stringWithFormat:localized(@"%@ must be in 0–%u.", @"%@必须在 0–%u 之间。"), names[field], limits[field]]
                         preferredStyle:UIAlertControllerStyleAlert];
-                    [error addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
+                    [error addAction:[UIAlertAction actionWithTitle:localized(@"OK", @"确定") style:UIAlertActionStyleCancel handler:nil]];
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 350 * NSEC_PER_MSEC),
                         dispatch_get_main_queue(), ^{ [root presentViewController:error animated:YES completion:nil]; });
                     return;

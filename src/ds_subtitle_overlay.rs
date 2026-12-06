@@ -1,8 +1,7 @@
 //! Observe original dialogue timing; replace only mapped subtitle drawing.
-#[path = "ds_subtitle_policy.rs"]
-mod policy;
 use crate::abi::{CallFromHost, GuestFunction};
 use crate::ds_chapter_overlay::{patch, wide, word};
+use crate::ds_subtitle_policy as policy;
 use crate::Environment;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 

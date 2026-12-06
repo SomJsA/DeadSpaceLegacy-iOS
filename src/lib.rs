@@ -62,6 +62,8 @@ mod ds_native_math_profile;
 mod ds_execution_profile;
 #[cfg(any(target_os = "android", target_os = "ios"))]
 mod ds_subtitle_overlay;
+#[cfg(any(target_os = "android", target_os = "ios", all(test, feature = "cpu-aot-strict")))]
+mod ds_subtitle_policy;
 #[cfg(any(target_os = "android", target_os = "ios"))]
 mod ds_objective_overlay;
 mod dyld;

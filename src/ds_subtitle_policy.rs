@@ -4,6 +4,22 @@ pub(crate) const SITES: [(u32, u32, u32); 2] = [
     (0x0018_a1f8, 0x0a00_0033, 0xea00_0033),
 ];
 
+#[cfg(any(all(target_os = "ios", feature = "cpu-aot-strict"), test))]
+pub(crate) fn aot_skip_target(site: u32, instruction: u32) -> Option<u32> {
+    SITES.iter().find_map(|&(address, _, skip)| {
+        (site == address && instruction == skip).then(|| site + 8 + (skip & 0x00ff_ffff) * 4)
+    })
+}
+
+#[test]
+fn aot_skips_only_the_two_native_subtitle_draw_branches() {
+    assert_eq!(aot_skip_target(0x0018_9d64, 0xea00_0008), Some(0x0018_9d8c));
+    assert_eq!(aot_skip_target(0x0018_a1f8, 0xea00_0033), Some(0x0018_a2cc));
+    assert_eq!(aot_skip_target(0x0018_9d64, 0x0a00_0008), None);
+    assert_eq!(aot_skip_target(0x0018_9d68, 0xea00_0008), None);
+    assert_eq!(aot_skip_target(0x0018_a1f8, 0xea00_0008), None);
+}
+
 pub(crate) fn entry(id: &str) -> Option<u32> {
     include_str!("ds_subtitle_ids.txt")
         .lines()

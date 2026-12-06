@@ -2,16 +2,28 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #include "SDL.h"
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 extern UIWindow *touchhle_ios_window(SDL_Window *window);
 
+@interface TouchHLETextCard : UIView
+@property(nonatomic, retain) UILabel *heading;
+@property(nonatomic, retain) UILabel *body;
+@property(nonatomic, retain) NSDictionary *style;
+- (void)placeInViewport:(CGRect)viewport scale:(CGFloat)scale;
+@end
+
 @interface TouchHLEGameText : UIView
-@property(nonatomic, retain) UILabel *subtitle;
-@property(nonatomic, retain) UILabel *chapter;
-@property(nonatomic, retain) UILabel *objective;
+@property(nonatomic, retain) TouchHLETextCard *subtitle;
+@property(nonatomic, retain) TouchHLETextCard *chapter;
+@property(nonatomic, retain) TouchHLETextCard *objective;
+@property(nonatomic) CGFloat aspect;
+@property(nonatomic) CGFloat referenceHeight;
+@property(nonatomic) BOOL stretch;
 @property(nonatomic) uint64_t revision;
 @end
 
@@ -21,6 +33,23 @@ extern UIWindow *touchhle_ios_window(SDL_Window *window);
     [_chapter release];
     [_objective release];
     [super dealloc];
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGRect viewport = self.bounds;
+    if (CGRectIsEmpty(viewport)) return;
+    if (!self.stretch) {
+        CGFloat aspect = viewport.size.width >= viewport.size.height ? self.aspect : 1 / self.aspect;
+        CGFloat width = MIN(viewport.size.width, viewport.size.height * aspect);
+        CGFloat height = width / aspect;
+        viewport = CGRectMake(CGRectGetMidX(viewport) - width / 2,
+                              CGRectGetMidY(viewport) - height / 2, width, height);
+    }
+    CGFloat scale = viewport.size.height / self.referenceHeight;
+    for (TouchHLETextCard *card in @[self.subtitle, self.objective, self.chapter]) {
+        if (!card.hidden) [card placeInViewport:viewport scale:scale];
+    }
 }
 @end
 
@@ -51,71 +80,149 @@ static UILabel *textLabel(UIFont *font, NSTextAlignment alignment, NSInteger lin
     return label;
 }
 
-static TouchHLEGameText *makeTextView(void) {
+static UIColor *cardColor(NSString *hex, CGFloat alpha) {
+    unsigned int rgb = 0;
+    [[NSScanner scannerWithString:[hex substringFromIndex:1]] scanHexInt:&rgb];
+    return [UIColor colorWithRed:((rgb >> 16) & 255) / 255.0
+                           green:((rgb >> 8) & 255) / 255.0
+                            blue:(rgb & 255) / 255.0 alpha:alpha];
+}
+
+@implementation TouchHLETextCard
+- (void)dealloc {
+    [_heading release];
+    [_body release];
+    [_style release];
+    [super dealloc];
+}
+
+- (void)placeInViewport:(CGRect)viewport scale:(CGFloat)scale {
+    NSDictionary *style = self.style;
+    CGFloat width = viewport.size.width * [style[@"width"] doubleValue] / 100;
+    CGFloat maxHeight = viewport.size.height * [style[@"maxHeight"] doubleValue] / 100;
+    CGFloat padding = [style[@"padding"] doubleValue] * scale;
+    CGFloat textWidth = MAX(1, width - 2 * padding);
+    BOOL hasHeading = self.heading.text.length != 0;
+    BOOL isObjective = style[@"label"] != nil;
+    BOOL bottom = [style[@"anchor"] isEqualToString:@"bottom-center"];
+    NSNumber *headingSize = isObjective ? style[@"labelFontSize"] : style[@"secondaryFontSize"];
+    CGFloat headingHeight = 0;
+    CGFloat gap = 0;
+    if (hasHeading) {
+        self.heading.font = [UIFont systemFontOfSize:MAX(1, headingSize.doubleValue * scale)
+                                              weight:UIFontWeightSemibold];
+        headingHeight = ceil(self.heading.font.lineHeight);
+        gap = [(isObjective ? style[@"labelGap"] : style[@"gap"]) doubleValue] * scale;
+        self.heading.frame = CGRectMake(padding, padding, textWidth, headingHeight);
+    }
+    self.heading.hidden = !hasHeading;
+    CGFloat bodyTop = padding + headingHeight + gap;
+    CGFloat maxBodyHeight = MAX(1, maxHeight - bodyTop - padding);
+    CGFloat fontSize = MAX(1, [style[@"fontSize"] doubleValue] * scale);
+    self.body.font = [UIFont systemFontOfSize:fontSize weight:UIFontWeightSemibold];
+    CGFloat bodyHeight = ceil([self.body sizeThatFits:CGSizeMake(textWidth, CGFLOAT_MAX)].height);
+    while (bodyHeight > maxBodyHeight && self.body.font.pointSize > MAX(1, fontSize * 0.7)) {
+        self.body.font = [self.body.font fontWithSize:MAX(1, self.body.font.pointSize - 1)];
+        bodyHeight = ceil([self.body sizeThatFits:CGSizeMake(textWidth, CGFLOAT_MAX)].height);
+    }
+    bodyHeight = MIN(maxBodyHeight, bodyHeight);
+    CGFloat height = bodyTop + bodyHeight + padding;
+    self.body.frame = CGRectMake(padding, bodyTop, textWidth, bodyHeight);
+    CGFloat x = CGRectGetMinX(viewport) + viewport.size.width * [style[@"x"] doubleValue] / 100 - width / 2;
+    CGFloat y = CGRectGetMinY(viewport) + viewport.size.height * [style[@"y"] doubleValue] / 100
+        - (bottom ? height : height / 2);
+    self.frame = CGRectMake(MAX(CGRectGetMinX(viewport), MIN(x, CGRectGetMaxX(viewport) - width)),
+                            MAX(CGRectGetMinY(viewport), MIN(y, CGRectGetMaxY(viewport) - height)),
+                            width, height);
+    self.layer.cornerRadius = [style[@"radius"] doubleValue] * scale;
+    self.layer.borderWidth = [style[@"projectionBackground"] boolValue] ? 0.5 * scale : 0;
+}
+@end
+
+static TouchHLETextCard *makeCard(NSDictionary *style) {
+    TouchHLETextCard *card = [[[TouchHLETextCard alloc] initWithFrame:CGRectZero] autorelease];
+    card.style = style;
+    card.hidden = YES;
+    card.clipsToBounds = YES;
+    BOOL projection = [style[@"projectionBackground"] boolValue];
+    card.backgroundColor = cardColor(style[@"background"], projection ? 0.38 : [style[@"opacity"] doubleValue]);
+    card.layer.borderColor = cardColor(style[@"stroke"], projection ? 0.45 : 0).CGColor;
+    UIFont *font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
+    card.heading = textLabel(font, NSTextAlignmentCenter, 1);
+    card.heading.textColor = cardColor(style[@"labelColor"] ?: style[@"secondaryColor"] ?: style[@"color"], 1);
+    card.body = textLabel(font, NSTextAlignmentCenter, 3);
+    card.body.textColor = cardColor(style[@"color"], 1);
+    card.body.hidden = NO;
+    [card addSubview:card.heading];
+    [card addSubview:card.body];
+    return card;
+}
+
+static TouchHLEGameText *makeTextView(const char *styleJSON, BOOL stretch) {
+    NSData *data = [NSData dataWithBytes:styleJSON length:strlen(styleJSON)];
+    NSDictionary *root = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+    NSDictionary *layers = root[@"layers"];
+    NSDictionary *reference = root[@"reference"];
+    if (!layers[@"subtitle"] || !layers[@"chapter"] || !layers[@"objective"]
+        || [reference[@"aspect"] doubleValue] <= 0 || [reference[@"height"] doubleValue] <= 0) return nil;
     TouchHLEGameText *view = [[[TouchHLEGameText alloc] initWithFrame:CGRectZero] autorelease];
     view.translatesAutoresizingMaskIntoConstraints = NO;
     view.userInteractionEnabled = NO;
     view.accessibilityElementsHidden = YES;
     view.revision = UINT64_MAX;
-    view.subtitle = textLabel([UIFont systemFontOfSize:17 weight:UIFontWeightSemibold],
-        NSTextAlignmentCenter, 3);
-    view.chapter = textLabel([UIFont systemFontOfSize:24 weight:UIFontWeightSemibold],
-        NSTextAlignmentCenter, 3);
-    view.objective = textLabel([UIFont systemFontOfSize:16 weight:UIFontWeightSemibold],
-        NSTextAlignmentRight, 3);
-    view.objective.textColor = [UIColor colorWithRed:0.65 green:0.91 blue:0.99 alpha:1.0];
-    for (UILabel *label in @[view.subtitle, view.chapter, view.objective]) {
-        [view addSubview:label];
-    }
-    [NSLayoutConstraint activateConstraints:@[
-        [view.subtitle.leadingAnchor constraintEqualToAnchor:view.leadingAnchor constant:20],
-        [view.subtitle.trailingAnchor constraintEqualToAnchor:view.trailingAnchor constant:-20],
-        [view.subtitle.bottomAnchor constraintEqualToAnchor:view.bottomAnchor constant:-18],
-        [view.chapter.leadingAnchor constraintEqualToAnchor:view.leadingAnchor constant:24],
-        [view.chapter.trailingAnchor constraintEqualToAnchor:view.trailingAnchor constant:-24],
-        [view.chapter.centerYAnchor constraintEqualToAnchor:view.centerYAnchor],
-        [view.objective.trailingAnchor constraintEqualToAnchor:view.trailingAnchor constant:-18],
-        [view.objective.widthAnchor constraintLessThanOrEqualToAnchor:view.widthAnchor multiplier:0.65],
-        [view.objective.topAnchor constraintEqualToAnchor:view.topAnchor constant:16],
-    ]];
+    view.aspect = [reference[@"aspect"] doubleValue];
+    view.referenceHeight = [reference[@"height"] doubleValue];
+    view.stretch = stretch;
+    view.subtitle = makeCard(layers[@"subtitle"]);
+    view.chapter = makeCard(layers[@"chapter"]);
+    view.objective = makeCard(layers[@"objective"]);
+    for (TouchHLETextCard *card in @[view.subtitle, view.objective, view.chapter])
+        [view addSubview:card];
     return view;
 }
 
-static void setText(UILabel *label, const char *value) {
+static void setCardText(TouchHLETextCard *card, NSString *heading, const char *value) {
     NSString *text = value ? [NSString stringWithUTF8String:value] : nil;
-    label.text = text;
-    label.hidden = text.length == 0;
+    card.heading.text = heading;
+    card.body.text = text;
+    card.hidden = text.length == 0;
 }
 
 bool touchhle_ios_text_present(SDL_Window *window, const char *subtitle,
-                              const char *chapter, const char *objective, uint64_t revision) {
+                              const char *chapter, const char *objective, const char *styleJSON,
+                              bool stretch, uint64_t revision) {
     if (![NSThread isMainThread]) return false;
     UIWindow *host = touchhle_ios_window(window);
     UIView *drawable = host.rootViewController.view;
-    if (!drawable || !drawable.window || ![drawable.window isEqual:host]) return false;
+    if (!drawable || drawable.window != host || CGRectIsEmpty(drawable.bounds)) return false;
     TouchHLEGameText *view = objc_getAssociatedObject(host, &gameTextKey);
     BOOL needsAttach = !view || view.superview != drawable;
     if (!needsAttach && view.revision == revision) return true;
 
     @autoreleasepool {
         if (!view) {
-            view = makeTextView();
+            view = makeTextView(styleJSON, stretch);
+            if (!view) return false;
             objc_setAssociatedObject(host, &gameTextKey, view, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
         if (needsAttach) {
             [view removeFromSuperview];
             [drawable addSubview:view];
-            UILayoutGuide *safe = drawable.safeAreaLayoutGuide;
             [NSLayoutConstraint activateConstraints:@[
-                [view.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
-                [view.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
-                [view.topAnchor constraintEqualToAnchor:safe.topAnchor],
-                [view.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],
+                [view.leadingAnchor constraintEqualToAnchor:drawable.leadingAnchor],
+                [view.trailingAnchor constraintEqualToAnchor:drawable.trailingAnchor],
+                [view.topAnchor constraintEqualToAnchor:drawable.topAnchor],
+                [view.bottomAnchor constraintEqualToAnchor:drawable.bottomAnchor],
             ]];
         }
-        setText(view.subtitle, subtitle);
-        setText(view.chapter, chapter);
-        setText(view.objective, objective);
+        setCardText(view.subtitle, nil, subtitle);
+        const char *title = chapter ? strchr(chapter, '\n') : NULL;
+        NSString *number = title ? [[[NSString alloc] initWithBytes:chapter
+            length:(NSUInteger)(title - chapter) encoding:NSUTF8StringEncoding] autorelease] : nil;
+        setCardText(view.chapter, number, title ? title + 1 : chapter);
+        NSString *objectiveLabel = touchhle_ios_text_is_chinese() ? view.objective.style[@"label"] : @"Objective:";
+        setCardText(view.objective, objectiveLabel, objective);
+        [view setNeedsLayout];
         view.revision = revision;
     }
     return true;

@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::thread::{self, JoinHandle};
 
 extern "C" {
+    fn touchhle_ios_text_is_chinese() -> bool;
     fn touchhle_ios_landing_set(
         window: *mut sdl2_sys::SDL_Window,
         text: *const c_char,
@@ -57,6 +58,10 @@ extern "C" {
 }
 
 type ImportJob = JoinHandle<Result<LaunchResource, String>>;
+
+fn localized<'a>(english: &'a str, chinese: &'a str) -> &'a str {
+    if unsafe { touchhle_ios_text_is_chinese() } { chinese } else { english }
+}
 type FolderJob = JoinHandle<Result<FolderOutcome, String>>;
 
 pub struct PreparedLaunch {
@@ -155,8 +160,9 @@ fn save_event(window: &sdl2::video::Window, documents: &Path, saves: &Path) -> O
             change.slot as u8,
             values,
         ) {
-            Ok(()) => "Save updated. The original is in save-editor-backups.".to_owned(),
-            Err(error) => format!("Save edit failed: {error}"),
+            Ok(()) => localized("Save updated. The original is in save-editor-backups.",
+                "存档已更新，原档保存在 save-editor-backups 文件夹。").to_owned(),
+            Err(error) => format!("{} {error}", localized("Save edit failed.", "存档编辑失败。")),
         });
     }
 
@@ -170,13 +176,19 @@ fn save_event(window: &sdl2::video::Window, documents: &Path, saves: &Path) -> O
                 mask | (u32::from(value.is_some()) << index)
             });
             if mask == 0 {
-                return Some(format!("Story slot {} has no editable save.", slot + 1));
+                let slot = slot + 1;
+                return Some(if unsafe { touchhle_ios_text_is_chinese() } {
+                    format!("剧情存档 {slot} 暂无可编辑的资料。")
+                } else {
+                    format!("Story slot {slot} has no editable save.")
+                });
             }
             let values = fields.map(|value| value.unwrap_or_default());
             unsafe { touchhle_ios_landing_show_save(window.raw(), slot as u32, mask, values.as_ptr()) };
             None
         }
-        Err(error) => Some(format!("Could not read story slot {}: {error}", slot + 1)),
+        Err(error) => Some(format!("{} {} ({error})",
+            localized("Could not read story slot", "无法读取剧情存档"), slot + 1)),
     }
 }
 
@@ -192,25 +204,41 @@ fn refresh(
         Some(resource) => {
             let from_app = included.is_some_and(|included| included.ipa == resource.ipa);
             match (&resource.textures, from_app) {
-                (Some(textures), true) => format!("Included 1.3.34 · HD {}×", textures.tier),
-                (None, true) => "Included 1.3.34 · DATA".to_owned(),
-                (Some(textures), false) => format!("Local 1.3.34 · HD {}×", textures.tier),
-                (None, false) => "Local Dead Space 1.3.34".to_owned(),
+                (Some(textures), true) => format!("{} {}×", localized("Included 1.3.34 · HD", "内置 1.3.34 · 高清纹理"), textures.tier),
+                (None, true) => localized("Included 1.3.34 · DATA", "内置 1.3.34 · 原版纹理").to_owned(),
+                (Some(textures), false) => format!("{} {}×", localized("Local 1.3.34 · HD", "本地 1.3.34 · 高清纹理"), textures.tier),
+                (None, false) => localized("Local Dead Space 1.3.34", "本地 1.3.34 · 原版纹理").to_owned(),
             }
         }
-        None => "Import an original 1.3.34 IPA or vandal.marker.".to_owned(),
+        None => localized("Import an original 1.3.34 IPA or vandal.marker.",
+            "请导入原版 1.3.34 IPA 或 vandal.marker。").to_owned(),
     };
     let title = if cfg!(feature = "ios-perf-3x") {
-        "DSL Performance · 3× Internal"
+        localized("3× Internal Resolution", "3× 内部分辨率")
     } else if cfg!(feature = "ios-perf-capture") {
-        "DSL Performance Capture"
+        localized("Performance Capture", "性能采集")
     } else {
-        "Dead Space No-JIT Host 0.4.2"
+        "No-JIT Host 0.4.2"
     };
-    let message = format!("{title}\n\n{asset}\n{notice}");
+    let message = if notice.is_empty() {
+        format!("{asset}\n{title}")
+    } else {
+        format!("{asset}\n{title}\n\n{notice}")
+    };
     let message = CString::new(message.replace('\0', " ")).map_err(|e| e.to_string())?;
     let setting = current_fps_limit_setting();
-    let subtitle = CString::new(setting.subtitle).map_err(|e| e.to_string())?;
+    let subtitle = if unsafe { touchhle_ios_text_is_chinese() } {
+        match setting.argument {
+            Some("--fps-limit=30") => "下次启动使用 30 FPS",
+            Some("--fps-limit=60") => "下次启动使用 60 FPS",
+            Some("--fps-limit=70") => "下次启动使用 70 FPS",
+            Some("--fps-limit=off") => "下次启动使用无上限",
+            _ => "下次启动沿用游戏设置",
+        }
+    } else {
+        setting.subtitle
+    };
+    let subtitle = CString::new(subtitle).map_err(|e| e.to_string())?;
     unsafe {
         if !touchhle_ios_landing_set(window.raw(), message.as_ptr(), subtitle.as_ptr()) {
             return Err("Could not attach the mobile launcher".into());
@@ -351,7 +379,7 @@ pub fn show(documents: &Path) -> Result<Option<PreparedLaunch>, String> {
             }
             if let Some(job) = begin_folder(documents, &state, resource.as_ref()) {
                 folder = Some(job);
-                notice = "Working with the Files folder…".to_owned();
+                notice = localized("Working with the Files folder…", "正在处理游戏资料夹…").to_owned();
                 refresh(&window, resource.as_ref(), &notice, true, included.as_ref(), &state.assets)?;
             } else if let Some(path) = picked_path(&window) {
                 let root = state.assets.clone();
@@ -364,7 +392,7 @@ pub fn show(documents: &Path) -> Result<Option<PreparedLaunch>, String> {
                 import = Some(thread::spawn(move || {
                     storage::import_selected(&path, &root, tier).map_err(|e| e.to_string())
                 }));
-                notice = "Importing game resources…".to_owned();
+                notice = localized("Importing game resources…", "正在导入游戏资源…").to_owned();
                 refresh(&window, resource.as_ref(), &notice, true, included.as_ref(), &state.assets)?;
             } else if unsafe { touchhle_ios_landing_take_play(window.raw()) } {
                 if let Some(game) = resource.as_ref() {
@@ -385,21 +413,22 @@ pub fn show(documents: &Path) -> Result<Option<PreparedLaunch>, String> {
                     notice.clear();
                 }
                 Ok(Err(error)) => notice = error,
-                Err(_) => notice = "The resource import failed.".to_owned(),
+                Err(_) => notice = localized("The resource import failed.", "游戏资源导入失败。").to_owned(),
             }
             refresh(&window, resource.as_ref(), &notice, false, included.as_ref(), &state.assets)?;
         }
 
         if folder.as_ref().is_some_and(JoinHandle::is_finished) {
             notice = match folder.take().unwrap().join() {
-                Ok(Ok(FolderOutcome::Exported(path))) => format!("Exported {}", path.display()),
+                Ok(Ok(FolderOutcome::Exported(path))) => format!("{} {}", localized("Exported to", "已导出至"), path.display()),
                 Ok(Ok(FolderOutcome::Restored(next))) => {
                     state = next;
                     let status = apply_pending_preferences(documents, &mut state);
                     match storage::selected_for_host(&state.assets, included.as_ref()) {
                         Ok(found) => {
                             resource = found;
-                            status.err().unwrap_or_else(|| "Data folder restored. The previous data is retained.".to_owned())
+                            status.err().unwrap_or_else(|| localized("Data folder restored. The previous data is retained.",
+                                "游戏资料夹已恢复，原资料已保留。").to_owned())
                         }
                         Err(error) => {
                             resource = included.clone();
@@ -408,7 +437,7 @@ pub fn show(documents: &Path) -> Result<Option<PreparedLaunch>, String> {
                     }
                 }
                 Ok(Err(error)) => error,
-                Err(_) => "The data folder operation failed.".to_owned(),
+                Err(_) => localized("The data folder operation failed.", "游戏资料夹操作失败。").to_owned(),
             };
             refresh(&window, resource.as_ref(), &notice, false, included.as_ref(), &state.assets)?;
         }

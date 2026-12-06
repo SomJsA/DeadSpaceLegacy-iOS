@@ -563,6 +563,7 @@ static PRESENT_DIRECT: AtomicU64 = AtomicU64::new(0);
 static PRESENT_GPU_COPY: AtomicU64 = AtomicU64::new(0);
 static PRESENT_CPU_READBACK: AtomicU64 = AtomicU64::new(0);
 static PRESENT_REFUSED: AtomicU64 = AtomicU64::new(0);
+static LAST_PRESENT_PATH: AtomicU64 = AtomicU64::new(0);
 
 /// Low-frequency, same-process presentation provenance. This is deliberately
 /// separate from per-frame IOSurface events so long runs can be audited without
@@ -574,14 +575,31 @@ pub(crate) fn note_presentation_path(
     cpu_readback: bool,
     refused: bool,
 ) {
-    if direct {
+    let path = if direct {
         PRESENT_DIRECT.fetch_add(1, Ordering::Relaxed);
+        1
     } else if gpu_copy {
         PRESENT_GPU_COPY.fetch_add(1, Ordering::Relaxed);
+        2
     } else if cpu_readback {
         PRESENT_CPU_READBACK.fetch_add(1, Ordering::Relaxed);
+        3
     } else if refused {
         PRESENT_REFUSED.fetch_add(1, Ordering::Relaxed);
+        4
+    } else {
+        0
+    };
+    if path != 0 {
+        let previous = LAST_PRESENT_PATH.swap(path, Ordering::Relaxed);
+        if path != previous {
+            let name = ["none", "direct", "gpu-copy", "cpu-readback", "refused"];
+            log!(
+                "[IOSPerf] presentation switch frame={frame} pid={} from={} to={} direct_rearm_after={}",
+                std::process::id(), name[previous as usize], name[path as usize],
+                DIRECT_REARM_AFTER.load(Ordering::Relaxed),
+            );
+        }
     }
     if frame > 0 && frame % 120 == 0 {
         log!(
