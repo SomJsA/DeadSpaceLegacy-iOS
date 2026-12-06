@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -137,12 +138,11 @@ struct Counter {
 }
 
 impl Counter {
-    fn record(&self, guest_frame: u64) -> bool {
+    fn record(&self, guest_frame: u64) -> Option<u64> {
         if guest_frame != 0 && guest_frame > self.latest.fetch_max(guest_frame, Relaxed) {
-            self.frames.fetch_add(1, Relaxed);
-            return true;
+            return Some(self.frames.fetch_add(1, Relaxed) + 1);
         }
-        false
+        None
     }
 
     fn discard_through(&self, guest_frame: u64) {
@@ -155,17 +155,84 @@ static COUNTER: Counter = Counter {
     frames: AtomicU64::new(0),
 };
 
+pub struct GameplaySwapSample {
+    pub sequence: u64,
+    pub guest_frame: u64,
+    pub elapsed_us: u128,
+}
+
+struct TraceSink {
+    start: Instant,
+    sender: SyncSender<GameplaySwapSample>,
+}
+
+static TRACE: OnceLock<TraceSink> = OnceLock::new();
+
+static DRAW_CALLS: AtomicU64 = AtomicU64::new(0);
+static DRAW_ELEMENTS: AtomicU64 = AtomicU64::new(0);
+static CHAPTER: AtomicU64 = AtomicU64::new(0);
+static FOREGROUND: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn draw(count: i32, instances: i32) {
+    if count > 0 && instances > 0 && TRACE.get().is_some() {
+        DRAW_CALLS.fetch_add(1, Relaxed);
+        DRAW_ELEMENTS.fetch_add(count as u64 * instances as u64, Relaxed);
+    }
+}
+
+pub(crate) fn chapter(chapter: u8) {
+    CHAPTER.store(u64::from(chapter), Relaxed);
+}
+
+pub(crate) fn foreground(active: bool) {
+    FOREGROUND.store(u64::from(active), Relaxed);
+}
+
+pub fn playtest_activity() -> (u64, u64, u64, u64) {
+    (
+        DRAW_CALLS.load(Relaxed),
+        DRAW_ELEMENTS.load(Relaxed),
+        CHAPTER.load(Relaxed),
+        FOREGROUND.load(Relaxed),
+    )
+}
+
+pub fn start_trace(start: Instant) -> Option<Receiver<GameplaySwapSample>> {
+    let (sender, receiver) = mpsc::sync_channel(256);
+    TRACE.set(TraceSink { start, sender }).ok()?;
+    Some(receiver)
+}
+
 pub(crate) fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         trial_hud_enabled()
             || std::env::var("TOUCHHLE_IOS_GAMEPLAY_SWAP_COUNT").as_deref() == Ok("1")
+            || std::env::var("TOUCHHLE_IOS_GAMEPLAY_SWAP_TRACE").as_deref() == Ok("1")
     })
 }
 
 pub(crate) fn record(guest_frame: u64) {
-    if COUNTER.record(guest_frame) && trial_hud_enabled() {
-        TRIAL_FRAMES.with_borrow_mut(|frames| frames.push(Instant::now()));
+    let Some(sequence) = COUNTER.record(guest_frame) else {
+        return;
+    };
+    let hud = trial_hud_enabled();
+    let trace = TRACE.get();
+    if !hud && trace.is_none() {
+        return;
+    }
+    let now = Instant::now();
+    if hud {
+        TRIAL_FRAMES.with_borrow_mut(|frames| frames.push(now));
+    }
+    if let Some(trace) = trace {
+        // The sequence exposes dropped samples without blocking the render
+        // thread or writing a file from inside the compositor.
+        let _ = trace.sender.try_send(GameplaySwapSample {
+            sequence,
+            guest_frame,
+            elapsed_us: now.duration_since(trace.start).as_micros(),
+        });
     }
 }
 
@@ -182,6 +249,25 @@ pub(crate) fn sample() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_playtest_channel_keeps_distinct_swaps_and_scene_counters() {
+        let trace = start_trace(Instant::now()).unwrap();
+        draw(-3, 4);
+        draw(40, 2);
+        chapter(12);
+        foreground(false);
+        assert_eq!(playtest_activity(), (1, 80, 12, 0));
+        record(101);
+        record(101);
+        record(102);
+        let first = trace.try_recv().unwrap();
+        let second = trace.try_recv().unwrap();
+        assert_eq!((first.sequence, first.guest_frame), (1, 101));
+        assert_eq!((second.sequence, second.guest_frame), (2, 102));
+        assert!(second.elapsed_us >= first.elapsed_us);
+        assert!(trace.try_recv().is_err());
+    }
 
     #[test]
     fn trial_stats_use_distinct_intervals_and_keep_active_stalls() {
@@ -202,9 +288,9 @@ mod tests {
     #[test]
     fn redraws_and_out_of_order_frames_count_once() {
         let counter = Counter::default();
-        for frame in [0, 12, 12, 0, 15, 14, 15, 17] {
-            counter.record(frame);
-        }
+        let sequences = [0, 12, 12, 0, 15, 14, 15, 17]
+            .map(|frame| counter.record(frame));
+        assert_eq!(sequences, [None, Some(1), None, None, Some(2), None, None, Some(3)]);
         assert_eq!(counter.frames.load(Relaxed), 3);
     }
 

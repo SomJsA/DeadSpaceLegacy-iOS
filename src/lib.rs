@@ -112,6 +112,11 @@ pub mod ios_frame_stages;
 
 #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
 mod ios_gameplay_swaps;
+#[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+pub use ios_gameplay_swaps::{
+    playtest_activity as ios_playtest_activity, start_trace as start_ios_gameplay_swap_trace,
+    GameplaySwapSample,
+};
 
 #[cfg(all(target_os = "ios", feature = "ios-perf-capture"))]
 pub fn ios_gameplay_swap_count() -> Option<u64> {

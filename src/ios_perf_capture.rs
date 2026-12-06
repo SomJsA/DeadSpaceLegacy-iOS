@@ -1,5 +1,5 @@
 /* This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. */
-//! Short, per-launch diagnostics for the opt-in iOS performance package.
+//! Per-launch diagnostics for the iOS performance package.
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
@@ -9,6 +9,11 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use touchHLE::ios_frame_stages::{self, FrameStageSample};
+
+#[cfg(feature = "ios-perf-3x")]
+const SAMPLE_LIMIT: usize = 3 * 60 * 60;
+#[cfg(not(feature = "ios-perf-3x"))]
+const SAMPLE_LIMIT: usize = 600;
 
 extern "C" {
     fn touchhle_ios_perf_memory(resident: *mut u64, footprint: *mut u64) -> bool;
@@ -71,9 +76,9 @@ fn write_sample(
     let low_power_mode = unsafe { touchhle_ios_perf_low_power_mode_enabled() };
     let sampled_at = unix_ms();
     let elapsed_ms = start.elapsed().as_millis();
-    writeln!(
+    write!(
         out,
-        "{},{},{},{},{},{},{},{},{}",
+        "{},{},{},{},{},{},{},{},{},{}",
         elapsed_ms,
         sampled_at,
         presents,
@@ -83,7 +88,15 @@ fn write_sample(
         if memory_ok { rss as i64 } else { -1 },
         if memory_ok { footprint as i64 } else { -1 },
         thermal,
+        u8::from(low_power_mode),
     )?;
+
+    #[cfg(feature = "ios-perf-3x")]
+    {
+        let (draws, submitted_elements, chapter, foreground) = touchHLE::ios_playtest_activity();
+        write!(out, ",{draws},{submitted_elements},{chapter},{foreground}")?;
+    }
+    writeln!(out)?;
     out.flush()?;
     if let Some((out, frames)) = gameplay_sample {
         if let Err(error) =
@@ -153,6 +166,33 @@ fn write_frame_stages(
     out.flush()
 }
 
+#[cfg(feature = "ios-perf-3x")]
+fn start_swap_trace(
+    folder: &Path,
+    started: Instant,
+) -> io::Result<Option<(BufWriter<File>, Receiver<touchHLE::GameplaySwapSample>)>> {
+    let mut out = BufWriter::new(
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(folder.join("gameplay-frame-times.csv"))?,
+    );
+    writeln!(out, "sequence,guest_frame,elapsed_us")?;
+    out.flush()?;
+    Ok(touchHLE::start_ios_gameplay_swap_trace(started).map(|receiver| (out, receiver)))
+}
+
+#[cfg(feature = "ios-perf-3x")]
+fn write_swap_trace(
+    out: &mut BufWriter<File>,
+    receiver: &Receiver<touchHLE::GameplaySwapSample>,
+) -> io::Result<()> {
+    for sample in receiver.try_iter().take(256) {
+        writeln!(out, "{},{},{}", sample.sequence, sample.guest_frame, sample.elapsed_us)?;
+    }
+    out.flush()
+}
+
 pub fn start(documents: &Path) -> io::Result<Capture> {
     let started_at = unix_ms();
     let start = Instant::now();
@@ -163,17 +203,25 @@ pub fn start(documents: &Path) -> io::Result<Capture> {
 
     let log_offset = fs::metadata(documents.join("host-log.txt"))?.len();
     let metadata = format!(
-        "format=1\nstarted_unix_ms={}\npid={}\nhost_log_offset={}\nsource_commit={}\nthermal_state=0:nominal,1:fair,2:serious,3:critical\n",
+        "format=1\nstarted_unix_ms={}\npid={}\nhost_log_offset={}\nsource_commit={}\nthermal_state=0:nominal,1:fair,2:serious,3:critical\nsampling_limit_seconds={}\n",
         started_at, std::process::id(), log_offset,
         option_env!("GITHUB_SHA").unwrap_or("local-build"),
+        SAMPLE_LIMIT,
     );
+    #[cfg(feature = "ios-perf-3x")]
+    let metadata = metadata + "profile=long-play-v1\n";
     fs::write(folder.join("capture.txt"), metadata)?;
+    #[cfg(feature = "ios-perf-3x")]
+    std::env::set_var("TOUCHHLE_IOS_GAMEPLAY_SWAP_TRACE", "1");
     let cpu_file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(folder.join("process.csv"))?;
     let mut cpu = BufWriter::new(cpu_file);
-    writeln!(cpu, "elapsed_ms,unix_ms,guest_present_attempts,host_swap_calls,user_cpu_us,system_cpu_us,resident_bytes,physical_footprint_bytes,thermal_state")?;
+    write!(cpu, "elapsed_ms,unix_ms,guest_present_attempts,host_swap_calls,user_cpu_us,system_cpu_us,resident_bytes,physical_footprint_bytes,thermal_state,low_power_mode")?;
+    #[cfg(feature = "ios-perf-3x")]
+    write!(cpu, ",guest_draw_requests,submitted_elements,last_observed_chapter,foreground")?;
+    writeln!(cpu)?;
     cpu.flush()?;
     let mut gameplay_swaps = start_gameplay_swaps(&folder).unwrap_or_else(|error| {
         eprintln!("[IOSPerf] gameplay swap capture unavailable: {error}");
@@ -183,13 +231,20 @@ pub fn start(documents: &Path) -> io::Result<Capture> {
         eprintln!("[IOSPerf] frame stage capture unavailable: {error}");
         None
     });
+    #[cfg(feature = "ios-perf-3x")]
+    let mut swap_trace = start_swap_trace(&folder, start).unwrap_or_else(|error| {
+        eprintln!("[IOSPerf] gameplay frame timeline unavailable: {error}");
+        None
+    });
 
     std::env::set_var("TOUCHHLE_DS_FRAME_TIMES", folder.join("frames.csv"));
     if std::env::var_os("TOUCHHLE_DS_STARTUP_REPORT").is_none() {
         std::env::set_var("TOUCHHLE_DS_STARTUP_REPORT", folder.join("startup.json"));
     }
     std::env::set_var("TOUCHHLE_DS_EXECUTION_PROFILE", "1");
-    std::env::set_var("TOUCHHLE_DS_EXECUTION_PROFILE_SAMPLE_SHIFT", "6");
+    if std::env::var_os("TOUCHHLE_DS_EXECUTION_PROFILE_SAMPLE_SHIFT").is_none() {
+        std::env::set_var("TOUCHHLE_DS_EXECUTION_PROFILE_SAMPLE_SHIFT", if cfg!(feature = "ios-perf-3x") { "9" } else { "6" });
+    }
     std::env::set_var("TOUCHHLE_DS_TEXTURE_CAPS", "1");
     if std::env::var("TOUCHHLE_DS_GUEST_PC_PROFILE").as_deref() == Ok("1") {
         std::env::set_var("TOUCHHLE_DS_GUEST_PC_FILE", folder.join("guest-pcs.bin"));
@@ -202,7 +257,7 @@ pub fn start(documents: &Path) -> io::Result<Capture> {
         .name("ios-perf".into())
         .spawn(move || {
             let mut previous_low_power_mode = None;
-            for _ in 0..600 {
+            for _ in 0..SAMPLE_LIMIT {
                 write_sample(
                     &mut cpu,
                     start,
@@ -215,11 +270,19 @@ pub fn start(documents: &Path) -> io::Result<Capture> {
                         frame_stages = None;
                     }
                 }
+                #[cfg(feature = "ios-perf-3x")]
+                if let Some((out, receiver)) = swap_trace.as_mut() {
+                    if let Err(error) = write_swap_trace(out, receiver) {
+                        eprintln!("[IOSPerf] gameplay frame timeline stopped: {error}");
+                        swap_trace = None;
+                    }
+                }
                 if thread_stop.load(Ordering::Acquire) {
                     return Ok(());
                 }
                 thread::park_timeout(Duration::from_secs(1));
             }
+            eprintln!("[IOSPerf] long-play capture reached its sampling limit");
             Ok(())
         })?;
     Ok(Capture {

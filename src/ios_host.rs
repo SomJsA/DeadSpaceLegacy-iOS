@@ -132,8 +132,13 @@ unsafe extern "C" fn run_core(_: i32, _: *mut *mut c_char) -> i32 {
             std::env::set_var("TOUCHHLE_DS_STARTUP_REPORT", docs.join("Startup.json"));
         }
         #[cfg(feature = "ios-perf-capture")]
-        let _capture = crate::ios_perf_capture::start(&docs)
-            .map_err(|error| format!("Could not start performance capture: {error}"))?;
+        let _capture = match crate::ios_perf_capture::start(&docs) {
+            Ok(capture) => Some(capture),
+            Err(error) => {
+                eprintln!("[IOSPerf] capture unavailable: {error}");
+                None
+            }
+        };
         touchHLE::main(args.into_iter())
     }));
     let code = match outcome {

@@ -201,6 +201,10 @@ pub(crate) fn handle_breakpoint(env: &mut Environment) -> bool {
         .as_deref()
         .zip(title.as_deref())
         .and_then(|(number, title)| policy::chapter_number(number, title));
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    if let Some(chapter) = chapter {
+        crate::ios_gameplay_swaps::chapter(chapter);
+    }
     let state = &mut env.framework_state.opengles.ds_chapter;
     state.chapter = chapter;
     state.pending = true;

@@ -2861,7 +2861,10 @@ impl Window {
                 E::AppWillEnterBackground { .. } => {
                     log!("Received app-will-resign-active event.");
                     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
-                    crate::ios_gameplay_swaps::reset_trial_window();
+                    {
+                        crate::ios_gameplay_swaps::foreground(false);
+                        crate::ios_gameplay_swaps::reset_trial_window();
+                    }
                     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
                     crate::ios_surface_present::cancel_draw_probes_on_background();
                     if self.high_priority_event.is_none() {
@@ -2878,6 +2881,8 @@ impl Window {
                 }
                 E::AppDidEnterForeground { .. } => {
                     log!("Received app-did-enter-foreground event.");
+                    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+                    crate::ios_gameplay_swaps::foreground(true);
                     self.backgrounded = false;
                     Event::AppDidBecomeActive
                 }

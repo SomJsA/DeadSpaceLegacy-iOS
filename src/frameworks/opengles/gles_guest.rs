@@ -2813,6 +2813,8 @@ fn glDrawArrays(env: &mut Environment, mode: GLenum, first: GLint, count: GLsize
         return;
     }
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    crate::ios_gameplay_swaps::draw(count, 1);
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     let topology = if count > 0 { drawable_topology_context(env) } else { None };
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     let guest_lr = (topology.is_some()
@@ -2897,6 +2899,8 @@ fn glDrawElements(
     if !crate::ios_surface_present::live_direct_before_draw() {
         return;
     }
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    crate::ios_gameplay_swaps::draw(count, 1);
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     let topology = if count > 0 { drawable_topology_context(env) } else { None };
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
@@ -9472,6 +9476,8 @@ fn glDrawArraysInstanced(
     if !crate::ios_surface_present::live_direct_before_draw() {
         return;
     }
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    crate::ios_gameplay_swaps::draw(count, instance_count);
     with_ctx_and_mem(env, |gles, _mem| unsafe {
         gles.DrawArraysInstanced(mode, first, count, instance_count)
     });
@@ -9489,6 +9495,8 @@ fn glDrawElementsInstanced(
     if !crate::ios_surface_present::live_direct_before_draw() {
         return;
     }
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    crate::ios_gameplay_swaps::draw(count, instance_count);
     with_ctx_and_mem(env, |gles, mem| unsafe {
         let mut buf: GLint = 0;
         gles.GetIntegerv(ELEMENT_ARRAY_BUFFER_BINDING, &mut buf);
