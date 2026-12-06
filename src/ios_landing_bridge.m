@@ -45,6 +45,11 @@ static NSString *const nativeEffectsKey = @"DSHostAdvancedLighting";
 static NSString *const textLayersKey = @"DSHostTextLayers";
 static NSString *const hdLanguageKey = @"DSHostHDTextLanguage";
 static NSString *const launcherLanguageKey = @"DSHostLauncherLanguage";
+static NSString *const showFPSKey = @"DSHostShowFPS";
+
+bool touchhle_ios_show_fps(void) {
+    return [[NSUserDefaults standardUserDefaults] boolForKey:showFPSKey];
+}
 
 bool touchhle_ios_text_is_chinese(void) {
     NSString *preference = [[NSUserDefaults standardUserDefaults] stringForKey:launcherLanguageKey];
@@ -110,6 +115,7 @@ int32_t touchhle_ios_fps_limit_preference(void) {
 @property(nonatomic, retain) UISwitch *hdText;
 @property(nonatomic, retain) UIButton *hdLanguage;
 @property(nonatomic, retain) UISwitch *lighting;
+@property(nonatomic, retain) UISwitch *showFPS;
 @property(nonatomic, retain) UILabel *displayStatus;
 @property(nonatomic, retain) UIStackView *page;
 @property(nonatomic, retain) UIStackView *navigation;
@@ -128,14 +134,8 @@ static bool localGamePresent;
 static int32_t gameSourceRequest;
 static int32_t saveSlotRequest = -1;
 
-typedef struct {
-    uint32_t slot;
-    uint32_t mask;
-    uint32_t values[3];
-} TouchHLESaveChange;
-
-static TouchHLESaveChange saveChange;
-static BOOL saveChangePending;
+static NSData *saveChangeJSON;
+static uint32_t saveChangeSlot;
 static NSURL *selectedFolder;
 static int32_t selectedFolderAction;
 
@@ -145,6 +145,7 @@ typedef struct {
     uint32_t text_layers;
     uint32_t advanced_lighting;
     uint32_t hd_language;
+    uint32_t show_fps;
 } TouchHLEPortablePreferences;
 
 typedef bool (*TouchHLEFolderAccess)(const char *, void *);
@@ -280,6 +281,7 @@ static UIButton *launcherSectionButton(NSString *title, UIScrollView *scroll, UI
     [_hdText release];
     [_hdLanguage release];
     [_lighting release];
+    [_showFPS release];
     [_displayStatus release];
     [_page release];
     [_navigation release];
@@ -296,6 +298,11 @@ static UIButton *launcherSectionButton(NSString *title, UIScrollView *scroll, UI
 
 - (void)setLightingEnabled:(UISwitch *)control {
     [[NSUserDefaults standardUserDefaults] setBool:control.on forKey:nativeEffectsKey];
+    launcherSettingsDirty = YES;
+}
+
+- (void)setShowFPS:(UISwitch *)control {
+    [[NSUserDefaults standardUserDefaults] setBool:control.on forKey:showFPSKey];
     launcherSettingsDirty = YES;
 }
 
@@ -420,6 +427,7 @@ bool touchhle_ios_landing_set(SDL_Window *sdlWindow, const char *text, const cha
             overlay.messageLabel.text = [NSString stringWithUTF8String:text];
             overlay.hdText.on = touchhle_ios_text_preferences() != 0;
             overlay.lighting.on = touchhle_ios_advanced_lighting_preference();
+            overlay.showFPS.on = touchhle_ios_show_fps();
             overlay.displayStatus.text = [NSString stringWithUTF8String:subtitle];
             refreshHDLanguage(overlay.hdLanguage);
             UIButton *button = settings_button(overlay);
@@ -474,10 +482,20 @@ bool touchhle_ios_landing_set(SDL_Window *sdlWindow, const char *text, const cha
         overlay.lighting.on = touchhle_ios_advanced_lighting_preference();
         [overlay.lighting addTarget:overlay action:@selector(setLightingEnabled:) forControlEvents:UIControlEventValueChanged];
         overlay.displayStatus = launcherLabel([NSString stringWithUTF8String:subtitle], 13, launcherText, UIFontWeightRegular);
+        overlay.showFPS = [[[UISwitch alloc] init] autorelease];
+        overlay.showFPS.accessibilityIdentifier = @"launcher-show-fps";
+        overlay.showFPS.on = touchhle_ios_show_fps();
+        [overlay.showFPS addTarget:overlay action:@selector(setShowFPS:) forControlEvents:UIControlEventValueChanged];
         UIStackView *display = launcherSection(localized(@"Display and Lighting", @"显示与光影"), @[
-            launcherSwitchRow(localized(@"Advanced Lighting", @"高级光影"), overlay.lighting), overlay.displayStatus]);
+            launcherSwitchRow(localized(@"Advanced Lighting", @"高级光影"), overlay.lighting),
+            launcherSwitchRow(localized(@"Show Actual FPS", @"显示实际 FPS"), overlay.showFPS), overlay.displayStatus]);
         UIStackView *data = launcherSection(localized(@"Saves and Files", @"存档与文件"), @[label]);
-        UIStackView *body = [[[UIStackView alloc] initWithArrangedSubviews:@[quality, display, data]] autorelease];
+        NSString *credits = localized(
+            @"SomJs — development, gamepad and Snapdragon Android testing\nlxyun_2 (腹黑小喵) and MisakaCharlotte (是的呀啊) — proofreading and testing\n特洛克·洛克莱斯 — verification and testing\n天雷本雷 — keyboard/mouse and Dimensity Android testing\n豆沙包里有磁 — keyboard/mouse testing with full dumps\n\nTieba Chinese Localization Team\nUpstream projects: touchHLE and HyperHLE\nThanks to the donors of the Mac and iPhone SE used for iOS development.",
+            @"SomJs：项目开发、手柄及骁龙 Android 测试\nlxyun_2（腹黑小喵）、MisakaCharlotte（是的呀啊）：校对与测试\n特洛克·洛克莱斯：检查与测试\n天雷本雷：键鼠及天玑 Android 测试\n豆沙包里有磁：全转储模式键鼠测试\n\n死亡空间贴吧汉化组\n上游项目：touchHLE、HyperHLE\n感谢为 iOS 开发捐赠 Mac 和 iPhone SE 的玩家。");
+        UIStackView *about = launcherSection(localized(@"Authors and Credits", @"作者与鸣谢"), @[
+            launcherLabel(credits, 13, launcherText, UIFontWeightRegular)]);
+        UIStackView *body = [[[UIStackView alloc] initWithArrangedSubviews:@[quality, display, data, about]] autorelease];
         body.translatesAutoresizingMaskIntoConstraints = NO;
         body.axis = UILayoutConstraintAxisVertical;
         body.spacing = 14;
@@ -488,6 +506,7 @@ bool touchhle_ios_landing_set(SDL_Window *sdlWindow, const char *text, const cha
             launcherSectionButton(localized(@"HD Text", @"高清文字"), scroll, quality),
             launcherSectionButton(localized(@"Display", @"显示与光影"), scroll, display),
             launcherSectionButton(localized(@"Saves", @"存档与文件"), scroll, data),
+            launcherSectionButton(localized(@"About", @"关于"), scroll, about),
         ]] autorelease];
         overlay.navigation.spacing = 6;
         overlay.navigation.distribution = UIStackViewDistributionFillEqually;
@@ -525,7 +544,7 @@ bool touchhle_ios_landing_set(SDL_Window *sdlWindow, const char *text, const cha
             forControlEvents:UIControlEventPrimaryActionTriggered];
         overlay.saves = launcherButton(localized(@"Saves", @"存档"), @"launcher-saves", NO);
         overlay.saves.showsMenuAsPrimaryAction = YES;
-        NSMutableArray<UIAction *> *slots = [NSMutableArray arrayWithCapacity:3];
+        NSMutableArray<UIAction *> *slots = [NSMutableArray arrayWithCapacity:4];
         for (int32_t slot = 0; slot < 3; slot++) {
             [slots addObject:[UIAction actionWithTitle:[NSString stringWithFormat:localized(@"Story Slot %d", @"剧情存档 %d"), slot + 1]
                 image:nil identifier:nil handler:^(UIAction *action) {
@@ -533,6 +552,8 @@ bool touchhle_ios_landing_set(SDL_Window *sdlWindow, const char *text, const cha
                     saveSlotRequest = slot;
                 }]];
         }
+        [slots addObject:[UIAction actionWithTitle:localized(@"Shared Settings and Add-ons", @"共享设置与内购插件")
+            image:nil identifier:nil handler:^(UIAction *action) { (void)action; saveSlotRequest = 3; }]];
         UIMenu *editor = [UIMenu menuWithTitle:localized(@"Save Editor", @"存档编辑器") children:slots];
         NSArray<NSString *> *folderLabels = @[
             localized(@"Export Game and Saves", @"导出游戏与存档"),
@@ -688,69 +709,164 @@ int32_t touchhle_ios_landing_take_save_slot(void) {
     return request;
 }
 
-bool touchhle_ios_landing_take_save_change(TouchHLESaveChange *change) {
-    if (!saveChangePending) return false;
-    *change = saveChange;
-    saveChangePending = NO;
+@interface TouchHLESaveEditor : UITableViewController
+@property(nonatomic) uint32_t slot;
+@property(nonatomic, retain) NSDictionary<NSString *, NSString *> *values;
+@property(nonatomic, retain) NSMutableDictionary<NSString *, NSString *> *changes;
+@property(nonatomic, retain) NSArray<NSArray<NSString *> *> *groups;
+@property(nonatomic, retain) NSArray<NSString *> *titles;
+@end
+
+static NSString *saveFieldTitle(NSString *path) {
+    NSDictionary *common = @{
+        @"player/inventory/credits":localized(@"Credits", @"信用点"),
+        @"player/inventory/nodes":localized(@"Power Nodes", @"能量节点"),
+        @"player/upgrade_level_rig":localized(@"RIG Level", @"护甲等级"),
+        @"player/hp":localized(@"Health", @"生命值"),
+        @"player/upgrade_level_health":localized(@"Health Upgrade", @"生命升级"),
+        @"player/upgrade_level_o2":localized(@"Oxygen Upgrade", @"氧气升级"),
+        @"player/weapons/burst_rifle/available":localized(@"Heavy Pulse Rifle — Owned", @"大脉冲 — 持有"),
+        @"player/weapons/burst_rifle/clip":localized(@"Heavy Pulse Rifle — Clip", @"大脉冲 — 弹匣"),
+        @"player/weapons/burst_rifle/altmode":localized(@"Heavy Pulse Rifle — Alt Mode", @"大脉冲 — 副模式"),
+        @"dlc_modules/attack/unlocked":localized(@"Attack Module", @"攻击增强"),
+        @"dlc_modules/defense/unlocked":localized(@"Defense Module", @"防御增强"),
+        @"dlc_modules/loot/unlocked":localized(@"Loot Module", @"掉落增强"),
+    };
+    return common[path] ?: path;
+}
+
+@implementation TouchHLESaveEditor
+- (void)dealloc {
+    [_values release];
+    [_changes release];
+    [_groups release];
+    [_titles release];
+    [super dealloc];
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    self.navigationItem.leftBarButtonItem = [[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemCancel
+        target:self action:@selector(cancel)] autorelease];
+    self.navigationItem.rightBarButtonItem = [[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemSave
+        target:self action:@selector(save)] autorelease];
+    self.navigationItem.rightBarButtonItem.enabled = NO;
+    self.changes = [NSMutableDictionary dictionary];
+    NSArray<NSString *> *quick = @[@"player/inventory/credits", @"player/inventory/nodes", @"player/upgrade_level_rig",
+        @"player/weapons/burst_rifle/available", @"player/weapons/burst_rifle/clip", @"player/weapons/burst_rifle/altmode"];
+    NSArray<NSMutableArray<NSString *> *> *sections = @[[NSMutableArray array], [NSMutableArray array], [NSMutableArray array], [NSMutableArray array]];
+    for (NSString *key in quick) {
+        if (self.values[key]) [sections[0] addObject:key];
+    }
+    for (NSString *key in [self.values.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+        if ([quick containsObject:key]) continue;
+        NSUInteger category = [key hasPrefix:@"player/weapons/"] ? 1 : [key hasPrefix:@"player/"] ? 2 : 3;
+        [sections[category] addObject:key];
+    }
+    self.groups = sections;
+    self.titles = @[localized(@"Quick Edit", @"快捷修改"), localized(@"Weapons", @"武器"),
+        localized(@"Player", @"角色"), localized(@"Progress and Settings", @"进度与设置")];
+    self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
+}
+
+- (void)cancel { [self dismissViewControllerAnimated:YES completion:nil]; }
+
+- (void)save {
+    NSData *data = [NSJSONSerialization dataWithJSONObject:self.changes options:0 error:NULL];
+    if (!data || data.length >= 64 * 1024) return;
+    [saveChangeJSON release];
+    saveChangeJSON = [data retain];
+    saveChangeSlot = self.slot;
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    (void)tableView;
+    return (NSInteger)self.groups.count;
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    (void)tableView;
+    return (NSInteger)self.groups[(NSUInteger)section].count;
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    (void)tableView;
+    return self.groups[(NSUInteger)section].count ? self.titles[(NSUInteger)section] : nil;
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    (void)tableView;
+    return (NSUInteger)section + 1 == self.groups.count
+        ? localized(@"Saving backs up all three slots. Use Data Folder to export an external copy.",
+                    @"保存时会备份三个存档槽。可用游戏资料夹导出外部备份。") : nil;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"scalar"];
+    if (!cell) cell = [[[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"scalar"] autorelease];
+    NSString *key = self.groups[(NSUInteger)indexPath.section][(NSUInteger)indexPath.row];
+    cell.textLabel.text = saveFieldTitle(key);
+    cell.textLabel.numberOfLines = 2;
+    cell.detailTextLabel.text = self.changes[key] ?: self.values[key];
+    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    NSString *key = self.groups[(NSUInteger)indexPath.section][(NSUInteger)indexPath.row];
+    UIAlertController *editor = [UIAlertController alertControllerWithTitle:saveFieldTitle(key)
+        message:key preferredStyle:UIAlertControllerStyleAlert];
+    [editor addTextFieldWithConfigurationHandler:^(UITextField *box) {
+        box.accessibilityIdentifier = @"save-field-value";
+        box.keyboardType = UIKeyboardTypeDecimalPad;
+        box.text = self.changes[key] ?: self.values[key];
+    }];
+    [editor addAction:[UIAlertAction actionWithTitle:localized(@"Cancel", @"取消") style:UIAlertActionStyleCancel handler:nil]];
+    __block UIAlertController *entry = editor;
+    [editor addAction:[UIAlertAction actionWithTitle:localized(@"Apply", @"应用") style:UIAlertActionStyleDefault
+        handler:^(UIAction *action) {
+            (void)action;
+            NSString *value = [entry.textFields.firstObject.text stringByTrimmingCharactersInSet:
+                NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            value = [value stringByReplacingOccurrencesOfString:@"," withString:@"."];
+            if (!value.length) return;
+            if ([value isEqualToString:self.values[key]]) [self.changes removeObjectForKey:key];
+            else self.changes[key] = value;
+            self.navigationItem.rightBarButtonItem.enabled = self.changes.count != 0;
+            [self.tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationNone];
+        }]];
+    [self presentViewController:editor animated:YES completion:nil];
+}
+@end
+
+bool touchhle_ios_landing_take_save_change(uint32_t *slot, char *json, size_t capacity) {
+    if (!saveChangeJSON || saveChangeJSON.length >= capacity) return false;
+    *slot = saveChangeSlot;
+    memcpy(json, saveChangeJSON.bytes, saveChangeJSON.length);
+    json[saveChangeJSON.length] = '\0';
+    [saveChangeJSON release];
+    saveChangeJSON = nil;
     return true;
 }
 
-void touchhle_ios_landing_show_save(SDL_Window *window, uint32_t slot,
-                                   uint32_t present, const uint32_t *values) {
+void touchhle_ios_landing_show_save(SDL_Window *window, uint32_t slot, const char *json) {
     UIViewController *root = touchhle_ios_window(window).rootViewController;
     if (!root || root.presentedViewController) return;
-    NSString *title = [NSString stringWithFormat:localized(@"Story Slot %u", @"剧情存档 %u"), slot + 1];
-    UIAlertController *editor = [UIAlertController alertControllerWithTitle:title
-        message:localized(@"Credits · Power Nodes · RIG Level (0–4)", @"信用点 · 能量节点 · 护甲等级（0–4）")
-        preferredStyle:UIAlertControllerStyleAlert];
-    const uint32_t initial0 = values[0], initial1 = values[1], initial2 = values[2];
-    NSArray<NSString *> *names = @[localized(@"Credits", @"信用点"),
-        localized(@"Power Nodes", @"能量节点"), localized(@"RIG Level", @"护甲等级")];
-    for (NSUInteger field = 0; field < names.count; field++) {
-        NSString *name = names[field];
-        BOOL available = (present & (1 << field)) != 0;
-        uint32_t initial = values[field];
-        [editor addTextFieldWithConfigurationHandler:^(UITextField *box) {
-            box.accessibilityLabel = name;
-            box.keyboardType = UIKeyboardTypeNumberPad;
-            box.placeholder = name;
-            box.text = available ? [NSString stringWithFormat:@"%u", initial] : nil;
-            box.enabled = available;
-        }];
-    }
-    NSArray<UITextField *> *fields = editor.textFields;
-    [editor addAction:[UIAlertAction actionWithTitle:localized(@"Cancel", @"取消") style:UIAlertActionStyleCancel handler:nil]];
-    [editor addAction:[UIAlertAction actionWithTitle:localized(@"Save", @"保存") style:UIAlertActionStyleDefault
-        handler:^(UIAlertAction *action) {
-            (void)action;
-            uint32_t original[] = {initial0, initial1, initial2};
-            uint32_t limits[] = {9999999, 99999, 4};
-            TouchHLESaveChange change = {.slot = slot, .mask = 0, .values = {0, 0, 0}};
-            for (NSUInteger field = 0; field < 3; field++) {
-                if ((present & (1 << field)) == 0) continue;
-                NSScanner *scan = [NSScanner scannerWithString:fields[field].text ?: @""];
-                long long number = 0;
-                if (![scan scanLongLong:&number] || !scan.isAtEnd || number < 0 || number > limits[field]) {
-                    UIAlertController *error = [UIAlertController alertControllerWithTitle:localized(@"Invalid save value", @"存档数值无效")
-                        message:[NSString stringWithFormat:localized(@"%@ must be in 0–%u.", @"%@必须在 0–%u 之间。"), names[field], limits[field]]
-                        preferredStyle:UIAlertControllerStyleAlert];
-                    [error addAction:[UIAlertAction actionWithTitle:localized(@"OK", @"确定") style:UIAlertActionStyleCancel handler:nil]];
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 350 * NSEC_PER_MSEC),
-                        dispatch_get_main_queue(), ^{ [root presentViewController:error animated:YES completion:nil]; });
-                    return;
-                }
-                if ((uint32_t)number != original[field]) {
-                    change.values[field] = (uint32_t)number;
-                    change.mask |= 1 << field;
-                }
-            }
-            if (change.mask != 0) {
-                saveChange = change;
-                saveChangePending = YES;
-            }
-        }]];
-    [root presentViewController:editor animated:YES completion:nil];
+    NSData *data = [NSData dataWithBytes:json length:strlen(json)];
+    NSDictionary *fields = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+    if (![fields isKindOfClass:NSDictionary.class] || fields.count == 0) return;
+    TouchHLESaveEditor *editor = [[[TouchHLESaveEditor alloc] initWithStyle:UITableViewStyleInsetGrouped] autorelease];
+    editor.slot = slot;
+    editor.values = fields;
+    editor.title = slot == 3 ? localized(@"Shared Settings and Add-ons", @"共享设置与内购插件")
+        : [NSString stringWithFormat:localized(@"Story Slot %u", @"剧情存档 %u"), slot + 1];
+    UINavigationController *navigation = [[[UINavigationController alloc] initWithRootViewController:editor] autorelease];
+    [root presentViewController:navigation animated:YES completion:nil];
 }
+
 
 bool touchhle_ios_take_folder(int32_t *action, void **handle) {
     if (!selectedFolder) return false;
@@ -804,6 +920,7 @@ void touchhle_ios_get_portable_preferences(TouchHLEPortablePreferences *out) {
     out->text_layers = touchhle_ios_text_preferences();
     out->advanced_lighting = touchhle_ios_advanced_lighting_preference() ? 1 : 0;
     out->hd_language = touchhle_ios_hd_language();
+    out->show_fps = touchhle_ios_show_fps() ? 1 : 0;
 }
 
 bool touchhle_ios_set_portable_preferences(const TouchHLEPortablePreferences *values) {
@@ -813,6 +930,7 @@ bool touchhle_ios_set_portable_preferences(const TouchHLEPortablePreferences *va
     [defaults setInteger:values->text_layers forKey:textLayersKey];
     [defaults setInteger:values->advanced_lighting forKey:nativeEffectsKey];
     [defaults setInteger:values->hd_language forKey:hdLanguageKey];
+    [defaults setBool:values->show_fps != 0 forKey:showFPSKey];
     // The pending portable preset is cleared from the generation only after
     // the launcher has written these values.
     return [defaults synchronize];

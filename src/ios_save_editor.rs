@@ -2,9 +2,9 @@
 //! Read and edit the known story scalars in an iOS Dead Space save.
 //! Layout, scalar ranges and FNV-1 checksum follow the Android SaveScalarEditor.
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, Read},
     ops::Range,
     path::{Path, PathBuf},
 };
@@ -12,18 +12,81 @@ use std::{
 type Result<T> = io::Result<T>;
 
 const FILE_LIMIT: u64 = 16 * 1024 * 1024;
-const FIELDS: [(&str, u32); 3] = [
+pub(crate) type Edits = BTreeMap<String, String>;
+const MAX_FIELDS: usize = 512;
+const QUICK_FIELDS: [(&str, u32); 6] = [
     ("player/inventory/credits", 9_999_999),
     ("player/inventory/nodes", 99_999),
     ("player/upgrade_level_rig", 4),
+    ("player/weapons/burst_rifle/available", 1),
+    ("player/weapons/burst_rifle/clip", 999),
+    ("player/weapons/burst_rifle/altmode", 1),
 ];
+
+#[derive(Clone, Copy)]
+enum Scalar {
+    Integer(u32),
+    Toggle,
+    Float(f32),
+}
+
+fn schema(path: &str, kind: u16, shared: bool) -> Option<Scalar> {
+    let quick = QUICK_FIELDS.iter().find(|(key, _)| *key == path);
+    let setting = matches!(
+        path,
+        "auto_reload"
+            | "subtitles_enabled"
+            | "tutorials_enabled"
+            | "y_flipped"
+            | "sfx_volume"
+            | "music_volume"
+            | "brightness"
+            | "sensitivity"
+            | "dlc_modules/attack/unlocked"
+            | "dlc_modules/defense/unlocked"
+            | "dlc_modules/loot/unlocked"
+    );
+    let story = matches!(
+        path,
+        "player/hp"
+            | "player/upgrade_level_health"
+            | "player/upgrade_level_o2"
+            | "player/telekinesis_available"
+            | "player/plasmasaw_available"
+            | "misc/gameCompleted"
+            | "misc/plus"
+            | "plus_unlocked"
+    ) || (path.starts_with("player/weapons/")
+        && (path.ends_with("/clip") || path.ends_with("/available") || path.ends_with("/altmode")))
+        || ((path.starts_with("levelCompletes/") || path.starts_with("achievementCompletes/"))
+            && path.ends_with("/complete"));
+    if !(setting || !shared && (story || quick.is_some())) {
+        return None;
+    }
+    match kind {
+        5 | 6 => Some(Scalar::Integer(
+            quick.map_or(1_000_000_000, |(_, limit)| *limit),
+        )),
+        9 => Some(Scalar::Toggle),
+        10 if quick.is_none() => Some(Scalar::Float(
+            if matches!(path, "sfx_volume" | "music_volume" | "brightness") {
+                1.0
+            } else {
+                1_000_000.0
+            },
+        )),
+        _ => None,
+    }
+}
 
 fn bad(reason: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
 }
 
 fn u32_at(data: &[u8], at: usize) -> Result<u32> {
-    let bytes = data.get(at..).and_then(|tail| tail.first_chunk::<4>())
+    let bytes = data
+        .get(at..)
+        .and_then(|tail| tail.first_chunk::<4>())
         .ok_or_else(|| bad("Truncated save number"))?;
     Ok(u32::from_le_bytes(*bytes))
 }
@@ -50,13 +113,20 @@ impl<'a> Save<'a> {
         let mut sections = HashMap::new();
         let mut at = 8;
         while at < raw.len() {
-            let header = raw.get(at..at + 12).ok_or_else(|| bad("Truncated SBIN section"))?;
+            let header = raw
+                .get(at..at + 12)
+                .ok_or_else(|| bad("Truncated SBIN section"))?;
             let tag: [u8; 4] = header[..4].try_into().unwrap();
             let start = at + 12;
             let size = u32_at(header, 4)? as usize;
-            let end = start.checked_add(size).ok_or_else(|| bad("Section size overflow"))?;
-            let section = raw.get(start..end).ok_or_else(|| bad("Section outside save"))?;
-            if checksum(section) != u32_at(header, 8)? || sections.insert(tag, start..end).is_some() {
+            let end = start
+                .checked_add(size)
+                .ok_or_else(|| bad("Section size overflow"))?;
+            let section = raw
+                .get(start..end)
+                .ok_or_else(|| bad("Section outside save"))?;
+            if checksum(section) != u32_at(header, 8)? || sections.insert(tag, start..end).is_some()
+            {
                 return Err(bad("Invalid SBIN checksum or duplicate section"));
             }
             at = (end + 3) & !3;
@@ -64,14 +134,30 @@ impl<'a> Save<'a> {
                 return Err(bad("Truncated SBIN padding"));
             }
         }
-        let data = sections.remove(b"DATA").ok_or_else(|| bad("Missing DATA section"))?;
-        let table = raw.get(sections.remove(b"OHDR").ok_or_else(|| bad("Missing OHDR section"))?).unwrap();
-        let strings = raw.get(sections.remove(b"STRS").ok_or_else(|| bad("Missing STRS section"))?).unwrap();
+        let data = sections
+            .remove(b"DATA")
+            .ok_or_else(|| bad("Missing DATA section"))?;
+        let table = raw
+            .get(
+                sections
+                    .remove(b"OHDR")
+                    .ok_or_else(|| bad("Missing OHDR section"))?,
+            )
+            .unwrap();
+        let strings = raw
+            .get(
+                sections
+                    .remove(b"STRS")
+                    .ok_or_else(|| bad("Missing STRS section"))?,
+            )
+            .unwrap();
         if table.is_empty() || table.len() % 4 != 0 || table.len() / 4 > 65535 || data.len() < 4 {
             return Err(bad("Invalid save object table"));
         }
-        let objects: Vec<_> = table.chunks_exact(4)
-            .map(|chunk| u32::from_le_bytes(chunk.try_into().unwrap())).collect();
+        let objects: Vec<_> = table
+            .chunks_exact(4)
+            .map(|chunk| u32::from_le_bytes(chunk.try_into().unwrap()))
+            .collect();
         let mut boundaries = vec![data.len()];
         for &object in &objects {
             let offset = (object >> 3) as usize;
@@ -95,19 +181,32 @@ impl<'a> Save<'a> {
         for _ in 0..count {
             let size = u32_at(strings, at)? as usize;
             at += 4;
-            let end = at.checked_add(size).ok_or_else(|| bad("String size overflow"))?;
-            let text = strings.get(at..end).ok_or_else(|| bad("Truncated save string"))?;
+            let end = at
+                .checked_add(size)
+                .ok_or_else(|| bad("String size overflow"))?;
+            let text = strings
+                .get(at..end)
+                .ok_or_else(|| bad("Truncated save string"))?;
             names.push(std::str::from_utf8(text).map_err(|_| bad("Invalid save UTF-8"))?);
             at = end;
         }
         if at != strings.len() {
             return Err(bad("Extra bytes in save string table"));
         }
-        Ok(Self { raw, data, objects, boundaries, names })
+        Ok(Self {
+            raw,
+            data,
+            objects,
+            boundaries,
+            names,
+        })
     }
 
-    fn field(&self, index: usize, name: &str) -> Result<Option<(u16, usize)>> {
-        let object = self.objects.get(index).ok_or_else(|| bad("Missing save object"))?;
+    fn fields(&self, index: usize) -> Result<Vec<(&'a str, u16, usize)>> {
+        let object = self
+            .objects
+            .get(index)
+            .ok_or_else(|| bad("Missing save object"))?;
         if object & 7 != 1 {
             return Err(bad("Invalid referenced save object"));
         }
@@ -123,20 +222,24 @@ impl<'a> Save<'a> {
         let count = (header & 0xffff) as usize;
         let mut cursor = start + 4;
         let mut seen = HashSet::new();
-        let mut found = None;
+        let mut fields = Vec::with_capacity(count);
         for _ in 0..count {
             if cursor + 8 > end {
                 return Err(bad("Truncated save field"));
             }
             let number = u16::from_le_bytes(data[cursor..cursor + 2].try_into().unwrap());
             let kind = u16::from_le_bytes(data[cursor + 2..cursor + 4].try_into().unwrap());
-            let field_name = number.checked_sub(1)
-                .and_then(|value| self.names.get(value as usize)).ok_or_else(|| bad("Missing field name"))?;
+            let field_name = number
+                .checked_sub(1)
+                .and_then(|value| self.names.get(value as usize))
+                .ok_or_else(|| bad("Missing field name"))?;
             if !seen.insert(field_name) {
                 return Err(bad("Duplicate field name"));
             }
             let relative = u32_at(data, cursor + 4)? as usize;
-            let offset = start.checked_add(relative).ok_or_else(|| bad("Field offset overflow"))?;
+            let offset = start
+                .checked_add(relative)
+                .ok_or_else(|| bad("Field offset overflow"))?;
             let width = match kind {
                 5 | 6 | 10 | 15 => 4,
                 9 | 13 => 2,
@@ -146,15 +249,13 @@ impl<'a> Save<'a> {
             if offset < cursor + 8 || offset > cursor + 10 || offset + stored_width > end {
                 return Err(bad("Field outside save object"));
             }
-            if *field_name == name {
-                found = Some((kind, self.data.start + offset));
-            }
+            fields.push((*field_name, kind, self.data.start + offset));
             cursor = offset + width;
         }
-        Ok(found)
+        Ok(fields)
     }
 
-    fn scalar(&self, key: &str) -> Result<Option<usize>> {
+    fn scalar(&self, key: &str) -> Result<Option<(u16, usize)>> {
         let mut object = 0;
         let mut parts = key.split('/').peekable();
         let mut visited = HashSet::new();
@@ -162,12 +263,15 @@ impl<'a> Save<'a> {
             if !visited.insert(object) {
                 return Err(bad("Cyclic save object"));
             }
-            let Some((kind, offset)) = self.field(object, part)? else { return Ok(None); };
+            let Some((_, kind, offset)) = self
+                .fields(object)?
+                .into_iter()
+                .find(|(name, _, _)| *name == part)
+            else {
+                return Ok(None);
+            };
             if parts.peek().is_none() {
-                if !matches!(kind, 5 | 6) {
-                    return Err(bad("Invalid save scalar"));
-                }
-                return Ok(Some(offset));
+                return Ok(Some((kind, offset)));
             }
             if kind != 15 {
                 return Err(bad("Invalid save reference"));
@@ -177,30 +281,113 @@ impl<'a> Save<'a> {
         Ok(None)
     }
 
-    fn values(&self) -> Result<[Option<u32>; 3]> {
-        let mut values = [None; 3];
-        for (index, (key, _)) in FIELDS.iter().enumerate() {
-            values[index] = self.scalar(key)?.map(|at| u32_at(self.raw, at)).transpose()?;
-        }
+    fn editable_values(&self, shared: bool) -> Result<Edits> {
+        let mut values = Edits::new();
+        self.collect(0, "", &mut HashSet::new(), shared, &mut values)?;
         Ok(values)
     }
 
-    fn with_edits(&self, changes: [Option<u32>; 3]) -> Result<(Vec<u8>, u32)> {
+    fn collect(
+        &self,
+        object: usize,
+        prefix: &str,
+        visited: &mut HashSet<usize>,
+        shared: bool,
+        values: &mut Edits,
+    ) -> Result<()> {
+        if visited.len() >= 16 || !visited.insert(object) {
+            return Err(bad("Invalid save graph"));
+        }
+        for (name, kind, offset) in self.fields(object)? {
+            if name.contains('/') {
+                continue;
+            }
+            let path = format!("{prefix}{name}");
+            if kind == 15 {
+                // The Android editor leaves pool-backed arrays and objects
+                // unrelated to its editable schema intact.
+                let relevant = matches!(
+                    path.as_str(),
+                    "player" | "misc" | "dlc_modules" | "levelCompletes" | "achievementCompletes"
+                ) || path.starts_with("player/")
+                    || path.starts_with("dlc_modules/")
+                    || path.starts_with("levelCompletes/")
+                    || path.starts_with("achievementCompletes/");
+                if relevant {
+                    let reference = u32_at(self.raw, offset)? as usize;
+                    let index = self
+                        .objects
+                        .get(reference)
+                        .ok_or_else(|| bad("Missing save reference"))?;
+                    if index & 7 == 1 && !visited.contains(&reference) {
+                        self.collect(reference, &format!("{path}/"), visited, shared, values)?;
+                    }
+                }
+            } else if schema(&path, kind, shared).is_some() {
+                if values.len() >= MAX_FIELDS {
+                    return Err(bad("Too many editable save fields"));
+                }
+                values.insert(path, self.value(kind, offset)?);
+            }
+        }
+        visited.remove(&object);
+        Ok(())
+    }
+
+    fn value(&self, kind: u16, offset: usize) -> Result<String> {
+        Ok(match kind {
+            9 => self.raw[offset].to_string(),
+            10 => f32::from_bits(u32_at(self.raw, offset)?).to_string(),
+            _ => u32_at(self.raw, offset)?.to_string(),
+        })
+    }
+
+    fn apply(&self, edits: &Edits, shared: bool) -> Result<(Vec<u8>, HashSet<String>)> {
         let mut content = self.raw.to_vec();
-        let mut applied = 0;
-        for (index, ((key, max), change)) in FIELDS.iter().zip(changes).enumerate() {
-            let Some(value) = change else { continue; };
-            if value > *max {
-                return Err(bad("Save value exceeds the supported range"));
-            }
-            if let Some(offset) = self.scalar(key)? {
-                content[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-                applied |= 1 << index;
-            }
+        let mut applied = Vec::new();
+        for (path, value) in edits {
+            let Some((kind, offset)) = self.scalar(path)? else {
+                continue;
+            };
+            let field =
+                schema(path, kind, shared).ok_or_else(|| bad("Unsupported editable save field"))?;
+            let raw = match field {
+                Scalar::Toggle => value
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|value| *value <= 1)
+                    .ok_or_else(|| bad("Expected a switch value of 0 or 1"))?,
+                Scalar::Integer(maximum) => value
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|value| *value <= maximum)
+                    .ok_or_else(|| bad("Integer exceeds the supported range"))?,
+                Scalar::Float(maximum) => value
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|value| (0.0..=maximum).contains(value))
+                    .ok_or_else(|| bad("Number exceeds the supported range"))?
+                    .to_bits(),
+            };
+            let bytes = raw.to_le_bytes();
+            let width = if kind == 9 { 1 } else { bytes.len() };
+            let range = offset..offset + width;
+            content[range.clone()].copy_from_slice(&bytes[..width]);
+            applied.push((path, kind, range, bytes));
         }
         let digest = checksum(&content[self.data.clone()]);
         content[self.data.start - 4..self.data.start].copy_from_slice(&digest.to_le_bytes());
-        Ok((content, applied))
+        let verified = Save::parse(&content)?;
+        let mut verified_paths = HashSet::new();
+        for (path, kind, range, bytes) in applied {
+            if verified.scalar(path)? != Some((kind, range.start))
+                || verified.raw[range.clone()] != bytes[..range.len()]
+            {
+                return Err(bad("Edited save field could not be verified"));
+            }
+            verified_paths.insert(path.clone());
+        }
+        Ok((content, verified_paths))
     }
 }
 
@@ -215,6 +402,15 @@ fn load(path: &Path) -> Result<Vec<u8>> {
 }
 
 fn files(root: &Path, slot: u8) -> Result<Vec<PathBuf>> {
+    if slot == 3 {
+        let name = PathBuf::from("settings.sb");
+        return match fs::symlink_metadata(root.join(&name)) {
+            Ok(metadata) if metadata.is_file() => Ok(vec![name]),
+            Ok(_) => Err(bad("Shared settings must be a regular file")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(error),
+        };
+    }
     if slot > 2 {
         return Err(bad("Invalid story slot"));
     }
@@ -231,12 +427,12 @@ fn files(root: &Path, slot: u8) -> Result<Vec<PathBuf>> {
     Ok(names)
 }
 
-pub(crate) fn read(root: &Path, slot: u8) -> Result<[Option<u32>; 3]> {
-    let mut values = [None; 3];
+pub(crate) fn read(root: &Path, slot: u8) -> Result<Edits> {
+    let mut values = Edits::new();
     for name in files(root, slot)? {
         let raw = load(&root.join(name))?;
-        for (first, value) in values.iter_mut().zip(Save::parse(&raw)?.values()?) {
-            *first = first.or(value);
+        for (key, value) in Save::parse(&raw)?.editable_values(slot == 3)? {
+            values.entry(key).or_insert(value);
         }
     }
     Ok(values)
@@ -275,56 +471,59 @@ fn swap(left: &Path, right: &Path) -> Result<()> {
 }
 
 #[cfg(target_os = "ios")]
-pub(crate) fn edit(root: &Path, backup_root: &Path, slot: u8, changes: [Option<u32>; 3]) -> Result<()> {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let mask = changes.iter().enumerate().fold(0, |sum, (index, value)| {
-        sum | (u32::from(value.is_some()) << index)
-    });
-    if mask == 0 {
+pub(crate) fn edit(root: &Path, backup_root: &Path, slot: u8, changes: &Edits) -> Result<()> {
+    use std::{
+        io::Write,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+    if changes.is_empty() {
         return Ok(());
+    }
+    if changes.len() > MAX_FIELDS {
+        return Err(bad("Too many edited fields"));
     }
     let paths = files(root, slot)?;
     if paths.is_empty() {
-        return Err(bad("This story slot has no saved progress"));
+        return Err(bad("This save does not exist"));
     }
     if !fs::symlink_metadata(root)?.is_dir() {
         return Err(bad("Invalid guest save directory"));
     }
     fs::create_dir_all(backup_root)?;
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?.as_nanos();
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_nanos();
     let backup = backup_root.join(format!("slot-{}-{stamp}", slot + 1));
     let stage = backup_root.join(format!(".pending-slot-{}-{stamp}", slot + 1));
     fs::create_dir(&stage)?;
     let result = (|| {
         copy_tree(root, &stage)?;
-        let mut written = 0;
+        let mut written = HashSet::new();
         for path in paths {
             let target = stage.join(path);
             let before = load(&target)?;
-            let (after, applied) = Save::parse(&before)?.with_edits(changes)?;
-            if applied == 0 {
+            let (after, applied) = Save::parse(&before)?.apply(changes, slot == 3)?;
+            if applied.is_empty() {
                 continue;
-            }
-            let values = Save::parse(&after)?.values()?;
-            for index in 0..changes.len() {
-                if applied & (1 << index) != 0 && values[index] != changes[index] {
-                    return Err(bad("Edited save could not be verified"));
-                }
             }
             let mut file = File::create(target)?;
             file.write_all(&after)?;
             file.sync_all()?;
-            written |= applied;
+            written.extend(applied);
         }
-        if written != mask {
-            return Err(bad("A selected field is missing in this story slot"));
+        if written.len() != changes.len() {
+            return Err(bad("A selected field is missing in this save"));
         }
         swap(root, &stage)
     })();
     if result.is_err() {
         let _ = fs::remove_dir_all(&stage);
     } else if let Err(error) = fs::rename(&stage, &backup) {
-        eprintln!("[IOSHost] original saves retained at {}: {error}", stage.display());
+        eprintln!(
+            "[IOSHost] original saves retained at {}: {error}",
+            stage.display()
+        );
     }
     result
 }

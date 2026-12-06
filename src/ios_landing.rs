@@ -42,13 +42,8 @@ extern "C" {
     ) -> i32;
     fn touchhle_ios_get_portable_preferences(values: *mut HostPreferences);
     fn touchhle_ios_set_portable_preferences(values: *const HostPreferences) -> bool;
-    fn touchhle_ios_landing_take_save_change(change: *mut SaveChange) -> bool;
-    fn touchhle_ios_landing_show_save(
-        window: *mut sdl2_sys::SDL_Window,
-        slot: u32,
-        present: u32,
-        values: *const u32,
-    );
+    fn touchhle_ios_landing_take_save_change(slot: *mut u32, json: *mut c_char, capacity: usize) -> bool;
+    fn touchhle_ios_landing_show_save(window: *mut sdl2_sys::SDL_Window, slot: u32, json: *const c_char);
     #[cfg(target_abi = "sim")]
     fn touchhle_ios_validate_landing_overlay(
         window: *mut sdl2_sys::SDL_Window,
@@ -139,56 +134,44 @@ fn apply_pending_preferences(documents: &Path, state: &mut ActiveData) -> Result
     Ok(())
 }
 
-#[repr(C)]
-#[derive(Default)]
-struct SaveChange {
-    slot: u32,
-    mask: u32,
-    values: [u32; 3],
-}
-
 fn save_event(window: &sdl2::video::Window, documents: &Path, saves: &Path) -> Option<String> {
     let root = saves.join(crate::paths::SANDBOX_DIR)
         .join("com.ea.deadspace.bv").join("Documents").join("var");
-    let mut change = SaveChange::default();
-    if unsafe { touchhle_ios_landing_take_save_change(&mut change) } {
-        let mask = change.mask;
-        let values = std::array::from_fn(|i| (mask & (1 << i) != 0).then_some(change.values[i]));
-        return Some(match ios_save_editor::edit(
-            &root,
-            &documents.join("save-editor-backups"),
-            change.slot as u8,
-            values,
-        ) {
+    let mut slot = 0;
+    // The native editor's response is bounded; allocation happens only when
+    // the launcher is polling for settings, not during guest execution.
+    let mut input = [0 as c_char; 64 * 1024];
+    if unsafe { touchhle_ios_landing_take_save_change(&mut slot, input.as_mut_ptr(), input.len()) } {
+        let result = (|| -> std::io::Result<()> {
+            let changes = serde_json::from_slice::<ios_save_editor::Edits>(unsafe {
+                CStr::from_ptr(input.as_ptr()).to_bytes()
+            })
+            .map_err(std::io::Error::other)?;
+            let slot = u8::try_from(slot).map_err(std::io::Error::other)?;
+            ios_save_editor::edit(&root, &documents.join("save-editor-backups"), slot, &changes)
+        })();
+        return Some(match result {
             Ok(()) => localized("Save updated. The original is in save-editor-backups.",
-                "存档已更新，原档保存在 save-editor-backups 文件夹。").to_owned(),
+                                "存档已更新，原档保存在 save-editor-backups 文件夹。").to_owned(),
             Err(error) => format!("{} {error}", localized("Save edit failed.", "存档编辑失败。")),
         });
     }
 
     let slot = unsafe { touchhle_ios_landing_take_save_slot() };
-    if !(0..3).contains(&slot) {
+    if !(0..=3).contains(&slot) {
         return None;
     }
     match ios_save_editor::read(&root, slot as u8) {
+        Ok(fields) if fields.is_empty() => Some(localized("No editable fields are present in this save.", "此存档没有已写入的可编辑字段。").to_owned()),
         Ok(fields) => {
-            let mask = fields.iter().enumerate().fold(0, |mask, (index, value)| {
-                mask | (u32::from(value.is_some()) << index)
-            });
-            if mask == 0 {
-                let slot = slot + 1;
-                return Some(if unsafe { touchhle_ios_text_is_chinese() } {
-                    format!("剧情存档 {slot} 暂无可编辑的资料。")
-                } else {
-                    format!("Story slot {slot} has no editable save.")
-                });
+            if let Ok(json) = serde_json::to_vec(&fields).map_err(std::io::Error::other)
+                .and_then(|data| CString::new(data).map_err(std::io::Error::other))
+            {
+                unsafe { touchhle_ios_landing_show_save(window.raw(), slot as u32, json.as_ptr()) };
             }
-            let values = fields.map(|value| value.unwrap_or_default());
-            unsafe { touchhle_ios_landing_show_save(window.raw(), slot as u32, mask, values.as_ptr()) };
             None
         }
-        Err(error) => Some(format!("{} {} ({error})",
-            localized("Could not read story slot", "无法读取剧情存档"), slot + 1)),
+        Err(error) => Some(format!("{} {error}", localized("Could not read the save.", "无法读取存档。"))),
     }
 }
 

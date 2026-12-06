@@ -55,6 +55,7 @@ fn initialize() -> Result<PathBuf, String> {
         }
     }
     std::env::set_var("TOUCHHLE_USER_DATA_DIR", &docs);
+    #[cfg(not(feature = "cpu-aot-strict"))]
     std::env::set_var("TOUCHHLE_CPU_BACKEND", "interpreter");
     std::env::set_var("RUST_BACKTRACE", "1");
     let bundle = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -66,7 +67,12 @@ fn initialize() -> Result<PathBuf, String> {
     let resources = crate::host_resource_cache::prepare(base, &library)?;
     std::env::set_var("TOUCHHLE_IOS_RESOURCES_DIR", &resources);
     std::env::set_current_dir(&resources).map_err(|e| e.to_string())?;
-    eprintln!("\n[IOSHost] Android-based HLE host 0.4.2 / interpreter / no JIT");
+    let backend = if cfg!(feature = "cpu-aot-strict") {
+        "strict static AOT"
+    } else {
+        "ARMv7 interpreter"
+    };
+    eprintln!("\n[IOSHost] Dead Space Mobile HLE host / {backend} / no JIT");
     eprintln!(
         "[IOSHost] bundle={} documents={}",
         base.display(),
@@ -77,7 +83,7 @@ fn initialize() -> Result<PathBuf, String> {
         libc::sysconf(libc::_SC_PAGESIZE)
     });
     match std::fs::OpenOptions::new().write(true).create_new(true).open(docs.join("START-HERE.txt")) {
-        Ok(mut file) => file.write_all(b"Tap Play to use the game included with DATA or HD. The Import button accepts an original Dead Space 1.3.34 IPA or vandal.marker. A copy named DeadSpace.ipa in this Documents directory is also recognized.\nThe host uses the ARMv7 interpreter. host-log.txt contains the startup and runtime log.\nDATA and HD editions include the game. Existing game files and saves are preserved.\n").map_err(|e| e.to_string())?,
+        Ok(mut file) => file.write_all(b"Tap Play to use the game included with DATA or HD. The Import button accepts an original Dead Space 1.3.34 IPA or vandal.marker. A copy named DeadSpace.ipa in this Documents directory is also recognized.\nhost-log.txt contains startup and runtime messages. Performance contains per-session startup.json and captures. Attach the latest session when reporting a crash.\nBefore deleting the app or switching signing identities, use Saves > Game Data Folder > Rescue Saves and Settings and select a folder outside this app. You can restore the folder from the same menu.\n").map_err(|e| e.to_string())?,
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (),
         Err(error) => return Err(error.to_string()),
     }

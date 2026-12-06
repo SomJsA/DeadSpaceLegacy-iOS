@@ -93,6 +93,12 @@ def result(destination, expr, thumb, insn, load=False):
 
 
 def sets_flags(insn, thumb):
+    if insn.size == 4 and insn.id in {a.ARM_INS_ADC, a.ARM_INS_SBC, a.ARM_INS_RSC}:
+        # Capstone marks carry-consuming operations as updating flags even
+        # with S clear. A32 puts S at word bit 20 and Thumb-2 at bit 4 of
+        # the first halfword. Both input encodings here are little-endian.
+        s_bit_byte = 0 if thumb else 2
+        return "1" if insn.bytes[s_bit_byte] & 0x10 else None
     if not insn.update_flags:
         return None
     # Narrow Thumb arithmetic normally sets flags only outside IT. Compare
@@ -237,7 +243,7 @@ def emit_branch(insn, thumb, mnemonic):
     return lines
 
 
-def memory_address(insn, thumb, address_index):
+def memory_address(insn, thumb, address_index, post_index=False):
     ops = insn.operands
     operand = ops[address_index]
     if operand.type != a.ARM_OP_MEM:
@@ -253,9 +259,9 @@ def memory_address(insn, thumb, address_index):
                 raise Unsupported("register-shifted memory index")
             index = f"aot_shift({index}, {kind}, {operand.shift.value}, aot_c(s)).value"
         offset += (" - " if operand.subtracted or operand.mem.scale < 0 else " + ") + index
-    if insn.post_index:
-        if len(ops) != address_index + 2:
-            raise Unsupported("missing post-index")
+    if post_index:
+        if len(ops) != address_index + 2 or operand.mem.disp or operand.mem.index:
+            raise Unsupported("invalid post-index address")
         post_op = ops[address_index + 1]
         post = shifted_operand(post_op, insn, thumb)
         offset = f"{'-' if post_op.subtracted else ''}({post}).value"
@@ -267,15 +273,23 @@ def emit_memory(insn, thumb, mnemonic):
     load, size, signed = MEM.get(mnemonic, (mnemonic == "ldrd", 8, False))
     dst = target_register(ops[0])
     secondary = target_register(ops[1]) if size == 8 else None
-    base_n, base, offset = memory_address(insn, thumb, 2 if size == 8 else 1)
+    address_index = 2 if size == 8 else 1
+    # Capstone can omit the post_index and writeback flags on A32 forms
+    # whose trailing operand still supplies the offset and implies writeback.
+    post_index = insn.post_index or len(ops) == address_index + 2
+    writeback = insn.writeback or post_index
+    base_n, base, offset = memory_address(insn, thumb, address_index, post_index)
     if size == 8 and (dst == 15 or secondary == 15 or (load and dst == secondary)):
         raise Unsupported("unpredictable paired register transfer")
-    if insn.writeback and (base_n == 15 or load and base_n in {dst, secondary}):
+    if writeback and (base_n == 15 or load and base_n in {dst, secondary}):
         raise Unsupported("unpredictable base writeback")
     if dst == 15 and size != 4:
         raise Unsupported("invalid PC transfer")
     lines = [f"uint32_t base = {base};",
-             f"uint32_t addr = base{' + ' + offset if not insn.post_index else ''};"]
+             f"uint32_t addr = base{' + ' + offset if not post_index else ''};"]
+    if post_index:
+        # A load may overwrite its offset register before updating the base.
+        lines.append(f"uint32_t updated_base = base + {offset};")
     if load:
         lines.append("uint32_t word;")
         size_first = min(size, 4)
@@ -292,8 +306,8 @@ def emit_memory(insn, thumb, mnemonic):
         lines.append(f"if (!aot_write(b, addr, {min(size, 4)}, {source})) return DS_AOT_MEMORY_FAULT;")
         if secondary is not None:
             lines.append(f"if (!aot_write(b, addr + 4, 4, s->regs[{secondary}])) return DS_AOT_MEMORY_FAULT;")
-    if insn.writeback:
-        lines.append(f"s->regs[{base_n}] = base + {offset};")
+    if writeback:
+        lines.append(f"s->regs[{base_n}] = {'updated_base' if post_index else 'addr'};")
     return lines
 
 

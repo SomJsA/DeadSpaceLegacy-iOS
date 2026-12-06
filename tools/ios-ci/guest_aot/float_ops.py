@@ -323,11 +323,14 @@ def memory_transfer(insn, thumb, suffix):
         if vector and (base == 15 or ("[]" in insn.op_str) or (has_lane and (suffix != "32" or mem_at != 1))):
             return None
         flattened = [word for words in registers for word in words]
+        # Capstone reports the VLD1/VST1 alignment hint in mem.disp. This
+        # value is in bits and does not contribute to the effective address.
+        displacement = 0 if vector else mem.disp
         if base == 15:
             pc = (insn.address + 4) & ~3 if thumb else insn.address + 8
-            address = f"UINT32_C(0x{(pc + mem.disp) & 0xffffffff:x})"
+            address = f"UINT32_C(0x{(pc + displacement) & 0xffffffff:x})"
         else:
-            address = f"s->regs[{base}] + UINT32_C(0x{mem.disp & 0xffffffff:x})"
+            address = f"s->regs[{base}] + UINT32_C(0x{displacement & 0xffffffff:x})"
         update = None
         if len(ops) == mem_at + 2:
             tail = ops[-1]

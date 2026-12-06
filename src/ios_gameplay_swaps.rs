@@ -12,6 +12,7 @@ const HUD_REFRESH: Duration = Duration::from_secs(1);
 
 extern "C" {
     fn touchhle_ios_trial_hud_enabled() -> bool;
+    fn touchhle_ios_show_fps() -> bool;
     fn touchhle_ios_trial_hud_present(
         window: *mut sdl2_sys::SDL_Window,
         fps: f64,
@@ -118,6 +119,10 @@ pub(crate) fn show_trial_hud(
     (source_width, source_height): (u32, u32),
     (x, y, width, height): (u32, u32, u32, u32),
 ) {
+    static SHOW_FPS: OnceLock<bool> = OnceLock::new();
+    if !*SHOW_FPS.get_or_init(|| unsafe { touchhle_ios_show_fps() }) {
+        return;
+    }
     TRIAL_FRAMES.with_borrow_mut(|frames| {
         let now = Instant::now();
         let Some(last_frame) = frames.last_frame else { return };

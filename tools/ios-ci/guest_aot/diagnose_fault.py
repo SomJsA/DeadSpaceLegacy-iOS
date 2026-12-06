@@ -42,6 +42,8 @@ def locate(key, images):
 def diagnose(startup, main_input, registry_path):
     data = json.loads(startup.read_text(encoding="utf-8"))
     fault = data.get("aot_fault")
+    if fault is None and isinstance(data.get("cpu_aot"), dict):
+        fault = data["cpu_aot"].get("fault")
     if not isinstance(fault, dict) or not isinstance(fault.get("pc"), int):
         raise ValueError("Startup report does not contain an AOT stop")
     if not 0 <= fault["pc"] <= 0xFFFFFFFF or not isinstance(fault.get("thumb"), bool):

@@ -4,6 +4,7 @@
 #include "SDL.h"
 #include <math.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -145,6 +146,130 @@ extern UIWindow *touchhle_ios_window(SDL_Window *window);
 static char gameTextKey;
 
 extern bool touchhle_ios_text_is_chinese(void);
+
+static _Atomic(bool) landscapeFlipped;
+static char rotationKey;
+
+bool touchhle_ios_screen_flipped(void) {
+    return atomic_load_explicit(&landscapeFlipped, memory_order_relaxed);
+}
+
+@interface TouchHLERotation : NSObject
+@property(nonatomic, retain) UIButton *button;
+@property(nonatomic) UIDeviceOrientation initialSide;
+@property(nonatomic) UIDeviceOrientation observedSide;
+@property(nonatomic) NSUInteger observation;
+- (void)observe;
+@end
+
+@implementation TouchHLERotation
+- (instancetype)init {
+    if ((self = [super init])) {
+        self.button = [UIButton buttonWithType:UIButtonTypeSystem];
+        UIButtonConfiguration *style = [UIButtonConfiguration filledButtonConfiguration];
+        style.title = @"↻";
+        style.baseBackgroundColor = [UIColor colorWithWhite:0.08 alpha:0.86];
+        style.baseForegroundColor = UIColor.whiteColor;
+        self.button.configuration = style;
+        self.button.translatesAutoresizingMaskIntoConstraints = NO;
+        self.button.accessibilityIdentifier = @"game-confirm-rotation";
+        self.button.accessibilityLabel = touchhle_ios_text_is_chinese() ? @"确认翻转横屏" : @"Confirm screen rotation";
+        self.button.hidden = YES;
+        [self.button addTarget:self action:@selector(confirm) forControlEvents:UIControlEventPrimaryActionTriggered];
+        [UIDevice.currentDevice beginGeneratingDeviceOrientationNotifications];
+        NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+        [center addObserver:self selector:@selector(orientationChanged:)
+                       name:UIDeviceOrientationDidChangeNotification object:nil];
+        [center addObserver:self selector:@selector(resign:) name:UIApplicationWillResignActiveNotification object:nil];
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+    [UIDevice.currentDevice endGeneratingDeviceOrientationNotifications];
+    [_button release];
+    [super dealloc];
+}
+
+- (void)orientationChanged:(NSNotification *)notification {
+    (void)notification;
+    [self observe];
+}
+
+- (void)resign:(NSNotification *)notification {
+    (void)notification;
+    self.observation++;
+    self.observedSide = UIDeviceOrientationUnknown;
+    self.button.hidden = YES;
+}
+
+- (void)observe {
+    UIDeviceOrientation side = UIDevice.currentDevice.orientation;
+    if (!UIDeviceOrientationIsLandscape(side) || UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
+        if (self.observedSide != UIDeviceOrientationUnknown) [self resign:nil];
+        return;
+    }
+    if (!UIDeviceOrientationIsLandscape(self.initialSide)) {
+        // UIKit interface orientations reverse the device-side names. SDL
+        // keeps that initial host side locked; the game and input flip together.
+        UIWindow *window = self.button.window;
+        UIInterfaceOrientation initial = window.windowScene.interfaceOrientation;
+        if (!UIInterfaceOrientationIsLandscape(initial)) {
+            initial = UIApplication.sharedApplication.statusBarOrientation;
+        }
+        if (!UIInterfaceOrientationIsLandscape(initial)) return;
+        self.initialSide = initial == UIInterfaceOrientationLandscapeLeft
+            ? UIDeviceOrientationLandscapeRight : UIDeviceOrientationLandscapeLeft;
+    }
+    BOOL pending = (side != self.initialSide) != touchhle_ios_screen_flipped();
+    if (!pending) {
+        if (self.observedSide != UIDeviceOrientationUnknown) [self resign:nil];
+        return;
+    }
+    if (self.observedSide == side) return;
+    self.observedSide = side;
+    NSUInteger observation = ++self.observation;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 700 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        if (self.observation == observation && UIDevice.currentDevice.orientation == side
+            && UIApplication.sharedApplication.applicationState == UIApplicationStateActive && self.button.window)
+            self.button.hidden = NO;
+    });
+}
+
+- (void)confirm {
+    if (self.button.hidden || self.observedSide != UIDevice.currentDevice.orientation) return;
+    atomic_store_explicit(&landscapeFlipped, self.observedSide != self.initialSide, memory_order_relaxed);
+    [self resign:nil];
+}
+@end
+
+void touchhle_ios_rotation_present(SDL_Window *window) {
+    if (![NSThread isMainThread]) return;
+    UIWindow *host = touchhle_ios_window(window);
+    UIView *view = host.rootViewController.view;
+    if (!view || view.window != host || view.bounds.size.width <= view.bounds.size.height) return;
+    TouchHLERotation *rotation = objc_getAssociatedObject(host, &rotationKey);
+    if (!rotation) {
+        rotation = [[[TouchHLERotation alloc] init] autorelease];
+        objc_setAssociatedObject(host, &rotationKey, rotation, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    UIButton *button = rotation.button;
+    if (button.superview != view) {
+        [button removeFromSuperview];
+        [view addSubview:button];
+        UILayoutGuide *safe = view.safeAreaLayoutGuide;
+        [NSLayoutConstraint activateConstraints:@[
+            [button.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-10],
+            [button.topAnchor constraintEqualToAnchor:safe.topAnchor constant:10],
+            [button.widthAnchor constraintEqualToConstant:44],
+            [button.heightAnchor constraintEqualToConstant:44],
+        ]];
+    }
+    [rotation observe];
+}
+
+
 
 static UILabel *textLabel(UIFont *font, NSTextAlignment alignment, NSInteger lines) {
     UILabel *label = [[[UILabel alloc] initWithFrame:CGRectZero] autorelease];
@@ -306,9 +431,11 @@ bool touchhle_ios_text_present(SDL_Window *window, const char *subtitle,
     }
     CGRect viewport = CGRectMake((CGFloat)rect[0]/width, (CGFloat)(height-rect[1]-rect[3])/height,
                                  (CGFloat)rect[2]/width, (CGFloat)rect[3]/height);
+    CGAffineTransform transform = touchhle_ios_screen_flipped() ? CGAffineTransformMakeRotation(M_PI) : CGAffineTransformIdentity;
     BOOL needsAttach = !view || view.superview != drawable;
     if (!needsAttach && !view.hidden && view.revision == revision
-        && CGRectEqualToRect(view.normalizedViewport, viewport)) return true;
+        && CGRectEqualToRect(view.normalizedViewport, viewport)
+        && CGAffineTransformEqualToTransform(view.transform, transform)) return true;
     @autoreleasepool {
         if (!view) {
             view = makeTextView(styleJSON);
@@ -326,6 +453,7 @@ bool touchhle_ios_text_present(SDL_Window *window, const char *subtitle,
             ]];
         }
         view.hidden = NO;
+        view.transform = transform;
         view.normalizedViewport = viewport;
         if (view.revision != revision) {
             setCardText(view.subtitle, subtitle, NO);
@@ -341,6 +469,7 @@ bool touchhle_ios_text_present(SDL_Window *window, const char *subtitle,
 extern int touchhle_ios_trial_color_size(SDL_Window *window, int *width, int *height);
 
 static char trialLabelKey;
+static char trialLabelConstraintsKey;
 static char trialGeometryKey;
 
 bool touchhle_ios_trial_hud_enabled(void) {
@@ -390,16 +519,30 @@ bool touchhle_ios_trial_hud_present(SDL_Window *window, double fps, double p95, 
             label.accessibilityIdentifier = @"ds-trial-performance";
             objc_setAssociatedObject(host, &trialLabelKey, label, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
-        if (label.superview != drawable) {
-            [label removeFromSuperview];
-            [drawable addSubview:label];
+        BOOL flipped = touchhle_ios_screen_flipped();
+        CGAffineTransform transform = flipped ? CGAffineTransformMakeRotation(M_PI) : CGAffineTransformIdentity;
+        BOOL attaching = label.superview != drawable;
+        if (attaching || !CGAffineTransformEqualToTransform(label.transform, transform)) {
+            NSArray<NSLayoutConstraint *> *previous = objc_getAssociatedObject(host, &trialLabelConstraintsKey);
+            if (previous) [NSLayoutConstraint deactivateConstraints:previous];
+            if (attaching) {
+                [label removeFromSuperview];
+                [drawable addSubview:label];
+                objc_setAssociatedObject(host, &trialGeometryKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
             UILayoutGuide *safe = drawable.safeAreaLayoutGuide;
-            [NSLayoutConstraint activateConstraints:@[
+            NSArray<NSLayoutConstraint *> *constraints = flipped ? @[
+                [label.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-8],
+                [label.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-6],
+                [label.leadingAnchor constraintGreaterThanOrEqualToAnchor:safe.leadingAnchor constant:8],
+            ] : @[
                 [label.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:8],
                 [label.topAnchor constraintEqualToAnchor:safe.topAnchor constant:6],
                 [label.trailingAnchor constraintLessThanOrEqualToAnchor:safe.trailingAnchor constant:-8],
-            ]];
-            objc_setAssociatedObject(host, &trialGeometryKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            ];
+            [NSLayoutConstraint activateConstraints:constraints];
+            objc_setAssociatedObject(host, &trialLabelConstraintsKey, constraints, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            label.transform = transform;
         }
 
         int pointW = 0, pointH = 0, drawableW = 0, drawableH = 0;

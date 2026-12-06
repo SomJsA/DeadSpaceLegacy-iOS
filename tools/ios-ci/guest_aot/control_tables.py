@@ -10,6 +10,9 @@ from capstone import arm
 MAX_CASES = 4096
 GUEST_ADDRESS_SPACE = 1 << 32
 UNCONDITIONAL = (arm.ARM_CC_INVALID, arm.ARM_CC_AL)
+ARM_OFFSET_PREDECESSORS = 8
+THUMB_GUARD_SEARCH = 11  # CMP, BHI/BHS and up to nine setup instructions.
+THUMB_SETUP_MOVES = {"mov", "movs", "movw", "movt"}
 
 
 @dataclass(frozen=True)
@@ -21,6 +24,7 @@ class JumpTable:
     unresolved: str | None = None
     index_register: int | None = None
     default_target: int | None = None
+    guarded_fallthrough: int | None = None
 
 
 def _gap(reason):
@@ -56,6 +60,17 @@ def _table_bytes(address, size, read_bytes):
         return None
     data = read_bytes(address, size)
     return data if data is not None and len(data) == size else None
+
+
+def table_predecessor_count(insn, thumb):
+    if thumb:
+        return THUMB_GUARD_SEARCH if insn.id in (arm.ARM_INS_TBB, arm.ARM_INS_TBH) else 0
+    operands = insn.operands
+    if (insn.id != arm.ARM_INS_ADD or len(operands) != 3
+            or any(operand.type != arm.ARM_OP_REG for operand in operands)
+            or operands[0].reg != arm.ARM_REG_PC):
+        return 0
+    return 1 if operands[1].reg == arm.ARM_REG_PC else ARM_OFFSET_PREDECESSORS
 
 
 def _arm_targets(insn, predecessors, read_bytes, is_executable):
@@ -119,6 +134,298 @@ def _arm_targets(insn, predecessors, read_bytes, is_executable):
     return JumpTable(tuple(targets), entries, index_register=index.reg, default_target=default_entry)
 
 
+def _plain_register(operand):
+    return operand.type == arm.ARM_OP_REG and operand.shift.type == arm.ARM_SFT_INVALID
+
+
+def _arm_independent_address(low, high, rebase, table_registers):
+    # A flagless MOVW/MOVT materializes a separate constant that ADD rebases
+    # with its own PC. These instructions stay executable and are not folded
+    # into the switch; only their lack of overlap with the index is relevant.
+    lo, hi, add = low.operands, high.operands, rebase.operands
+    if (len(lo) != 2 or len(hi) != 2 or len(add) != 3
+            or not _plain_register(lo[0]) or not _plain_register(hi[0])
+            or any(not _plain_register(op) for op in add)
+            or any(op.type != arm.ARM_OP_IMM or not 0 <= op.imm < 65536 for op in (lo[1], hi[1]))):
+        return False
+    register = lo[0].reg
+    return (arm.ARM_REG_R0 <= register <= arm.ARM_REG_R12 and register not in table_registers
+            and hi[0].reg == add[0].reg == register
+            and {add[1].reg, add[2].reg} == {arm.ARM_REG_PC, register})
+
+
+def _arm_independent_copy(insn, table_registers):
+    operands = insn.operands
+    return (insn.id == arm.ARM_INS_MOV and len(operands) == 2
+            and all(_plain_register(op) and arm.ARM_REG_R0 <= op.reg <= arm.ARM_REG_R12
+                    for op in operands)
+            and operands[0].reg not in table_registers)
+
+
+def _arm_flag_preserving_store(insn):
+    operands = insn.operands
+    return (insn.id in (arm.ARM_INS_STR, arm.ARM_INS_STRB)
+            and insn.cc in UNCONDITIONAL and not insn.writeback and not insn.update_flags
+            and len(operands) == 2 and _plain_register(operands[0])
+            and arm.ARM_REG_R0 <= operands[0].reg <= arm.ARM_REG_R12
+            and operands[1].type == arm.ARM_OP_MEM
+            and arm.ARM_REG_R0 <= operands[1].mem.base <= arm.ARM_REG_R12
+            and operands[1].mem.index == arm.ARM_REG_INVALID)
+
+
+def _arm_table_vector_add(insn):
+    # A32 NEON vector addition updates no core register or CPSR flag. It still
+    # executes normally in the translated block.
+    return (insn.id == arm.ARM_INS_VADD and insn.mnemonic == "vadd.f32" and insn.cc in UNCONDITIONAL
+            and not insn.update_flags and len(insn.operands) == 3
+            and all(_plain_register(op) and arm.ARM_REG_D0 <= op.reg <= arm.ARM_REG_D31
+                    for op in insn.operands))
+
+
+def _arm_table_mvn(insn):
+    return insn.id == arm.ARM_INS_MVN and bytes(insn.bytes) == b"\x00\x00\xe0\xe3"
+
+
+def _arm_offset_targets(insn, predecessors, read_bytes, is_executable, *, taken_guard=False):
+    # The address and scale can be scheduled in either order. An observed
+    # ADD, LSL, MOV schedule also permits an immediate move to a scratch register.
+    # Capstone can report the MOV id for the encoding spelled MOVW.
+    physical_predecessors = predecessors
+    if taken_guard:
+        if len(predecessors) != 7:
+            return _gap("arm_offset_taken_guard_shape")
+        compare, guard, literal, default_branch, address, scale, load = predecessors
+        if (guard.id != arm.ARM_INS_B or len(guard.operands) != 1
+                or guard.operands[0].type != arm.ARM_OP_IMM
+                or guard.operands[0].imm != address.address
+                or literal.id != arm.ARM_INS_VLDR or literal.cc not in UNCONDITIONAL
+                or len(literal.operands) != 2 or literal.operands[1].type != arm.ARM_OP_MEM
+                or literal.operands[1].mem.base != arm.ARM_REG_PC
+                or default_branch.id != arm.ARM_INS_B or default_branch.cc not in UNCONDITIONAL
+                or len(default_branch.operands) != 1 or default_branch.operands[0].type != arm.ARM_OP_IMM
+                or (address.id, scale.id, load.id) != (arm.ARM_INS_ADD, arm.ARM_INS_LSL, arm.ARM_INS_LDR)):
+            return _gap("arm_offset_taken_guard_shape")
+        predecessors = (compare, guard, address, scale, load)
+    else:
+        predecessors = tuple(op for op in predecessors if not _arm_table_vector_add(op))
+    interleaved = (len(predecessors) >= ARM_OFFSET_PREDECESSORS
+                   and predecessors[-6].mnemonic == "movw"
+                   and tuple(op.id for op in predecessors[-5:-1]) == (
+                       arm.ARM_INS_LSL, arm.ARM_INS_MOVT, arm.ARM_INS_ADD, arm.ARM_INS_ADD))
+    double_copy = tuple(op.id for op in predecessors[-5:]) == (
+        arm.ARM_INS_MOV, arm.ARM_INS_LSL, arm.ARM_INS_ADD, arm.ARM_INS_MOV, arm.ARM_INS_LDR,
+    )
+    move = len(predecessors) >= 3 and any(
+        op.id == arm.ARM_INS_MOV or _arm_table_mvn(op) for op in predecessors[-3:-1]
+    )
+    if interleaved:
+        needed = ARM_OFFSET_PREDECESSORS
+    elif double_copy:
+        needed = 7
+    else:
+        needed = 6 if move else 5
+    # Up to two contiguous stores may be scheduled between CMP and BHI.
+    # Their original code remains in the path and must preserve flags/registers.
+    stores_before_guard = 0
+    for _ in range(2):
+        if len(predecessors) <= needed or not _arm_flag_preserving_store(predecessors[-needed]):
+            break
+        stores_before_guard += 1
+        needed += 1
+    # One shipped conditional-return table writes -1 to r0 between CMP
+    # and POPHI. The exact MVN encoding preserves the CMP flags.
+    return_scratch = (not taken_guard and needed == 5 and not stores_before_guard
+                      and len(predecessors) > needed and _arm_table_mvn(predecessors[-needed])
+                      and bytes(predecessors[1-needed].bytes) == b"\x80\x80\xbd\x88")
+    if return_scratch:
+        needed += 1
+    if len(predecessors) < needed:
+        return _gap("arm_offset_missing_contiguous_guard")
+    chain = [*predecessors[-needed:], insn]
+    physical_chain = [op for op in physical_predecessors if op.address >= chain[0].address] + [insn]
+    if (len(physical_chain) - len(chain) > 2
+            or any(item.size != 4 or item.address % 4 for item in physical_chain)
+            or not all(_adjacent(a, b) for a, b in zip(physical_chain, physical_chain[1:]))):
+        return _gap("arm_offset_missing_contiguous_guard")
+    compare, *after_compare = chain
+    guard, *setup, load, jump = after_compare[stores_before_guard + int(return_scratch):]
+    scale_first = interleaved or double_copy or setup[0].id == arm.ARM_INS_LSL
+    address_then_scale_then_move = len(setup) == 3 and setup[1].id == arm.ARM_INS_LSL
+    independent_copies = ()
+    if interleaved:
+        low, scale, high, address, rebase = setup
+        scratch_move = []
+    elif double_copy:
+        # The first copy may still read the old value of the scaled register.
+        # The second follows an address load that may replace the index.
+        before_scale, scale, address, after_address = setup
+        independent_copies = (before_scale, after_address)
+        scratch_move = []
+    elif scale_first:
+        scale, address, *scratch_move = setup
+    elif address_then_scale_then_move:
+        address, scale, *scratch_move = setup
+    else:
+        address, *scratch_move, scale = setup
+    conditions = (arm.ARM_CC_LS, arm.ARM_CC_LO) if taken_guard else (arm.ARM_CC_HI, arm.ARM_CC_HS)
+    # The shipped A32 sequence returns immediately on HI. Accept only the
+    # exact stack POP encoding, immediately after CMP and before ADR / LSL.
+    # The remaining path therefore has neither the POP's memory access nor
+    # its writeback, and the same unsigned upper bound as BHI.
+    conditional_return = (not taken_guard and not stores_before_guard
+                          and len(physical_chain) == len(chain) and len(setup) == 2
+                          and not scale_first and bytes(guard.bytes) == b"\x80\x80\xbd\x88")
+    if not conditional_return and (
+            guard.id != arm.ARM_INS_B or guard.cc not in conditions
+            or len(guard.operands) != 1 or guard.operands[0].type != arm.ARM_OP_IMM):
+        return _gap("arm_offset_missing_unsigned_guard")
+    if any(item.cc not in UNCONDITIONAL or item.update_flags for item in (*setup, load, jump)):
+        return _gap("arm_offset_conditional_or_flag_setting_operand")
+
+    adr = address.operands
+    shift = scale.operands
+    memory = load.operands
+    if (address.id != arm.ARM_INS_ADD or len(adr) != 3
+            or not _plain_register(adr[0]) or not _plain_register(adr[1])
+            or adr[1].reg != arm.ARM_REG_PC or adr[2].type != arm.ARM_OP_IMM
+            or scale.id != arm.ARM_INS_LSL or len(shift) != 2
+            or not _plain_register(shift[0]) or shift[1].type != arm.ARM_OP_REG
+            or (shift[1].shift.type, shift[1].shift.value) != (arm.ARM_SFT_LSL, 2)
+            or load.id != arm.ARM_INS_LDR or len(memory) != 2 or load.writeback
+            or not _plain_register(memory[0]) or memory[1].type != arm.ARM_OP_MEM
+            or memory[1].shift.type != arm.ARM_SFT_INVALID or memory[1].subtracted
+            or memory[1].mem.disp or not all(_plain_register(op) for op in jump.operands)):
+        return _gap("arm_offset_table_operand_shape")
+
+    base = adr[0].reg
+    scaled = shift[0].reg
+    index = shift[1].reg
+    offset = memory[0].reg
+    if (base in (scaled, offset) or (base == index and not scale_first)
+            or {base, scaled, index, offset}.intersection({arm.ARM_REG_PC, arm.ARM_REG_SP})
+            or {memory[1].mem.base, memory[1].mem.index} != {base, scaled}
+            or {op.reg for op in jump.operands[1:]} != {base, offset}):
+        return _gap("arm_offset_register_flow")
+    if return_scratch and index == arm.ARM_REG_R0:
+        return _gap("arm_offset_move_changes_table_state")
+    table_registers = {base, scaled, index, offset}
+    if interleaved and not _arm_independent_address(low, high, rebase, table_registers):
+        return _gap("arm_offset_interleaved_address_changes_table_state")
+    if any(not _arm_independent_copy(copy, table_registers) for copy in independent_copies):
+        return _gap("arm_offset_copy_changes_table_state")
+    scratch_mvn = False
+    if scratch_move:
+        (mover,) = scratch_move
+        operands = mover.operands
+        live = {base, index, arm.ARM_REG_PC, arm.ARM_REG_SP}
+        if mover.address > scale.address:
+            live.add(scaled)
+        # Admit the original MVN r0,#0 only after ADR and LSL in the
+        # uninterrupted fallthrough of BHI. The translated MVN still executes.
+        scratch_mvn = (_arm_table_mvn(mover) and address_then_scale_then_move
+                       and not taken_guard and guard.cc == arm.ARM_CC_HI
+                       and not stores_before_guard and len(physical_chain) == len(chain))
+        if ((mover.id != arm.ARM_INS_MOV and not scratch_mvn) or len(operands) != 2
+                or not _plain_register(operands[0]) or operands[0].reg in live):
+            return _gap("arm_offset_move_changes_table_state")
+        source = operands[1]
+        if not ((_plain_register(source) and source.reg != arm.ARM_REG_PC)
+                or (address_then_scale_then_move and source.type == arm.ARM_OP_IMM)):
+            return _gap("arm_offset_move_changes_table_state")
+
+    bound = _compare_bound(compare, index)
+    if bound is None:
+        return _gap("arm_offset_cmp_does_not_bound_index")
+    count = bound + (guard.cc in (arm.ARM_CC_HI, arm.ARM_CC_LS))
+    if not 1 <= count <= MAX_CASES:
+        return _gap("arm_offset_case_count_outside_limit")
+    table_start = address.address + 8 + adr[2].imm
+    if table_start != jump.address + 4:
+        return _gap("arm_offset_table_is_not_inline")
+    table_end = table_start + count * 4
+    data = _table_bytes(table_start, count * 4, read_bytes)
+    if data is None:
+        return _gap("arm_offset_truncated_table")
+
+    def valid_case(target):
+        return (not compare.address < target < table_end and _valid_target(target, 4, is_executable))
+
+    default = None
+    if not conditional_return:
+        default = (default_branch if taken_guard else guard).operands[0].imm & 0xffffffff
+        if not valid_case(default):
+            return _gap("arm_offset_guard_reenters_sequence_or_leaves_code")
+    targets = tuple(table_start + int.from_bytes(data[i : i + 4], "little", signed=True)
+                    for i in range(0, len(data), 4))
+    if any(not valid_case(target) for target in targets):
+        return _gap("arm_offset_target_inside_table_or_outside_code")
+    protected_from = guard.address if conditional_return or scratch_mvn else None
+    if return_scratch:
+        # Entering the MVN directly would bypass the CMP even though it
+        # leaves its flags untouched.
+        protected_from = after_compare[0].address
+    return JumpTable(targets, targets, ((table_start, table_end),),
+                     index_register=index, default_target=default, guarded_fallthrough=protected_from)
+
+
+def _thumb_independent_setup(insn, index):
+    operands = insn.operands
+    if (insn.cc not in UNCONDITIONAL or len(operands) != 2
+            or not _plain_register(operands[0])):
+        return False
+    destination = operands[0].reg
+    if not arm.ARM_REG_R0 <= destination <= arm.ARM_REG_R12 or destination == index:
+        return False
+    source = operands[1]
+    mnemonic = insn.mnemonic.partition(".")[0]
+    # Capstone uses the MOV id for some encodings spelled MOVW. MOVS can
+    # update flags here because the bounds branch already used the CMP.
+    if mnemonic in THUMB_SETUP_MOVES:
+        return source.type == arm.ARM_OP_IMM or (
+            _plain_register(source) and arm.ARM_REG_R0 <= source.reg <= arm.ARM_REG_R12
+        )
+    return (mnemonic == "add" and insn.size == 2 and not insn.update_flags
+            and _plain_register(source) and source.reg == arm.ARM_REG_PC)
+
+
+def _thumb_branch_guard_chain(predecessors, index):
+    for position in range(len(predecessors) - 1, 0, -1):
+        insn = predecessors[position]
+        if insn.id == arm.ARM_INS_B:
+            return predecessors[position - 1:]
+        if not _thumb_independent_setup(insn, index):
+            break
+    return predecessors[-2:]
+
+
+def _thumb_half_index_bound(shift, compare, index):
+    if (shift.id != arm.ARM_INS_LSR or shift.size != 2
+            or shift.cc not in UNCONDITIONAL or not _adjacent(shift, compare)):
+        return None
+    encoding = int.from_bytes(shift.bytes, "little")
+    if encoding & 0xFFC0 != 0x0840:  # LSRS Rtemp, Rindex, #1 (T1).
+        return None
+    source = arm.ARM_REG_R0 + ((encoding >> 3) & 7)
+    temporary = arm.ARM_REG_R0 + (encoding & 7)
+    if source != index or temporary == index:
+        return None
+    return _compare_bound(compare, temporary)
+
+
+def _thumb_return_guard_condition(it, pop):
+    if it.id != arm.ARM_INS_IT or it.size != 2 or pop.id != arm.ARM_INS_POP or pop.size != 2:
+        return None
+    # A single-slot IT has mask 8. The out-of-range path must return
+    # before it can reach the table; another IT mask does not prove this.
+    condition = {0xBF88: arm.ARM_CC_HI, 0xBF28: arm.ARM_CC_HS}.get(int.from_bytes(it.bytes, "little"))
+    # Capstone exposes the predicate when decoding the pair as one stream
+    # and the unconditional POP encoding when decoding one instruction.
+    if (condition is None or pop.cc not in (*UNCONDITIONAL, condition)
+            or int.from_bytes(pop.bytes, "little") & 0xFF00 != 0xBD00):
+        return None
+    return condition
+
+
 def _thumb_targets(insn, predecessors, read_bytes, is_executable):
     halfword = insn.id == arm.ARM_INS_TBH
     if (
@@ -140,20 +447,36 @@ def _thumb_targets(insn, predecessors, read_bytes, is_executable):
         return _gap("thumb_table_not_pc_relative")
     if len(predecessors) < 2:
         return _gap("thumb_table_missing_cmp_guard")
-    compare, guard = predecessors[-2:]
-    if not _adjacent(compare, guard) or not _adjacent(guard, insn):
+    returning = _thumb_return_guard_condition(*predecessors[-2:]) if len(predecessors) == 3 else None
+    if returning is not None:
+        chain = [*predecessors, insn]
+    else:
+        chain = [*_thumb_branch_guard_chain(predecessors, operand.mem.index), insn]
+    compare, guard = chain[:2]
+    if not all(_adjacent(first, second) for first, second in zip(chain, chain[1:])):
         return _gap("thumb_table_cmp_guard_not_contiguous")
-    if (
+    default_target = None
+    if returning is not None:
+        condition = returning
+    elif (
         guard.id != arm.ARM_INS_B
         or guard.cc not in (arm.ARM_CC_HI, arm.ARM_CC_HS)
         or len(guard.operands) != 1
         or guard.operands[0].type != arm.ARM_OP_IMM
     ):
         return _gap("thumb_table_missing_unsigned_guard")
+    else:
+        condition = guard.cc
+        default_target = guard.operands[0].imm & 0xFFFFFFFF
     bound = _compare_bound(compare, operand.mem.index)
+    indices_per_value = 1
+    if bound is None and halfword and returning is None and len(chain) == 3 and len(predecessors) >= 3:
+        bound = _thumb_half_index_bound(predecessors[-3], compare, operand.mem.index)
+        # Each permitted result of LSRS #1 accounts for two original indices.
+        indices_per_value = 2
     if bound is None:
         return _gap("thumb_table_cmp_does_not_bound_index")
-    count = bound + (guard.cc == arm.ARM_CC_HI)
+    count = (bound + (condition == arm.ARM_CC_HI)) * indices_per_value
     if not 1 <= count <= MAX_CASES:
         return _gap("thumb_table_case_count_outside_limit")
 
@@ -165,10 +488,9 @@ def _thumb_targets(insn, predecessors, read_bytes, is_executable):
     data = _table_bytes(table_start, count * width, read_bytes)
     if data is None:
         return _gap("thumb_table_truncated")
-    default_target = guard.operands[0].imm & 0xFFFFFFFF
-    if (
+    if default_target is not None and (
         not _valid_target(default_target, 2, is_executable)
-        or insn.address <= default_target < table_end
+        or guard.address + guard.size <= default_target < table_end
     ):
         return _gap("thumb_table_default_reenters_dispatch_or_leaves_code")
     targets = tuple(
@@ -189,7 +511,7 @@ def _thumb_targets(insn, predecessors, read_bytes, is_executable):
     )
 
 
-def recover_jump_table(insn, predecessors, *, read_bytes, is_executable):
+def recover_jump_table(insn, predecessors, *, read_bytes, is_executable, taken_arm_guard=False):
     """Recover a table from a proven contiguous control-flow path.
 
     Callers pass Capstone detail mode instructions in execution order. The
@@ -200,4 +522,10 @@ def recover_jump_table(insn, predecessors, *, read_bytes, is_executable):
     """
     if insn.id in (arm.ARM_INS_TBB, arm.ARM_INS_TBH):
         return _thumb_targets(insn, predecessors, read_bytes, is_executable)
-    return _arm_targets(insn, predecessors, read_bytes, is_executable)
+    count = table_predecessor_count(insn, thumb=False)
+    if count == 1:
+        return _arm_targets(insn, predecessors, read_bytes, is_executable)
+    if count == ARM_OFFSET_PREDECESSORS:
+        return _arm_offset_targets(insn, predecessors, read_bytes, is_executable,
+                                   taken_guard=taken_arm_guard)
+    return None

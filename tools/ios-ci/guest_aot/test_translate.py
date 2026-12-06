@@ -67,6 +67,31 @@ ASSEMBLY = """
     mov r0, #17
     mov r1, #23
     bx  r5
+.org 1280
+.thumb
+    tst.w r0, #0xff
+    it ne
+    popne {r4, r5, r6, r7, pc}
+    movw r0, #0xacc2
+    bx r5
+.org 3072
+.thumb
+    movs r2, #55
+    bx r5
+.org 3136
+.arm
+1:
+    ldr ip, [r1], #4
+    .inst 0xe0c0c0b2  @ STRH ip, [r0], #2 from the original UTF-32 copy loop.
+    cmp r1, r5
+    bne 1b
+    bx lr
+    .inst 0xe040c0b2  @ STRH ip, [r0], #-2.
+    strh ip, [r0], r6
+    strh ip, [r0, #2]!
+    ldrb r2, [r4], r6
+    ldrb r2, [r4], r2
+    ldr r2, [r4, r2]!
 """
 
 READ = ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32,
@@ -128,6 +153,7 @@ def main():
     parser.add_argument("--linear", action="store_true")
     parser.add_argument("--exclusive", action="store_true")
     parser.add_argument("--page-shift", type=int, choices=(10, 12), default=12)
+    parser.add_argument("--pointer-dispatch", action="store_true")
     args = parser.parse_args()
 
     root = Path(__file__).resolve().parent
@@ -148,7 +174,9 @@ def main():
                       "load_address": 0x1000,
                       "executable_sections": [{"name": "__text", "vm_address": 0x1000,
                                                "file_offset": 0, "size": len(source)}],
-                      "function_starts": [0x1000, 0x1040, 0x1081, 0x1093, 0x1101, 0x1141, 0x1180, 0x11C1, 0x13FC],
+                      "function_starts": [0x1000, 0x1040, 0x1081, 0x1093, 0x1101, 0x1141,
+                                          0x1180, 0x11C1, 0x13FC, 0x1501, 0x1C01, 0x1C40,
+                                          0x1C54],
                       "isa_hints": [{"address": 0x1000, "modes": ["arm"]},
                                     {"address": 0x1040, "modes": ["arm"]},
                                     {"address": 0x1080, "modes": ["thumb"]},
@@ -157,13 +185,18 @@ def main():
                                     {"address": 0x1140, "modes": ["thumb"]},
                                     {"address": 0x1180, "modes": ["arm"]},
                                     {"address": 0x11C0, "modes": ["thumb"]},
-                                    {"address": 0x13FC, "modes": ["arm"]}]}
+                                    {"address": 0x13FC, "modes": ["arm"]},
+                                    {"address": 0x1500, "modes": ["thumb"]},
+                                    {"address": 0x1C00, "modes": ["thumb"]},
+                                    {"address": 0x1C40, "modes": ["arm"]},
+                                    {"address": 0x1C54, "modes": ["arm"]}]}
         }))
         generated = work / "generated"
         report = compile_manifest(
             manifest, generated, whole=True, fixture=True, linear=args.linear,
-            exclusive=args.exclusive, page_shift=args.page_shift,
+            exclusive=args.exclusive, page_shift=args.page_shift, pointer_dispatch=args.pointer_dispatch,
         )
+        assert report.get("pointer_dispatch", False) == args.pointer_dispatch
         common = [args.clang, "-O2", "-ffreestanding", "-ffp-contract=off", "-Werror", "-Wall",
                   "-I", root, "-I", args.abi_dir]
         paths = [generated / name for name in report["generated_sources"]]
@@ -318,7 +351,68 @@ def main():
                     assert step() == 0
                 assert frame.regs[15] == 0x1040 and frame.ticks_left == 5
                 assert frame.regs[0] == 17 and frame.regs[1] == 23
+            frame.regs[15] = 0x1C00
+            frame.cpsr = 32
+            frame.ticks_left = 2
+            for _ in range(1 if args.linear else 2):
+                assert step() == 0
+            assert frame.regs[2] == 55 and frame.regs[15] == 0x1040 and frame.ticks_left == 0
+            source_chars = "var/t"
+            original = source_chars.encode("utf-32-le")
+            expected = source_chars.encode("utf-16-le")
+            memory[0:len(original)] = original
+            memory[24:48] = b"\xff" * 24
+            frame.regs[0], frame.regs[1], frame.regs[5] = 24, 0, len(original)
+            frame.regs[14], frame.regs[15], frame.cpsr = 0x1040, 0x1C40, 0
+            frame.ticks_left = 4 * len(source_chars) + 1
+            while frame.ticks_left:
+                assert step() == 0
+            assert frame.regs[15] == 0x1040 and frame.regs[0] == 24 + len(expected)
+            assert memory[24:24 + len(expected)] == expected
+            assert memory[24 + len(expected):48] == b"\xff" * (24 - len(expected))
+
+            frame.regs[0], frame.regs[6], frame.regs[12] = 44, 3, 0xABCD
+            frame.regs[15], frame.ticks_left = 0x1C54, 3
+            while frame.ticks_left:
+                assert step() == 0
+            assert frame.regs[0] == 47  # 44 - 2 + 3 + 2
+            assert memory[42:46] == b"\xcd\xab\xcd\xab"
+            assert memory[47:49] == b"\xcd\xab"
+            memory[64] = 0x77
+            memory[68:72] = (0x12345678).to_bytes(4, "little")
+            for pc, index, base_after, loaded in (
+                (0x1C60, 0, 68, 0x77), (0x1C64, 3, 67, 0x77), (0x1C68, 4, 68, 0x12345678),
+            ):
+                frame.regs[2], frame.regs[4], frame.regs[6] = index, 64, 4
+                frame.regs[15], frame.ticks_left = pc, 1
+                assert step() == 0
+                assert (frame.regs[2], frame.regs[4]) == (loaded, base_after)
+            for taken in (False, True):
+                frame.regs[15] = 0x1500
+                frame.cpsr = 32
+                frame.regs[0] = int(taken)
+                frame.regs[5] = 0x1040
+                frame.regs[13] = 96
+                memory[96:116] = b"\0" * 16 + (0x1040).to_bytes(4, "little")
+                frame.ticks_left = 3
+                for _ in range(1 if args.linear else 3):
+                    assert step() == 0
+                assert frame.ticks_left == 0
+                if taken:
+                    assert frame.regs[15] == 0x1040 and frame.regs[13] == 116
+                else:
+                    assert frame.regs[15] == 0x1508 and frame.regs[13] == 96
+                    frame.ticks_left = 2
+                    for _ in range(1 if args.linear else 2):
+                        assert step() == 0
+                    assert frame.regs[0] == 0xACC2 and frame.regs[15] == 0x1040
+            if args.page_shift == 10:
+                frame.regs[15] = 0x1800  # Uncompiled page within a pointer region.
+                frame.ticks_left = 2
+                snapshot = bytes(frame)
+                assert step() == 4 and bytes(frame) == snapshot
             frame.regs[15] = 0x800000
+            frame.ticks_left = 2
             snapshot = bytes(frame)
             assert step() == 4 and bytes(frame) == snapshot
             frame.ticks_left = 0

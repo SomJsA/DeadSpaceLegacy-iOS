@@ -112,6 +112,8 @@ def compile_objects(clang, code, output, abi, helpers, jobs, reuse=(), opt_level
             "reused_objects": sum(item["reused"] for item in objects),
             "objects": objects,
         }
+        if "translation_record" in receipt:
+            manifest["translation_record"] = receipt["translation_record"]
         (stage / "aot-objects.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         stage.rename(output)
 

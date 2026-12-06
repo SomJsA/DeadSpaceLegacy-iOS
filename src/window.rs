@@ -4145,6 +4145,7 @@ impl Window {
         source_size: (u32, u32),
         viewport: (u32, u32, u32, u32),
     ) {
+        crate::ios_sdl::observe_rotation(self.window.raw());
         crate::ios_gameplay_swaps::record(guest_frame, path);
         if crate::ios_gameplay_swaps::trial_hud_enabled() {
             crate::ios_gameplay_swaps::show_trial_hud(
@@ -4326,7 +4327,18 @@ impl Window {
     /// rotating texture co-ordinates to display the image in the window; when
     /// rotating input co-ordinates, invert the matrix.
     pub fn rotation_matrix(&self) -> Matrix<2> {
-        match self.device_orientation {
+        let orientation = self.device_orientation;
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        let orientation = if crate::ios_sdl::screen_flipped() {
+            match orientation {
+                DeviceOrientation::LandscapeLeft => DeviceOrientation::LandscapeRight,
+                DeviceOrientation::LandscapeRight => DeviceOrientation::LandscapeLeft,
+                _ => orientation,
+            }
+        } else {
+            orientation
+        };
+        match orientation {
             DeviceOrientation::Portrait => Matrix::identity(),
             DeviceOrientation::PortraitUpsideDown => Matrix::z_rotation(PI),
             DeviceOrientation::LandscapeLeft => Matrix::z_rotation(-FRAC_PI_2),
