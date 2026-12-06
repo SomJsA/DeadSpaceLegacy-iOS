@@ -5649,7 +5649,25 @@ fn glGenTextures(env: &mut Environment, n: GLsizei, textures: MutPtr<GLuint>) {
     })
 }
 fn glDeleteTextures(env: &mut Environment, n: GLsizei, textures: ConstPtr<GLuint>) {
-    retire_ios_direct_frame!("delete-textures");
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    if crate::ios_surface_present::direct_frame_open() {
+        let context = drawable_topology_context(env);
+        let names: Option<&[u8]> = if n == 0 {
+            Some(&[])
+        } else {
+            u32::try_from(n).ok()
+                .and_then(|n| n.checked_mul(std::mem::size_of::<GLuint>() as u32))
+                .and_then(|size| {
+                    env.mem.get_bytes_fallible(textures.cast(), size)
+                        .filter(|bytes| bytes.len() == size as usize)
+                })
+        };
+        if !crate::ios_surface_present::live_direct_before_texture_delete(context, names) {
+            return;
+        }
+    } else {
+        retire_ios_direct_frame!("delete-textures");
+    }
     #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
     let scoped_fog = scoped_fog_context(env);
     with_ctx_and_mem(env, |gles, mem| {

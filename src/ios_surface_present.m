@@ -7,6 +7,7 @@
 #import <UIKit/UIKit.h>
 #import <dispatch/dispatch.h>
 #include <dlfcn.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -18,10 +19,42 @@ extern SDL_Window *SDL_GL_GetCurrentWindow(void);
 extern void *SDL_GL_GetCurrentContext(void);
 extern int SDL_GL_MakeCurrent(SDL_Window *, void *);
 
+typedef struct ProtectedTexture {
+    EAGLSharegroup *group;
+    GLuint name;
+    struct ProtectedTexture *next;
+} ProtectedTexture;
+
+static ProtectedTexture *protected_textures;
+static pthread_mutex_t protected_textures_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void protect_texture(ProtectedTexture *entry, EAGLContext *context, GLuint name) {
+    if (!name)
+        return;
+    pthread_mutex_lock(&protected_textures_lock);
+    *entry = (ProtectedTexture){.group = context.sharegroup, .name = name,
+                               .next = protected_textures};
+    protected_textures = entry;
+    pthread_mutex_unlock(&protected_textures_lock);
+}
+
+static void unprotect_texture(ProtectedTexture *entry) {
+    if (!entry->name)
+        return;
+    pthread_mutex_lock(&protected_textures_lock);
+    ProtectedTexture **cursor = &protected_textures;
+    while (*cursor && *cursor != entry)
+        cursor = &(*cursor)->next;
+    if (*cursor)
+        *cursor = entry->next;
+    pthread_mutex_unlock(&protected_textures_lock);
+}
+
 typedef struct {
     EAGLContext *context;
     CVOpenGLESTextureCacheRef cache;
     CVOpenGLESTextureRef texture;
+    ProtectedTexture protected_texture;
     bool sync_checked;
     bool sync_supported;
 } TextureView;
@@ -141,6 +174,7 @@ typedef struct ProducerFence {
     GLsync fence;
     CVPixelBufferRef pixels;
     CVOpenGLESTextureRef texture;
+    ProtectedTexture protected_texture;
     struct ProducerFence *next;
 } ProducerFence;
 
@@ -250,6 +284,7 @@ void *touchhle_ios_surface_producer_fence_create(void *surface) {
     pending->functions = functions;
     pending->pixels = CVPixelBufferRetain(target->pixels);
     pending->texture = (CVOpenGLESTextureRef)CFRetain(view->texture);
+    protect_texture(&pending->protected_texture, context, CVOpenGLESTextureGetName(pending->texture));
     fence_count++;
     glFlush();
     return pending;
@@ -272,8 +307,9 @@ uint32_t touchhle_ios_surface_producer_fence_poll(void *ptr) {
 }
 
 static void release_producer_fence(ProducerFence *pending) {
-    [pending->context release];
     CFRelease(pending->texture);
+    unprotect_texture(&pending->protected_texture);
+    [pending->context release];
     CVPixelBufferRelease(pending->pixels);
     fence_count--;
     free(pending);
@@ -347,6 +383,7 @@ uintptr_t touchhle_ios_surface_current_context(void) {
 static void release_view(TextureView *view) {
     if (view->texture)
         CFRelease(view->texture);
+    unprotect_texture(&view->protected_texture);
     if (view->cache)
         CFRelease(view->cache);
     [view->context release];
@@ -429,6 +466,7 @@ uint32_t touchhle_ios_surface_texture(void *ptr, bool producer, int32_t *status_
             return 0;
         }
         view->context = [context retain];
+        protect_texture(&view->protected_texture, context, texture);
         return texture;
     }
 }
@@ -1066,6 +1104,43 @@ bool touchhle_ios_surface_sealed_owner_current(void) {
         prior_context_matches(direct_frame.producer, direct_frame.window);
 }
 
+static bool texture_deletion_conflicts(const uint8_t *names, size_t count, EAGLSharegroup *group,
+                                       GLuint stencil, const ProtectedTexture *list) {
+    for (size_t i = 0; i < count; ++i) {
+        GLuint name;
+        // The guest's name buffer may not be naturally aligned.
+        memcpy(&name, names + i * sizeof(name), sizeof(name));
+        if (!name)
+            continue;
+        if (name == stencil)
+            return true;
+        for (const ProtectedTexture *entry = list; entry; entry = entry->next) {
+            if (entry->group == group && entry->name == name)
+                return true;
+        }
+    }
+    return false;
+}
+
+bool touchhle_ios_surface_direct_can_delete_textures(const uint8_t *names, size_t count) {
+    if (gl_context_untrusted ||
+        !(touchhle_ios_surface_direct_frame_current() || touchhle_ios_surface_sealed_owner_current()))
+        return false;
+    if (!count)
+        return true;
+    EAGLSharegroup *group = direct_frame.producer.sharegroup;
+    GLint framebuffer = 0;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &framebuffer);
+    if (!group || (GLuint)framebuffer != direct_frame.framebuffer)
+        return false;
+    AttachmentIdentity stencil = attachment_identity(GL_STENCIL_ATTACHMENT);
+    GLuint stencil_texture = stencil.type == GL_TEXTURE ? (GLuint)stencil.name : 0;
+    pthread_mutex_lock(&protected_textures_lock);
+    bool conflicts = texture_deletion_conflicts(names, count, group, stencil_texture, protected_textures);
+    pthread_mutex_unlock(&protected_textures_lock);
+    return !conflicts;
+}
+
 static uint32_t direct_fail_closed(void) {
     // Keep the attachment and its storage alive. It may be the only complete
     // copy of the frame, and showing the old renderbuffer would be incorrect.
@@ -1105,7 +1180,7 @@ uint32_t touchhle_ios_surface_direct_frame_begin(void *ptr, GLuint framebuffer, 
     SDL_Window *window = SDL_GL_GetCurrentWindow();
     if (!producer || producer.API != kEAGLRenderingAPIOpenGLES2 || !window ||
         !prior_context_matches(producer, window) || !framebuffer || !color ||
-        width <= 0 || height <= 0 || !generation || !frame ||
+        width <= 0 || height <= 0 || !generation ||
         !full_color_clear_mask(clear_mask))
         return PROBE_WRONG_SOURCE_CONTEXT;
     PresentSurface *surface = ptr;

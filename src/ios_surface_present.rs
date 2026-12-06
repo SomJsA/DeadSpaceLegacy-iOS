@@ -84,6 +84,7 @@ extern "C" {
     ) -> u32;
     fn touchhle_ios_surface_direct_frame_current() -> bool;
     fn touchhle_ios_surface_sealed_owner_current() -> bool;
+    fn touchhle_ios_surface_direct_can_delete_textures(names: *const u8, count: usize) -> bool;
     fn touchhle_ios_surface_allows_producer_view(surface: *const c_void) -> bool;
     fn touchhle_ios_surface_direct_frame_seal(
         surface: *mut c_void,
@@ -183,13 +184,13 @@ static FBO_VERIFIED: AtomicBool = AtomicBool::new(false);
 static COPYBACK_VERIFIED: AtomicBool = AtomicBool::new(false);
 static ATTACHMENT_PROBED: AtomicBool = AtomicBool::new(false);
 static DIRECT_FRAME_ATTEMPTED: AtomicBool = AtomicBool::new(false);
-static DIRECT_REARM_AFTER: AtomicU64 = AtomicU64::new(1);
+static DIRECT_REARM_AFTER: AtomicU64 = AtomicU64::new(0);
 const NO_DRAW_PROBE: u8 = 0;
 const DIRECT_DRAW_PROBE: u8 = 1;
 const STOCK_DRAW_PROBE: u8 = 2;
 static DRAW_PROBE: AtomicU8 = AtomicU8::new(NO_DRAW_PROBE);
 
-fn direct_frame_open() -> bool {
+pub(crate) fn direct_frame_open() -> bool {
     DRAW_PROBE.load(Ordering::Relaxed) == DIRECT_DRAW_PROBE
 }
 
@@ -553,7 +554,7 @@ fn live_direct_after_present() -> Option<u64> {
         std::env::var("TOUCHHLE_IOS_SURFACE_LIVE_DIRECT_AFTER_PRESENT")
             .ok()
             .and_then(|value| value.parse().ok())
-            .or_else(|| normal_direct().then_some(1))
+            .or_else(|| normal_direct().then_some(0))
     })
 }
 
@@ -596,6 +597,8 @@ static PRESENT_DIRECT: AtomicU64 = AtomicU64::new(0);
 static PRESENT_GPU_COPY: AtomicU64 = AtomicU64::new(0);
 static PRESENT_CPU_READBACK: AtomicU64 = AtomicU64::new(0);
 static PRESENT_REFUSED: AtomicU64 = AtomicU64::new(0);
+static PRESENT_GPU_COPYBACK: AtomicU64 = AtomicU64::new(0);
+static DIRECT_KEPT_TEXTURE_DELETES: AtomicU64 = AtomicU64::new(0);
 static LAST_PRESENT_PATH: AtomicU64 = AtomicU64::new(0);
 
 /// Low-frequency, same-process presentation provenance. This is deliberately
@@ -637,12 +640,14 @@ pub(crate) fn note_presentation_path(
     if frame > 0 && frame % 120 == 0 {
         log!(
             "[IOSPerf] presentation stats frame={frame} pid={} direct={} gpu_copy={} \
-             cpu_readback={} refused={}",
+             cpu_readback={} refused={} gpu_copyback={} kept_texture_deletes={}",
             std::process::id(),
             PRESENT_DIRECT.load(Ordering::Relaxed),
             PRESENT_GPU_COPY.load(Ordering::Relaxed),
             PRESENT_CPU_READBACK.load(Ordering::Relaxed),
             PRESENT_REFUSED.load(Ordering::Relaxed),
+            PRESENT_GPU_COPYBACK.load(Ordering::Relaxed),
+            DIRECT_KEPT_TEXTURE_DELETES.load(Ordering::Relaxed),
         );
     }
 }
@@ -680,7 +685,7 @@ fn rearm_normal_direct(after: u64) {
 pub(crate) fn direct_drawable_changed() {
     if DRAW_PROBE.load(Ordering::Relaxed) == NO_DRAW_PROBE {
         discard_warmed_direct_attachment(None);
-        rearm_normal_direct(1);
+        rearm_normal_direct(0);
     }
 }
 
@@ -771,7 +776,7 @@ pub(crate) fn cancel_draw_probes_on_background() {
     // attachments when it returns. Never reset an in-flight frame here; the
     // normal present/restore path owns that lease.
     if DRAW_PROBE.load(Ordering::Relaxed) == NO_DRAW_PROBE {
-        rearm_normal_direct(1);
+        rearm_normal_direct(0);
     }
 }
 
@@ -1802,6 +1807,7 @@ fn finish_live_direct_frame(reason: &str, present_owner: Option<u32>) -> bool {
         let draws = frame.draws;
         match status {
             1 => {
+                PRESENT_GPU_COPYBACK.fetch_add(1, Ordering::Relaxed);
                 if normal_direct() {
                     discard_warmed_direct_attachment(None);
                     rearm_normal_direct(frame.previous_present.saturating_add(60));
@@ -1860,6 +1866,25 @@ pub(crate) fn live_direct_before_change(reason: &str) -> bool {
         _ => {}
     }
     gl_context_trusted()
+}
+
+pub(crate) fn live_direct_before_texture_delete(context: Option<u32>, names: Option<&[u8]>) -> bool {
+    let same_owner = LIVE_DIRECT_FRAME.with(|active| {
+        active.borrow().as_ref().is_some_and(|frame| {
+            Some(frame.context) == context && !frame.composing
+        })
+    });
+    if let Some(names) = names.filter(|_| same_owner && gl_context_trusted()) {
+        let count = names.len() / std::mem::size_of::<u32>();
+        if unsafe { touchhle_ios_surface_direct_can_delete_textures(names.as_ptr(), count) } {
+            if count != 0 {
+                DIRECT_KEPT_TEXTURE_DELETES.fetch_add(1, Ordering::Relaxed);
+                log_once!("[IOSPerf] IOSurface direct retained across guest texture deletion");
+            }
+            return true;
+        }
+    }
+    live_direct_before_change("delete-textures")
 }
 
 pub(crate) fn live_direct_before_present(context: u32) -> bool {
