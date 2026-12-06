@@ -290,6 +290,15 @@ impl Cpu {
         }
     }
 
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x", feature = "cpu-aot-strict"))]
+    pub(crate) fn flush_aot_hotspots_at_strict_stop(&mut self) {
+        match &mut self.backend {
+            Backend::Aot(cpu) => cpu.flush_hotspots_at_strict_stop(),
+            #[cfg(any(feature = "cpu-dynarmic", feature = "cpu-interpreter"))]
+            _ => {}
+        }
+    }
+
     #[cfg(feature = "cpu-aot-strict")]
     #[must_use]
     pub(crate) fn run_or_step_linked(

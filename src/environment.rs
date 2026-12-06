@@ -1796,6 +1796,8 @@ impl Environment {
     fn debug_cpu_error(&mut self, error: cpu::CpuError) {
         #[cfg(feature = "cpu-aot-strict")]
         if let cpu::CpuError::AotStrictFault { pc, thumb, encoding, reason } = error {
+            #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+            self.cpu.flush_aot_hotspots_at_strict_stop();
             let frame = crate::window::DS_FRAME_COUNTER.load(std::sync::atomic::Ordering::Relaxed);
             let scene = if frame == 0 { "pre-present" } else { "guest-presented" };
             let thread = self.current_thread;

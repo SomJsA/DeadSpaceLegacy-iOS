@@ -384,6 +384,13 @@ impl AotCpu {
         }
     }
 
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    pub fn flush_hotspots_at_strict_stop(&mut self) {
+        if let Some(hotspots) = &mut self.hotspots {
+            hotspots.flush(Instant::now());
+        }
+    }
+
     pub fn clear_exclusive_monitor(&mut self) {
         self.reservation = None;
     }
@@ -426,11 +433,7 @@ impl AotCpu {
 
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
         if _guest_thread == Some(GUEST_THREAD) && self.hotspots.is_some() {
-            let result = self.run_profiled::<true>(mem, ticks, host_thunk, next_host_boundary, dispatch);
-            if matches!(result, CpuState::Error(_)) {
-                self.hotspots.as_mut().unwrap().flush(Instant::now());
-            }
-            return result;
+            return self.run_profiled::<true>(mem, ticks, host_thunk, next_host_boundary, dispatch);
         }
         self.run_profiled::<false>(mem, ticks, host_thunk, next_host_boundary, dispatch)
     }
