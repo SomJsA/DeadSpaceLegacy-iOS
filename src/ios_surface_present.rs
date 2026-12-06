@@ -1683,8 +1683,8 @@ pub(crate) fn consume_sealed_clear(
             WARM_BURST.with(|burst| burst.borrow_mut().disarm(None));
             return 0xd503;
         }
+        let generation = key.generation;
         if frame.burst_step != 0 {
-            let generation = key.generation;
             let from = frame.previous_present;
             let slot = frame.burst_step + 1;
             let recycle = slot > 3;
