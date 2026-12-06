@@ -301,7 +301,7 @@ static UIButton *launcherSectionButton(NSString *title, UIScrollView *scroll, UI
     launcherSettingsDirty = YES;
 }
 
-- (void)setShowFPS:(UISwitch *)control {
+- (void)showFPSChanged:(UISwitch *)control {
     [[NSUserDefaults standardUserDefaults] setBool:control.on forKey:showFPSKey];
     launcherSettingsDirty = YES;
 }
@@ -485,7 +485,7 @@ bool touchhle_ios_landing_set(SDL_Window *sdlWindow, const char *text, const cha
         overlay.showFPS = [[[UISwitch alloc] init] autorelease];
         overlay.showFPS.accessibilityIdentifier = @"launcher-show-fps";
         overlay.showFPS.on = touchhle_ios_show_fps();
-        [overlay.showFPS addTarget:overlay action:@selector(setShowFPS:) forControlEvents:UIControlEventValueChanged];
+        [overlay.showFPS addTarget:overlay action:@selector(showFPSChanged:) forControlEvents:UIControlEventValueChanged];
         UIStackView *display = launcherSection(localized(@"Display and Lighting", @"显示与光影"), @[
             launcherSwitchRow(localized(@"Advanced Lighting", @"高级光影"), overlay.lighting),
             launcherSwitchRow(localized(@"Show Actual FPS", @"显示实际 FPS"), overlay.showFPS), overlay.displayStatus]);
@@ -827,7 +827,7 @@ static NSString *saveFieldTitle(NSString *path) {
     [editor addAction:[UIAlertAction actionWithTitle:localized(@"Cancel", @"取消") style:UIAlertActionStyleCancel handler:nil]];
     __block UIAlertController *entry = editor;
     [editor addAction:[UIAlertAction actionWithTitle:localized(@"Apply", @"应用") style:UIAlertActionStyleDefault
-        handler:^(UIAction *action) {
+        handler:^(UIAlertAction *action) {
             (void)action;
             NSString *value = [entry.textFields.firstObject.text stringByTrimmingCharactersInSet:
                 NSCharacterSet.whitespaceAndNewlineCharacterSet];
