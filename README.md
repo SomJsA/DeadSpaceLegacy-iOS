@@ -27,37 +27,6 @@ Hey everyone, HyperHLE hasn't received any updates for three months now, but Klu
 
 ---
 
-## Statement on Upstream Developers (hikari_no_yume/ciciplusplus) & Community Policy
-
-Previously, there was a major misunderstanding regarding the upstream developers' stance toward derivative projects. Following a direct and constructive dialogue between **TimofeyLednev** and **hikari_no_yume**, the true context behind their actions has been clarified.
-
-The upstream developers' aggressive measures against certain forks were not a random crusade against the open-source spirit or the MPL 2.0 license, but a targeted response to a proven case of **source code theft** from touchHLE's GerritHub by a specific individual. 
-
-To ensure complete transparency and maintain a clean open-source ecosystem, the HyperHLE team wishes to state the following:
-* **No Code Theft:** HyperHLE is built entirely through independent development methods. We strictly respect the original work and comply fully with the **Mozilla Public License 2.0 (MPL 2.0)**.
-* **Malicious Actor Removed:** The individual responsible for the code theft discovered by hikari_no_yume was completely removed and banned from the HyperHLE repository earlier this year (around April/May). We do not tolerate or support code plagiarism under any circumstances.
-* **Communication Lines Open:** TimofeyLednev has established direct contact with hikari_no_yume and shared thenecessary information to bridge the gap between the actual creator of the HyperHLE fork and the upstream team, ensuring any future concerns can be resolved through proper discussion.
-
-> ⚠️ **IMPORTANT WARNING:**
-> Despite the ongoing dialogue to resolve these past misunderstandings, please remember that the official touchHLE Discord server maintains a strict local policy. **DO NOT mention any forks there**, as discussing them will still result in an immediate, permanent ban.
-
-Our team remains committed to clean code compliance and transparency. We look forward to a peaceful, parallel existence where both projects can focus on pushing early iOS emulation forward.
-
-### Clarification Regarding Sheva
-We would also like to address the developer **Sheva**, who contributed to this development. Sheva was banned by the upstream community in the summer of 2024 for unrelated reasons. If the original developers are associating him with Neo-Nazism because of a brief 2-week joke/experimental fork called *naziHLE* created in early 2024, we want to clarify that this is a baseless assumption and he is not a Nazi. 
-
----
-
-### Credits & Context
-
-This text was written by **TimofeyLednev** (also known on Discord by the Russian alias **"хайкуос шотает"**). 
-
-Timofey was banned from the official touchHLE server in April 2026 by ciciplusplus himself due to an accidental pull request, and was never unbanned. Alongside him, **Nekono** (also known as **j92580498-max**), the actual creator of the HyperHLE fork, was also banned at the same time.
-
-Thank you for reading and understanding the situation.
-
----
-
 ## Community
 
 Join the [HyperHLE Discord server](discord.gg/ZpEkAV47H9) to discuss the project and get involved.
