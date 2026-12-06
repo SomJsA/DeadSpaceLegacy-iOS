@@ -537,6 +537,12 @@ fn main() {
     #[cfg(feature = "bundled")]
     {
         init_submodule(sdl2_source_path.as_path());
+        if target_os == "ios" {
+            // The Apple build applies SDL patches to this otherwise ignored directory.
+            println!("cargo:rerun-if-changed={}", sdl2_source_path.display());
+            println!("cargo:rerun-if-changed=build.rs");
+            println!("cargo:rerun-if-changed=wrapper.h");
+        }
         sdl2_compiled_path = compile_sdl2(sdl2_source_path.as_path(), target_os);
 
         println!(

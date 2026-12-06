@@ -41,6 +41,16 @@ class PackageMetadataTest(unittest.TestCase):
         self.assertEqual(info['UIDeviceFamily'], [1, 2])
         self.assertIsNone(file_name)
 
+    def test_device_and_simulator_declare_the_linked_single_window_scene(self):
+        for simulator in (False, True):
+            with self.subTest(simulator=simulator):
+                info, _ = bundle_metadata(simulator=simulator, device_family='universal')
+                manifest = plistlib.loads(plistlib.dumps(info))['UIApplicationSceneManifest']
+                self.assertFalse(manifest['UIApplicationSupportsMultipleScenes'])
+                configuration, = manifest['UISceneConfigurations']['UIWindowSceneSessionRoleApplication']
+                self.assertEqual(configuration['UISceneClassName'], 'UIWindowScene')
+                self.assertEqual(configuration['UISceneDelegateClassName'], 'TouchHLEUIKitSceneDelegate')
+
     def test_universal_results_do_not_collide_with_ipad_packages(self):
         root = Path('checkout')
         self.assertEqual(output_directory(root, 'ipad'), root / 'apple-build-results')

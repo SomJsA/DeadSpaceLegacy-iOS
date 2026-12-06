@@ -10,8 +10,8 @@ import stat
 import struct
 import zipfile
 
-VERSION='0.4.2'
-BUILD='1'
+VERSION='0.0.1'
+BUILD='86'
 BUNDLE_ID='dev.somjs.deadspacelegacy.nojithost'
 DEVICE_FAMILIES = {'ipad': (2,), 'universal': (1, 2)}
 SETTINGS_PLIST = 'Settings.bundle/Root.plist'
@@ -106,6 +106,16 @@ def bundle_metadata(simulator=False, device_family='ipad'):
         'NSMotionUsageDescription': 'Use device tilt as accelerometer input for the legacy game.',
         'UIApplicationSupportsIndirectInputEvents': True,
         'UILaunchScreen': {},
+        'UIApplicationSceneManifest': {
+            'UIApplicationSupportsMultipleScenes': False,
+            'UISceneConfigurations': {
+                'UIWindowSceneSessionRoleApplication': [{
+                    'UISceneConfigurationName': 'TouchHLE',
+                    'UISceneClassName': 'UIWindowScene',
+                    'UISceneDelegateClassName': 'TouchHLEUIKitSceneDelegate',
+                }],
+            },
+        },
         'UIRequiresFullScreen': True,
         'UISupportedInterfaceOrientations~ipad': [
             portrait, 'UIInterfaceOrientationPortraitUpsideDown', *landscapes,

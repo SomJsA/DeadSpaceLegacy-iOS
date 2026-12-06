@@ -1,0 +1,317 @@
+--- a/src/video/uikit/SDL_uikitappdelegate.h
++++ b/src/video/uikit/SDL_uikitappdelegate.h
+@@ -44,4 +44,10 @@
+
+ @end
+
++#if !TARGET_OS_TV
++/* touchHLE: use the scene connected to the single application window. */
++UIWindowScene *UIKit_GetWindowScene(void);
++UIInterfaceOrientation UIKit_GetInterfaceOrientation(void);
++#endif
++
+ /* vi: set ts=4 sw=4 expandtab: */
+--- a/src/video/uikit/SDL_uikitappdelegate.m
++++ b/src/video/uikit/SDL_uikitappdelegate.m
+@@ -344,8 +344,101 @@
+
+ @end
+
++#if !TARGET_OS_TV
++/* touchHLE: adapt the pinned SDL 2 UIKit host to the iOS scene lifecycle. */
++static __weak UIWindowScene *primaryWindowScene;
++
++UIWindowScene *UIKit_GetWindowScene(void)
++{
++    return primaryWindowScene;
++}
++
++UIInterfaceOrientation UIKit_GetInterfaceOrientation(void)
++{
++    UIWindowScene *scene = UIKit_GetWindowScene();
++    if (scene) {
++#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 260000
++        if (@available(iOS 26.0, *)) {
++            return scene.effectiveGeometry.interfaceOrientation;
++        }
++#endif
++        return scene.interfaceOrientation;
++    }
++    return UIApplication.sharedApplication.statusBarOrientation;
++}
++
++@interface SDLUIKitDelegate (TouchHLEScene)
++- (void)scheduleMain;
++- (void)sendDropFileForURL:(NSURL *)url;
++@end
++
++@interface TouchHLEUIKitSceneDelegate : UIResponder <UIWindowSceneDelegate>
++@end
++
++@implementation TouchHLEUIKitSceneDelegate
++- (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options
++{
++    if (![scene isKindOfClass:[UIWindowScene class]] ||
++        ![session.role isEqualToString:UIWindowSceneSessionRoleApplication]) {
++        return;
++    }
++    UIWindowScene *windowScene = (UIWindowScene *)scene;
++    primaryWindowScene = windowScene;
++    SDLUIKitDelegate *app = [SDLUIKitDelegate sharedAppDelegate];
++    UIWindow *window = app.window;
++    if (window && window.windowScene != windowScene) {
++        window.windowScene = windowScene;
++        window.frame = windowScene.coordinateSpace.bounds;
++        [window makeKeyAndVisible];
++    }
++    [app scheduleMain];
++}
++
++- (void)sceneDidDisconnect:(UIScene *)scene
++{
++    if (primaryWindowScene == scene) {
++        primaryWindowScene = nil;
++    }
++}
++
++- (void)scene:(UIScene *)scene openURLContexts:(NSSet<UIOpenURLContext *> *)contexts
++{
++    if (scene != primaryWindowScene) {
++        return;
++    }
++    SDLUIKitDelegate *app = [SDLUIKitDelegate sharedAppDelegate];
++    for (UIOpenURLContext *context in contexts) {
++        [app sendDropFileForURL:context.URL];
++    }
++}
++
++- (void)windowScene:(UIWindowScene *)windowScene didUpdateCoordinateSpace:(id<UICoordinateSpace>)previousCoordinateSpace
++ interfaceOrientation:(UIInterfaceOrientation)previousOrientation traitCollection:(UITraitCollection *)previousTraitCollection
++{
++#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 260000
++    if (@available(iOS 26.0, *)) {
++        return;
++    }
++#endif
++    if (windowScene == primaryWindowScene && UIKit_GetInterfaceOrientation() != previousOrientation) {
++        SDL_OnApplicationDidChangeStatusBarOrientation();
++    }
++}
++
++#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 260000
++- (void)windowScene:(UIWindowScene *)windowScene didUpdateEffectiveGeometry:(UIWindowSceneGeometry *)previousGeometry API_AVAILABLE(ios(26.0))
++{
++    if (windowScene == primaryWindowScene && UIKit_GetInterfaceOrientation() != previousGeometry.interfaceOrientation) {
++        SDL_OnApplicationDidChangeStatusBarOrientation();
++    }
++}
++#endif
++@end
++#endif /* !TARGET_OS_TV */
++
+ @implementation SDLUIKitDelegate {
+     UIWindow *launchWindow;
++    BOOL mainScheduled;
+ }
+
+ /* convenience method */
+@@ -405,11 +498,38 @@
+     /* exit(exit_status); */
+ }
+
++#if !TARGET_OS_TV
++- (UISceneConfiguration *)application:(UIApplication *)application configurationForConnectingSceneSession:(UISceneSession *)session
++                               options:(UISceneConnectionOptions *)options
++{
++    UISceneConfiguration *configuration = [[UISceneConfiguration alloc] initWithName:@"TouchHLE" sessionRole:session.role];
++    configuration.sceneClass = [UIWindowScene class];
++    if ([session.role isEqualToString:UIWindowSceneSessionRoleApplication]) {
++        configuration.delegateClass = [TouchHLEUIKitSceneDelegate class];
++    }
++    return configuration;
++}
++#endif
++
++- (void)scheduleMain
++{
++    if (!mainScheduled) {
++        mainScheduled = YES;
++        [self performSelector:@selector(postFinishLaunch) withObject:nil afterDelay:0.0];
++    }
++}
++
+ - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions
+ {
+     NSBundle *bundle = [NSBundle mainBundle];
++#if TARGET_OS_TV
++    BOOL waitsForScene = NO;
++#else
++    BOOL waitsForScene = [bundle objectForInfoDictionaryKey:@"UIApplicationSceneManifest"] != nil;
++#endif
+
+ #if SDL_IPHONE_LAUNCHSCREEN
++    if (!waitsForScene) {
+     /* The normal launch screen is displayed until didFinishLaunching returns,
+      * but SDL_main is called after that happens and there may be a noticeable
+      * delay between the start of SDL_main and when the first real frame is
+@@ -455,6 +575,7 @@
+
+         launchWindow.rootViewController = vc;
+     }
++    }
+ #endif
+
+     /* Set working directory to resource path */
+@@ -465,7 +586,9 @@
+                         SDL_IdleTimerDisabledChanged, NULL);
+
+     SDL_SetMainReady();
+-    [self performSelector:@selector(postFinishLaunch) withObject:nil afterDelay:0.0];
++    if (!waitsForScene) {
++        [self scheduleMain];
++    }
+
+     return YES;
+ }
+--- a/src/video/uikit/SDL_uikitwindow.m
++++ b/src/video/uikit/SDL_uikitwindow.m
+@@ -214,11 +214,19 @@
+
+         /* ignore the size user requested, and make a fullscreen window */
+         /* !!! FIXME: can we have a smaller view? */
+-        UIWindow *uiwindow = [[SDL_uikitwindow alloc] initWithFrame:data.uiscreen.bounds];
+-
+-        /* put the window on an external display if appropriate. */
+-        if (data.uiscreen != [UIScreen mainScreen]) {
+-            [uiwindow setScreen:data.uiscreen];
++        UIWindow *uiwindow = nil;
++#if !TARGET_OS_TV
++        UIWindowScene *scene = UIKit_GetWindowScene();
++        if (scene && data.uiscreen == scene.screen) {
++            uiwindow = [[SDL_uikitwindow alloc] initWithWindowScene:scene];
++            uiwindow.frame = scene.coordinateSpace.bounds;
++        }
++#endif
++        if (!uiwindow) {
++            uiwindow = [[SDL_uikitwindow alloc] initWithFrame:data.uiscreen.bounds];
++            if (data.uiscreen != [UIScreen mainScreen]) {
++                [uiwindow setScreen:data.uiscreen];
++            }
+         }
+
+         if (SetupWindowData(_this, window, uiwindow, SDL_TRUE) < 0) {
+@@ -238,12 +246,34 @@
+     }
+ }
+
++static void UIKit_RequestSceneOrientation(SDL_Window *window)
++{
++#if !TARGET_OS_TV
++    if (@available(iOS 16.0, *)) {
++        SDL_WindowData *data = (__bridge SDL_WindowData *)window->driverdata;
++        UIWindowScene *scene = data.uiwindow.windowScene;
++        if (!scene) {
++            return;
++        }
++        [data.viewcontroller setNeedsUpdateOfSupportedInterfaceOrientations];
++        UIInterfaceOrientationMask mask = UIKit_GetSupportedOrientations(window);
++        UIInterfaceOrientation current = UIKit_GetInterfaceOrientation();
++        if (mask && !(mask & (1U << current))) {
++            UIWindowSceneGeometryPreferencesIOS *preferences =
++                [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:mask];
++            [scene requestGeometryUpdateWithPreferences:preferences errorHandler:nil];
++        }
++    }
++#endif
++}
++
+ void
+ UIKit_ShowWindow(_THIS, SDL_Window * window)
+ {
+     @autoreleasepool {
+         SDL_WindowData *data = (__bridge SDL_WindowData *) window->driverdata;
+         [data.uiwindow makeKeyAndVisible];
++        UIKit_RequestSceneOrientation(window);
+
+         /* Make this window the current mouse focus for touch input */
+         SDL_VideoDisplay *display = SDL_GetDisplayForWindow(window);
+@@ -317,6 +347,9 @@
+ {
+     @autoreleasepool {
+         UIKit_UpdateWindowBorder(_this, window);
++        if (fullscreen) {
++            UIKit_RequestSceneOrientation(window);
++        }
+     }
+ }
+
+--- a/src/video/uikit/SDL_uikitmodes.m
++++ b/src/video/uikit/SDL_uikitmodes.m
+@@ -24,6 +24,7 @@
+
+ #include "SDL_system.h"
+ #include "SDL_uikitmodes.h"
++#import "SDL_uikitappdelegate.h"
+
+ #include "../../events/SDL_events_c.h"
+
+@@ -361,7 +362,7 @@
+ {
+ #if !TARGET_OS_TV
+     if (uiscreen == [UIScreen mainScreen]) {
+-        return UIInterfaceOrientationIsLandscape([UIApplication sharedApplication].statusBarOrientation);
++        return UIInterfaceOrientationIsLandscape(UIKit_GetInterfaceOrientation());
+     } else
+ #endif /* !TARGET_OS_TV */
+     {
+@@ -536,8 +537,12 @@
+ #if !TARGET_OS_TV
+ void SDL_OnApplicationDidChangeStatusBarOrientation()
+ {
+-    BOOL isLandscape = UIInterfaceOrientationIsLandscape([UIApplication sharedApplication].statusBarOrientation);
+-    SDL_VideoDisplay *display = SDL_GetDisplay(0);
++    UIInterfaceOrientation currentOrientation = UIKit_GetInterfaceOrientation();
++    if (currentOrientation == UIInterfaceOrientationUnknown) {
++        return;
++    }
++    BOOL isLandscape = UIInterfaceOrientationIsLandscape(currentOrientation);
++    SDL_VideoDisplay *display = SDL_GetVideoDevice() ? SDL_GetDisplay(0) : NULL;
+
+     if (display) {
+         SDL_DisplayMode *desktopmode = &display->desktop_mode;
+@@ -561,7 +566,7 @@
+             currentmode->h = height;
+         }
+
+-        switch ([UIApplication sharedApplication].statusBarOrientation) {
++        switch (currentOrientation) {
+         case UIInterfaceOrientationPortrait:
+             orientation = SDL_ORIENTATION_PORTRAIT;
+             break;
+--- a/src/video/uikit/SDL_uikitvideo.m
++++ b/src/video/uikit/SDL_uikitvideo.m
+@@ -32,6 +32,7 @@
+ #include "../../events/SDL_events_c.h"
+
+ #include "SDL_uikitvideo.h"
++#import "SDL_uikitappdelegate.h"
+ #include "SDL_uikitevents.h"
+ #include "SDL_uikitmodes.h"
+ #include "SDL_uikitwindow.h"
+@@ -219,13 +220,14 @@
+      * https://bugzilla.libsdl.org/show_bug.cgi?id=3505
+      * https://bugzilla.libsdl.org/show_bug.cgi?id=3465
+      * https://forums.developer.apple.com/thread/65337 */
+-    UIInterfaceOrientation orient = [UIApplication sharedApplication].statusBarOrientation;
++    UIInterfaceOrientation orient = UIKit_GetInterfaceOrientation();
+     BOOL landscape = UIInterfaceOrientationIsLandscape(orient);
+     BOOL fullscreen = CGRectEqualToRect(screen.bounds, frame);
+
+     /* The orientation flip doesn't make sense when the window is smaller
+      * than the screen (iPad Split View, for example). */
+-    if (fullscreen && (landscape != (frame.size.width > frame.size.height))) {
++    if (!data.uiwindow.windowScene && orient != UIInterfaceOrientationUnknown && fullscreen &&
++        (landscape != (frame.size.width > frame.size.height))) {
+         float height = frame.size.width;
+         frame.size.width = frame.size.height;
+         frame.size.height = height;

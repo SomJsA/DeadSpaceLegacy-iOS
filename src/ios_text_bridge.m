@@ -214,7 +214,15 @@ bool touchhle_ios_screen_flipped(void) {
         // UIKit interface orientations reverse the device-side names. SDL
         // keeps that initial host side locked; the game and input flip together.
         UIWindow *window = self.button.window;
-        UIInterfaceOrientation initial = window.windowScene.interfaceOrientation;
+        UIInterfaceOrientation initial;
+#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 260000
+        if (@available(iOS 26.0, *)) {
+            initial = window.windowScene.effectiveGeometry.interfaceOrientation;
+        } else
+#endif
+        {
+            initial = window.windowScene.interfaceOrientation;
+        }
         if (!UIInterfaceOrientationIsLandscape(initial)) {
             initial = UIApplication.sharedApplication.statusBarOrientation;
         }

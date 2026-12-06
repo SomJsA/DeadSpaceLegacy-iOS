@@ -11,6 +11,7 @@ import time
 from package_host import DEVICE_FAMILIES, audit_resources, output_directory, package
 
 ROOT = Path(__file__).resolve().parents[2]
+SDL_SOURCE = 'vendor/rust-sdl2/sdl2-sys/SDL'
 DEVICE_TARGET = ('aarch64-apple-ios', 'iphoneos')
 SIMULATOR_TARGET = ('aarch64-apple-ios-sim', 'iphonesimulator')
 HOST_TARGETS = {
@@ -36,6 +37,16 @@ def run(args, label, env=None, cwd=ROOT):
         raise SystemExit(code)
     return result
 
+def prepare_sdl_scenes():
+    patch = Path(__file__).with_name('sdl2-uikit-scenes.patch')
+    apply = ['git', '-c', 'core.autocrlf=false', 'apply', '--directory=' + SDL_SOURCE]
+    if subprocess.run([*apply, '--reverse', '--check', str(patch)], cwd=ROOT,
+                      capture_output=True).returncode == 0:
+        return
+    subprocess.run([*apply, '--check', str(patch)], cwd=ROOT, check=True)
+    subprocess.run([*apply, str(patch)], cwd=ROOT, check=True)
+
+
 parser = argparse.ArgumentParser()
 parser.add_argument('--stage', choices=['check', 'device-library', *HOST_TARGETS], default='check')
 parser.add_argument(
@@ -54,6 +65,7 @@ if args.aot_objects is not None and not strict_aot:
     parser.error('--aot-objects requires device-aot')
 if sys.platform != 'darwin':
     raise SystemExit('This stage requires real macOS with Xcode and the Apple iOS SDK.')
+prepare_sdl_scenes()
 OUT = output_directory(ROOT, args.device_family)
 if strict_aot:
     OUT = OUT / 'strict-aot'
@@ -116,6 +128,9 @@ if args.stage in HOST_TARGETS:
         run(['cargo','build','--locked','--bin','touchHLE','--profile',profile,'--target',target,
              '--no-default-features','--features',features],target+'-full-host',active)
         binary = ROOT / 'apple-target' / target / profile / 'touchHLE'
+        scene_symbols = subprocess.check_output(['xcrun', 'nm', '-U', str(binary)], text=True)
+        if '_OBJC_CLASS_$_TouchHLEUIKitSceneDelegate' not in scene_symbols:
+            raise RuntimeError('iOS host is missing the UIKit scene delegate')
         if performance:
             import shutil
             dsym = OUT / 'iOS-Performance.dSYM'
