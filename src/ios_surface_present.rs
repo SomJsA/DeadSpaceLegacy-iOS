@@ -1060,7 +1060,7 @@ pub(crate) fn probe_direct_attachment(
         } = key;
         if !crate::ios_display::presentation_matches((width.max(0) as u32, height.max(0) as u32)) {
             crate::ios_display::note_direct_refusal(
-                "drawable-layout",
+                "destination-mismatch",
                 crate::ios_display::drawable_pixels().unwrap_or((0, 0)),
                 (width.max(0) as u32, height.max(0) as u32),
             );
@@ -1188,7 +1188,7 @@ pub(crate) fn begin_live_direct_frame(
     let DirectAttachmentKey { framebuffer, color, generation, dimensions: (width, height), .. } = key;
     if !crate::ios_display::presentation_matches((width.max(0) as u32, height.max(0) as u32)) {
         crate::ios_display::note_direct_refusal(
-            "stale-guest-canvas",
+            "destination-mismatch",
             crate::ios_display::drawable_pixels().unwrap_or((0, 0)),
             (width.max(0) as u32, height.max(0) as u32),
         );

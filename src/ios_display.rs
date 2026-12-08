@@ -7,17 +7,15 @@
 //!
 //! The Objective-C bridge samples `UIWindowScene`, `UIScreen.nativeBounds`,
 //! the window's point bounds, its safe-area insets and the actual SDL/EAGL
-//! drawable pixels. Notifications bump a generation, but every refresh reads
-//! the values again, so a missed notification cannot install stale geometry.
+//! drawable pixels. The **source** geometry is locked once, when the guest is
+//! started by Play, and never follows a later fold or output-screen change.
+//! The **destination** geometry keeps following the real current output so the
+//! presenter can aspect-fit the locked source into it with black bars.
 //!
-//! Registration only changes the guest's *logical* screen size (portrait
-//! points) and forces a full-screen EAGL renderbuffer to the real drawable
-//! pixels. The existing viewport/rotation/touch transform then maps the same
-//! frame in both directions. We deliberately do not resize or relayout guest
-//! UIKit objects mid-run: if a fold/scene swap changes the drawable before the
-//! guest recreates its storage, the direct-present path refuses with a reason
-//! and the safe path keeps the previous frame. When the guest storage matches
-//! the new drawable again, direct presentation re-enters automatically.
+//! This distinction is deliberate: changing the guest canvas or camera aspect
+//! at runtime would crop or stretch the original frame. A fold only changes
+//! where that frame is presented. Cold start, exit and Play again create a new
+//! source lock from the then-current active screen.
 //!
 //! Normal game presentation keeps CPU readback disabled. This module never
 //! requests a readback.
@@ -58,12 +56,17 @@ extern "C" {
 }
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
-static CAMERA_ASPECT_BITS: AtomicU32 = AtomicU32::new(0);
-static DRAWABLE_WIDTH: AtomicU32 = AtomicU32::new(0);
-static DRAWABLE_HEIGHT: AtomicU32 = AtomicU32::new(0);
+/// Locked Play source. Never touched by `refresh`.
+static SOURCE: Mutex<Option<DisplayGeometry>> = Mutex::new(None);
+/// Live current output. Updated by `refresh` only.
+static DESTINATION: Mutex<Option<DisplayGeometry>> = Mutex::new(None);
+static SOURCE_CAMERA_ASPECT_BITS: AtomicU32 = AtomicU32::new(0);
+
+
+static DESTINATION_WIDTH: AtomicU32 = AtomicU32::new(0);
+static DESTINATION_HEIGHT: AtomicU32 = AtomicU32::new(0);
 static SURFACE_GENERATION: AtomicU64 = AtomicU64::new(0);
 static LAST_REFUSAL_GENERATION: AtomicU64 = AtomicU64::new(u64::MAX);
-static STATE: Mutex<Option<DisplayGeometry>> = Mutex::new(None);
 static LAST_POLL: Mutex<Option<Instant>> = Mutex::new(None);
 
 const REFRESH_INTERVAL: Duration = Duration::from_millis(200);
@@ -93,11 +96,17 @@ fn read_snapshot(window: *mut sdl2_sys::SDL_Window) -> Option<DisplayGeometry> {
     )
 }
 
-fn install_atomics(geometry: &DisplayGeometry) {
+fn install_source_atomics(geometry: &DisplayGeometry) {
     let aspect = geometry.camera_aspect().unwrap_or(0.0);
-    CAMERA_ASPECT_BITS.store(aspect.to_bits(), Ordering::Relaxed);
-    DRAWABLE_WIDTH.store(geometry.drawable_pixels.0, Ordering::Relaxed);
-    DRAWABLE_HEIGHT.store(geometry.drawable_pixels.1, Ordering::Relaxed);
+    SOURCE_CAMERA_ASPECT_BITS.store(aspect.to_bits(), Ordering::Relaxed);
+
+
+    install_destination_atomics(geometry);
+}
+
+fn install_destination_atomics(geometry: &DisplayGeometry) {
+    DESTINATION_WIDTH.store(geometry.drawable_pixels.0, Ordering::Relaxed);
+    DESTINATION_HEIGHT.store(geometry.drawable_pixels.1, Ordering::Relaxed);
 }
 
 fn parse_scale(geometry: &DisplayGeometry) -> u32 {
@@ -110,8 +119,9 @@ fn parse_scale(geometry: &DisplayGeometry) -> u32 {
         .clamp(1.0, 4.0) as u32
 }
 
-/// Called once before the guest starts. Returns whether the real display was
-/// installed. On failure the caller keeps the legacy device-family path.
+/// Called once before the guest starts, i.e. at Play. The sampled active
+/// screen becomes the immutable source for this guest run. Returns whether the
+/// real display was installed; on failure the caller keeps the legacy path.
 pub fn configure(args: &mut Vec<String>) -> bool {
     if std::env::var("TOUCHHLE_IOS_DISPLAY").as_deref() == Ok("0") {
         echo!("[IOSDisplay] disabled by TOUCHHLE_IOS_DISPLAY=0");
@@ -119,24 +129,32 @@ pub fn configure(args: &mut Vec<String>) -> bool {
     }
     let deadline = Instant::now() + Duration::from_millis(1500);
     let mut geometry = read_snapshot(std::ptr::null_mut());
-    while geometry.is_none() && Instant::now() < deadline {
+    while geometry
+        .as_ref()
+        .is_none_or(|geometry| !geometry.is_usable_source())
+        && Instant::now() < deadline
+    {
         // The scene delegate schedules the host after the window is visible,
-        // but a slow first layout can still leave `UIWindow.bounds` empty for
-        // a moment. Keep the legacy path only if the scene never arrives.
+        // but a slow first layout can still leave `UIWindow.bounds` empty or
+        // the scene not active for a moment. Never lock an angle or a
+        // device-model constant in that window.
         std::thread::sleep(Duration::from_millis(50));
         geometry = read_snapshot(std::ptr::null_mut());
     }
-    let Some(geometry) = geometry else {
-        echo!("[IOSDisplay] scene/drawable unavailable; keeping the legacy screen path");
+    let Some(geometry) = geometry.filter(DisplayGeometry::is_usable_source) else {
+        echo!("[IOSDisplay] no usable UIWindowScene/drawable at Play; keeping the legacy screen path");
         return false;
     };
     let points = geometry.portrait_points();
     let scale = parse_scale(&geometry);
     ACTIVE.store(true, Ordering::Relaxed);
-    install_atomics(&geometry);
+    install_source_atomics(&geometry);
     SURFACE_GENERATION.store(1, Ordering::Relaxed);
-    if let Ok(mut state) = STATE.lock() {
-        *state = Some(geometry);
+    if let Ok(mut source) = SOURCE.lock() {
+        *source = Some(geometry);
+    }
+    if let Ok(mut destination) = DESTINATION.lock() {
+        *destination = Some(geometry);
     }
     if !args.iter().any(|arg| arg.starts_with("--screen-size=")) {
         args.push(format!("--screen-size={}x{}", points.0, points.1));
@@ -145,7 +163,7 @@ pub fn configure(args: &mut Vec<String>) -> bool {
     // so the physical panel scale wins for the normal R7 candidate.
     args.push(format!("--scale-hack={scale}"));
     eprintln!(
-        "[IOSDisplay] installed {} guest_points={}x{} scale_hack={} camera={:.5} class={} cpu_readback=disabled",
+        "[IOSDisplay] source-locked {} guest_points={}x{} scale_hack={} camera={:.5} class={} cpu_readback=disabled",
         geometry.summary(),
         points.0,
         points.1,
@@ -153,6 +171,7 @@ pub fn configure(args: &mut Vec<String>) -> bool {
         geometry.camera_aspect().unwrap_or(0.0),
         geometry.camera_class(),
     );
+    log_composition(&geometry, &geometry);
     true
 }
 
@@ -160,48 +179,82 @@ pub fn active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
 }
 
-pub fn geometry() -> Option<DisplayGeometry> {
-    STATE.lock().ok().and_then(|state| *state)
+/// The immutable Play source used by guest UIScreen, renderbuffer storage and
+/// camera aspect.
+pub fn source_geometry() -> Option<DisplayGeometry> {
+    SOURCE.lock().ok().and_then(|source| *source)
 }
 
+/// The live current output used only for presentation and touch composition.
+pub fn destination_geometry() -> Option<DisplayGeometry> {
+    DESTINATION.lock().ok().and_then(|destination| *destination)
+}
+
+/// Locked source camera aspect. Deliberately not updated by output changes.
 pub fn camera_aspect() -> Option<f32> {
-    let bits = CAMERA_ASPECT_BITS.load(Ordering::Relaxed);
+    let bits = SOURCE_CAMERA_ASPECT_BITS.load(Ordering::Relaxed);
     (bits != 0).then(|| f32::from_bits(bits))
 }
 
+/// Live destination drawable pixels, used by the direct-present guard.
 pub fn drawable_pixels() -> Option<(u32, u32)> {
-    let width = DRAWABLE_WIDTH.load(Ordering::Relaxed);
-    let height = DRAWABLE_HEIGHT.load(Ordering::Relaxed);
+    let width = DESTINATION_WIDTH.load(Ordering::Relaxed);
+    let height = DESTINATION_HEIGHT.load(Ordering::Relaxed);
     (width != 0 && height != 0).then_some((width, height))
 }
 
-/// Monotonic identity for caches that must rebuild when the drawable/fold/
-/// screen changes. Safe-area-only changes do not bump this.
+/// Monotonic identity for caches that must rebuild when the output drawable
+/// changes. The guest source is not changed by this counter.
 pub fn surface_generation() -> u64 {
     SURFACE_GENERATION.load(Ordering::Relaxed)
 }
 
-/// Full-screen layer target in physical pixels, or `None` to keep the legacy
-/// bounds-times-scale computation.
+/// Full-screen layer target in physical pixels, computed from the Play source,
+/// or `None` to keep the legacy bounds-times-scale computation. A guest storage
+/// call that arrives after a fold still gets the original source extent.
 pub fn fullscreen_renderbuffer_pixels(layer_points: (u32, u32)) -> Option<(u32, u32)> {
     if !active() {
         return None;
     }
-    geometry()?.fullscreen_renderbuffer_pixels(layer_points)
+    let source = source_geometry()?;
+    let destination = destination_geometry();
+    source.locked_fullscreen_renderbuffer_pixels(layer_points, destination.as_ref())
 }
 
-/// Whether the current guest frame can be published directly without any
-/// stretch/crop. When the display is not installed we keep the legacy path.
+/// Whether the live output has a different pixel extent from the Play source
+/// and therefore needs the aspect-fit host presenter instead of the 1:1 direct
+/// publication path.
+pub fn destination_requires_composition() -> bool {
+    match (source_geometry(), destination_geometry()) {
+        (Some(source), Some(destination)) => {
+            !source.destination_aspect_matches_source(&destination)
+                || !source.destination_matches_source(&destination)
+        }
+        _ => false,
+    }
+}
+
+/// Whether the current guest frame can be published directly to the current
+/// output without scaling. The guest source is locked, so a fold that changes
+/// the output makes this false and presentation goes through the aspect-fit
+/// composition path instead.
 pub fn presentation_matches(dimensions: (u32, u32)) -> bool {
     if !active() {
         return true;
     }
-    geometry().is_none_or(|geometry| geometry.presentation_matches(dimensions))
+    match (source_geometry(), destination_geometry()) {
+        (Some(source), Some(destination)) => {
+            destination.presentation_matches(dimensions)
+                && source.destination_matches_source(&destination)
+                && source.destination_aspect_matches_source(&destination)
+        }
+        _ => false,
+    }
 }
 
 /// Diagnostic stock-draw timing gate: no hard-coded 960x1440. On the R7 path it
-/// only matches the real drawable; on the legacy path any non-degenerate extent
-/// is accepted.
+/// only matches the current destination; on the legacy path any non-degenerate
+/// extent is accepted.
 pub fn stock_draw_timing_matches(dimensions: (u32, u32)) -> bool {
     if dimensions.0 == 0 || dimensions.1 == 0 {
         return false;
@@ -212,28 +265,77 @@ pub fn stock_draw_timing_matches(dimensions: (u32, u32)) -> bool {
     presentation_matches(dimensions)
 }
 
-/// Log a direct-present refusal once per surface generation. The reason is
-/// deliberately concrete so a device report can distinguish a stale guest
-/// canvas from an unsupported attachment.
+/// Log a direct-present refusal once per output generation. The reason is
+/// deliberately concrete so a device report can distinguish a destination
+/// mismatch from an unsupported attachment.
 pub fn note_direct_refusal(reason: &str, expected: (u32, u32), actual: (u32, u32)) {
     let generation = surface_generation();
     if LAST_REFUSAL_GENERATION.swap(generation, Ordering::Relaxed) == generation {
         return;
     }
-    let geometry = geometry();
+    let source = source_geometry();
+    let destination = destination_geometry();
     eprintln!(
-        "[IOSDisplay] direct-refused reason={reason} generation={generation} expected={}x{} actual={}x{} display={}",
+        "[IOSDisplay] direct-refused reason={reason} generation={generation} expected={}x{} actual={}x{} source={} destination={}",
         expected.0,
         expected.1,
         actual.0,
         actual.1,
-        geometry.map_or_else(|| "unavailable".to_owned(), |g| g.summary()),
+        source.map_or_else(|| "unavailable".to_owned(), |g| g.summary()),
+        destination.map_or_else(|| "unavailable".to_owned(), |g| g.summary()),
     );
 }
 
-/// Sample the scene at a bounded rate. Called from the main thread while
-/// polling SDL events. A surface change invalidates direct-present caches and
-/// re-arms them immediately; the guest's next matching frame can re-enter.
+fn log_composition(source: &DisplayGeometry, destination: &DisplayGeometry) {
+    let Some(aspect) = source.camera_aspect() else {
+        return;
+    };
+    let Some(rect) = crate::ios_display_policy::DisplayGeometry::fit_rect(
+        aspect,
+        destination.drawable_pixels,
+    ) else {
+        return;
+    };
+    static LAST: Mutex<Option<(u32, u32, u32, (u32, u32, u32, u32))>> = Mutex::new(None);
+    let key = (
+        aspect.to_bits(),
+        destination.drawable_pixels.0,
+        destination.drawable_pixels.1,
+        rect,
+    );
+    let changed = LAST
+        .lock()
+        .map(|mut last| {
+            if *last == Some(key) {
+                false
+            } else {
+                *last = Some(key);
+                true
+            }
+        })
+        .unwrap_or(false);
+    if changed {
+        eprintln!(
+            "[IOSDisplay] compose source_aspect={:.5} source=drawable {}x{} destination={}x{} rect={}x{}+{}+{} bars=left:{} right:{} top:{} bottom:{}",
+            aspect,
+            source.drawable_pixels.0,
+            source.drawable_pixels.1,
+            destination.drawable_pixels.0,
+            destination.drawable_pixels.1,
+            rect.2,
+            rect.3,
+            rect.0,
+            rect.1,
+            rect.0,
+            destination.drawable_pixels.0.saturating_sub(rect.0 + rect.2),
+            rect.1,
+            destination.drawable_pixels.1.saturating_sub(rect.1 + rect.3),
+        );
+    }
+}
+
+/// Sample the live output at a bounded rate. This deliberately never updates
+/// the Play source (screen points, drawable extent or camera aspect).
 pub fn refresh(window: *mut sdl2_sys::SDL_Window) {
     if !active() {
         return;
@@ -252,17 +354,17 @@ pub fn refresh(window: *mut sdl2_sys::SDL_Window) {
         return;
     };
     let previous = {
-        let Ok(mut state) = STATE.lock() else {
+        let Ok(mut destination) = DESTINATION.lock() else {
             return;
         };
-        let previous = *state;
+        let previous = *destination;
         if previous == Some(current) {
             return;
         }
-        *state = Some(current);
+        *destination = Some(current);
         previous
     };
-    install_atomics(&current);
+    install_destination_atomics(&current);
     let changes = previous.map_or_else(
         || crate::ios_display_policy::DisplayChanges {
             scene: true,
@@ -270,8 +372,11 @@ pub fn refresh(window: *mut sdl2_sys::SDL_Window) {
         },
         |previous| diff(&previous, &current),
     );
+    if let Some(source) = source_geometry() {
+        log_composition(&source, &current);
+    }
     eprintln!(
-        "[IOSDisplay] geometry event={} generation={} {}",
+        "[IOSDisplay] output-change event={} generation={} {}",
         changes.summary(),
         current.generation,
         current.summary(),
@@ -279,7 +384,7 @@ pub fn refresh(window: *mut sdl2_sys::SDL_Window) {
     if changes.surface() {
         let surface_generation = SURFACE_GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
         eprintln!(
-            "[IOSDisplay] surface-rebuild generation={surface_generation} reason={}",
+            "[IOSDisplay] destination-generation generation={surface_generation} reason={}",
             changes.summary()
         );
         #[cfg(feature = "ios-perf-3x")]

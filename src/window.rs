@@ -2212,6 +2212,9 @@ impl Window {
                         );
                         Event::TouchesDown(HashMap::from([(FingerId::MouseFire, coords)]))
                     } else {
+                        if !self.point_in_composition((x as f32, y as f32)) {
+                            continue;
+                        }
                         let coords = transform_input_coords(self, (x as f32, y as f32), false);
                         echo!(
                             "[DSmouse] down win=({},{}) -> touch=({:.1},{:.1}) viewport={:?}",
@@ -2238,6 +2241,9 @@ impl Window {
                 E::MouseMotion {
                     x, y, mousestate, ..
                 } if mousestate.left() && !self.ds_aim_active => {
+                    if !self.point_in_composition((x as f32, y as f32)) {
+                        continue;
+                    }
                     let coords = transform_input_coords(self, (x as f32, y as f32), false);
                     log_dbg!("MouseMotion x {}, y {}, coords {:?}", x, y, coords);
                     Event::TouchesMove(HashMap::from([(FingerId::Mouse, coords)]))
@@ -2939,7 +2945,14 @@ impl Window {
                     // (in worst case we separate multi-touches in several ones)
                     // TODO: handle out of order touches
                     let curr_timestamp = timestamp;
+                    // A physical touch in the destination's black bars must not
+                    // become an edge touch on the guest. FingerUp is still
+                    // delivered (clamped) so a held finger cannot get stuck.
+                    let release_only = matches!(event, E::FingerUp { .. });
                     let abs_coords = finger_absolute_coords(self, (x, y));
+                    if !release_only && !self.point_in_composition(abs_coords) {
+                        continue;
+                    }
                     let coords = transform_input_coords(self, abs_coords, false);
                     log_dbg!("Finger event x {}, y {}, coords {:?}", x, y, coords);
                     let mut map = HashMap::from([(FingerId::Touch(finger_id), coords)]);
@@ -2971,6 +2984,11 @@ impl Window {
                                 ..
                             } if timestamp == curr_timestamp && next.is_same_kind_as(&event) => {
                                 let abs_coords = finger_absolute_coords(self, (x, y));
+                                if !matches!(next, E::FingerUp { .. })
+                                    && !self.point_in_composition(abs_coords)
+                                {
+                                    continue;
+                                }
                                 let coords = transform_input_coords(self, abs_coords, false);
                                 map.insert(FingerId::Touch(finger_id), coords);
                             }
@@ -4290,6 +4308,18 @@ impl Window {
     /// The aspect ratio of this region always reflects the guest app's view of
     /// the world, but the scale and orientation might not.
     pub fn viewport(&self) -> (u32, u32, u32, u32) {
+        #[cfg(target_os = "ios")]
+        if crate::ios_display::active() {
+            let (screen_width, screen_height) = self.window.drawable_size();
+            if let Some(source_aspect) = crate::ios_display::camera_aspect() {
+                if let Some(rect) = crate::ios_display_policy::DisplayGeometry::fit_rect(
+                    source_aspect,
+                    (screen_width, screen_height),
+                ) {
+                    return rect;
+                }
+            }
+        }
         let (app_width, app_height) = size_for_orientation_from_size(
             self.screen_size(),
             self.device_orientation,
@@ -4334,6 +4364,24 @@ impl Window {
         let x = (screen_width - scaled_width) / 2;
         let y = (screen_height - scaled_height) / 2;
         (x, y, scaled_width, scaled_height)
+    }
+
+    /// Whether a window-space point is inside the source's proportional
+    /// composition. Physical touches in the black bars must be rejected rather
+    /// than clamped onto the game edge. Other platforms keep their existing
+    /// clamping behaviour.
+    pub fn point_in_composition(&self, point: (f32, f32)) -> bool {
+        #[cfg(target_os = "ios")]
+        {
+            if crate::ios_display::active() {
+                return crate::ios_display_policy::DisplayGeometry::point_in_rect(
+                    self.viewport(),
+                    point,
+                );
+            }
+        }
+        let _ = point;
+        true
     }
 
     /// Special offset to add to y co-ordinates, only when drawing to screen.

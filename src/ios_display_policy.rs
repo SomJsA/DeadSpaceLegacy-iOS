@@ -223,6 +223,45 @@ impl DisplayGeometry {
         a == b
     }
 
+    /// A source snapshot is usable only when the effective scene and the real
+    /// drawable agree on a non-empty screen. Orientation/model/angle are
+    /// deliberately not part of this test.
+    pub fn is_usable_source(&self) -> bool {
+        self.scene_available
+            && self.display_id != 0
+            && self.drawable_pixels.0 > 0
+            && self.drawable_pixels.1 > 0
+            && self.portrait_points().0 > 0
+            && self.portrait_points().1 > 0
+            && self.native_scale.is_finite()
+            && self.native_scale > 0.0
+    }
+
+    /// Exact pixel identity of the play-locked source and the current output.
+    /// Orientation is not preserved by a fold, so an axis swap is deliberately
+    /// not a direct-publication match.
+    pub fn destination_matches_source(&self, destination: &Self) -> bool {
+        self.drawable_pixels == destination.drawable_pixels
+    }
+
+    /// Whether the source's displayed aspect fills the destination exactly.
+    /// Axis swaps (portrait/landscape) and different aspect ratios fail.
+    pub fn destination_aspect_matches_source(&self, destination: &Self) -> bool {
+        let Some(source_aspect) = self.camera_aspect() else {
+            return false;
+        };
+        Self::fit_rect(source_aspect, destination.drawable_pixels)
+            == Some((0, 0, destination.drawable_pixels.0, destination.drawable_pixels.1))
+    }
+
+    /// Whether a frame with these pixels can be published directly to the
+    /// current destination without any scale at all.
+    pub fn direct_destination_matches(&self, dimensions: (u32, u32), destination: &Self) -> bool {
+        self.presentation_matches(dimensions)
+            && self.destination_matches_source(destination)
+            && self.destination_aspect_matches_source(destination)
+    }
+
     /// The renderbuffer extent to allocate for a full-screen EAGL layer.
     ///
     /// Returns `None` when the layer is not the full screen (the app may have
@@ -251,6 +290,79 @@ impl DisplayGeometry {
         } else {
             Some((long, short))
         }
+    }
+
+    /// Full-screen storage for the play-locked source, even if the guest has
+    /// already received a layout for a different output screen. A genuinely
+    /// smaller (non-full-screen) layer still keeps the legacy path.
+    pub fn locked_fullscreen_renderbuffer_pixels(
+        &self,
+        layer_points: (u32, u32),
+        destination: Option<&Self>,
+    ) -> Option<(u32, u32)> {
+        let layer = if layer_points.0 <= layer_points.1 {
+            layer_points
+        } else {
+            (layer_points.1, layer_points.0)
+        };
+        let source_screen = self.portrait_points();
+        let destination_screen = destination.map_or(source_screen, |d| d.portrait_points());
+        if layer != source_screen && layer != destination_screen {
+            return None;
+        }
+        let (drawable_w, drawable_h) = self.drawable_pixels;
+        let (short, long) = if drawable_w <= drawable_h {
+            (drawable_w, drawable_h)
+        } else {
+            (drawable_h, drawable_w)
+        };
+        if self.window_points.0 <= self.window_points.1 {
+            Some((short, long))
+        } else {
+            Some((long, short))
+        }
+    }
+
+    /// Centred aspect-fit destination rectangle. The returned rectangle is in
+    /// the destination's pixel space; anything outside it is compositor black.
+    pub fn fit_rect(
+        source_aspect: f32,
+        destination: (u32, u32),
+    ) -> Option<(u32, u32, u32, u32)> {
+        if !source_aspect.is_finite()
+            || source_aspect <= 0.0
+            || destination.0 == 0
+            || destination.1 == 0
+        {
+            return None;
+        }
+        let destination_aspect = destination.0 as f32 / destination.1 as f32;
+        let (width, height) = if source_aspect < destination_aspect {
+            (
+                (destination.1 as f32 * source_aspect).round().max(1.0) as u32,
+                destination.1,
+            )
+        } else {
+            (
+                destination.0,
+                (destination.0 as f32 / source_aspect).round().max(1.0) as u32,
+            )
+        };
+        let width = width.min(destination.0).max(1);
+        let height = height.min(destination.1).max(1);
+        Some((
+            (destination.0 - width) / 2,
+            (destination.1 - height) / 2,
+            width,
+            height,
+        ))
+    }
+
+    pub fn point_in_rect(rect: (u32, u32, u32, u32), point: (f32, f32)) -> bool {
+        point.0 >= rect.0 as f32
+            && point.0 < (rect.0 + rect.2) as f32
+            && point.1 >= rect.1 as f32
+            && point.1 < (rect.1 + rect.3) as f32
     }
 
     /// Log-friendly one-line description.
@@ -501,6 +613,169 @@ mod tests {
         assert_eq!(g.window_points, (390, 844));
         assert_eq!(g.portrait_points(), (390, 844));
         assert_eq!(g.fullscreen_renderbuffer_pixels((390, 844)), Some((1170, 2532)));
+    }
+
+    fn fixed_source() -> DisplayGeometry {
+        geometry(
+            (1398, 2034),
+            (1398, 2034),
+            (466, 678),
+            SafeInsets::default(),
+        )
+    }
+
+    fn inner_destination() -> DisplayGeometry {
+        geometry(
+            (2853, 2007),
+            (2853, 2007),
+            (951, 669),
+            SafeInsets {
+                top: 0.0,
+                left: 0.0,
+                bottom: 34.0,
+                right: 84.0,
+            },
+        )
+    }
+
+    #[test]
+    fn outer_play_locks_source_when_folding_to_inner_and_back() {
+        let source = fixed_source();
+        let inner = inner_destination();
+        let aspect = source.camera_aspect().unwrap();
+        assert!((aspect - 2034.0 / 1398.0).abs() < 0.0001);
+
+        let (x, y, width, height) = DisplayGeometry::fit_rect(aspect, inner.drawable_pixels).unwrap();
+        assert_eq!(x, 0);
+        assert!(y > 0, "inner output is wider than the source");
+        assert_eq!(width, inner.drawable_pixels.0);
+        assert!(height < inner.drawable_pixels.1);
+        assert!(!DisplayGeometry::point_in_rect((x, y, width, height), (10.0, 5.0)));
+        assert!(DisplayGeometry::point_in_rect(
+            (x, y, width, height),
+            (width as f32 / 2.0, height as f32 / 2.0 + y as f32)
+        ));
+
+        let folded_back = geometry(
+            (2034, 1398),
+            (2034, 1398),
+            (678, 466),
+            SafeInsets::default(),
+        );
+        let back = DisplayGeometry::fit_rect(aspect, folded_back.drawable_pixels).unwrap();
+        assert_eq!(back, (0, 0, 2034, 1398));
+        assert!(source.destination_matches_source(&source));
+        assert!(!source.destination_matches_source(&inner));
+        assert!(!source.destination_matches_source(&folded_back));
+    }
+
+    #[test]
+    fn inner_play_locks_source_when_folding_to_outer_and_back() {
+        let source = inner_destination();
+        let outer = geometry(
+            (2034, 1398),
+            (2034, 1398),
+            (678, 466),
+            SafeInsets::default(),
+        );
+        let aspect = source.camera_aspect().unwrap();
+        assert!((aspect - 2853.0 / 2007.0).abs() < 0.0001);
+
+        let (x, y, width, height) = DisplayGeometry::fit_rect(aspect, outer.drawable_pixels).unwrap();
+        assert!(x > 0, "outer output is narrower than the source");
+        assert_eq!(y, 0);
+        assert!(width < outer.drawable_pixels.0);
+        assert_eq!(height, outer.drawable_pixels.1);
+        assert!(!DisplayGeometry::point_in_rect((x, y, width, height), (5.0, 10.0)));
+        assert!(DisplayGeometry::point_in_rect(
+            (x, y, width, height),
+            (x as f32 + width as f32 / 2.0, height as f32 / 2.0)
+        ));
+
+        let back = DisplayGeometry::fit_rect(aspect, source.drawable_pixels).unwrap();
+        assert_eq!(back, (0, 0, 2853, 2007));
+        assert!(source.destination_matches_source(&source));
+        assert!(!source.destination_matches_source(&outer));
+    }
+
+    #[test]
+    fn ordinary_iphone_play_is_full_screen() {
+        let phone = geometry(
+            (750, 1334),
+            (750, 1334),
+            (375, 667),
+            SafeInsets::default(),
+        );
+        let landscape_output = geometry(
+            (1334, 750),
+            (1334, 750),
+            (667, 375),
+            SafeInsets::default(),
+        );
+        assert!(phone.is_usable_source());
+        assert_eq!(
+            DisplayGeometry::fit_rect(
+                phone.camera_aspect().unwrap(),
+                landscape_output.drawable_pixels
+            ),
+            Some((0, 0, 1334, 750))
+        );
+        // The helper's portrait drawable and the presented landscape output
+        // have the same pixels rotated, so this is a composition case, not a
+        // direct-publication case.
+        assert!(!phone.direct_destination_matches(phone.drawable_pixels, &phone));
+        assert!(!phone.direct_destination_matches(phone.drawable_pixels, &landscape_output));
+    }
+
+    #[test]
+    fn same_screen_rotation_keeps_the_locked_source_and_letterboxes() {
+        let source = inner_destination();
+        let portrait = geometry(
+            (2007, 2853),
+            (2007, 2853),
+            (669, 951),
+            SafeInsets::default(),
+        );
+        let aspect = source.camera_aspect().unwrap();
+        let (x, y, width, height) = DisplayGeometry::fit_rect(aspect, portrait.drawable_pixels).unwrap();
+        assert_eq!(x, 0);
+        assert!(y > 0);
+        assert_eq!(width, 2007);
+        assert!(height < 2853);
+        assert_eq!(source.drawable_pixels, (2853, 2007));
+        assert!(!source.destination_matches_source(&portrait));
+    }
+
+    #[test]
+    fn invalid_or_lagging_active_screen_never_replaces_the_source() {
+        let source = fixed_source();
+        assert!(source.is_usable_source());
+        let mut invalid = source;
+        invalid.scene_available = false;
+        assert!(!invalid.is_usable_source());
+        let mut zero = source;
+        zero.display_id = 0;
+        assert!(!zero.is_usable_source());
+        assert_eq!(source.drawable_pixels, (1398, 2034));
+        assert_eq!(source.camera_aspect(), Some(2034.0 / 1398.0));
+    }
+
+    #[test]
+    fn locked_fullscreen_storage_does_not_follow_the_output_screen() {
+        let source = fixed_source();
+        let inner = inner_destination();
+        assert_eq!(
+            source.locked_fullscreen_renderbuffer_pixels((466, 678), Some(&inner)),
+            Some((1398, 2034))
+        );
+        assert_eq!(
+            source.locked_fullscreen_renderbuffer_pixels((951, 669), Some(&inner)),
+            Some((1398, 2034))
+        );
+        assert_eq!(
+            source.locked_fullscreen_renderbuffer_pixels((320, 480), Some(&inner)),
+            None
+        );
     }
 
     #[test]

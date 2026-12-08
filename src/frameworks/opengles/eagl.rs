@@ -1435,6 +1435,21 @@ pub const CLASSES: ClassExports = objc_classes! {
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
         let original_game = env.bundle.bundle_identifier() == "com.ea.deadspace.bv"
             && env.bundle.bundle_version() == "1.3.34";
+        // The source canvas is locked at Play. A fold changes only the output
+        // screen, so a 1:1 IOSurface/GPU publication would stretch or crop the
+        // original frame. Use the normal host presenter, whose viewport is the
+        // centred aspect-fit rectangle, and keep the source untouched.
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        if crate::ios_display::destination_requires_composition() {
+            log_once!(
+                "[IOSDisplay] destination differs from the play source; using aspect-fit host presentation"
+            );
+            unsafe {
+                present_renderbuffer(env, renderbuffer, this);
+            }
+            finish_present_pacing(env, present_deadline);
+            return true;
+        }
         // The context's retained renderbuffer-to-CAEAGLLayer association above
         // establishes the source. The compositor records it only after a swap.
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]

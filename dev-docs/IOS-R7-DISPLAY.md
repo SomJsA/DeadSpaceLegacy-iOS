@@ -6,45 +6,51 @@
 
 ## 目标与边界
 
-- 默认自动跟随当前 `UIWindowScene` 的真实 drawable 像素；正常可玩状态下
-  3D 背景铺满物理可绘区，不引入应用黑边、拉伸或裁切。
+- 点 Play 时从有效 `UIWindowScene` / 实际当前输出取一次**源屏幕**，锁定
+  来宾 `UIScreen.bounds`、EAGL drawable 内部分辨率与相机 aspect。
+- 局内翻盖只改变输出屏：把锁定的源画面按源比例居中缩放到当前 drawable，
+  黑边填充；不重排来宾 UIKit、不改来宾分辨率/比例、不拉伸不裁切。
+- 冷启、退出再 Play 会重新取源屏幕；普通 iPhone、同屏方向变化仍走原有
+  UIKit/旋转路径，普通设备在源比例等于输出比例时保持全屏。
 - 宽于 3:2 时保持原垂直视野并增加左右；窄于 3:2 时保持原水平视野并增加上下。
   实现依据是原版相机把“显示横屏宽高比”交给 `m3g::Camera::SetPerspective`
   并在缓存变换里用 `m00=cot(fov/2)/aspect`、`m11=cot(fov/2)` 生成矩阵。
 - 安全区不缩 3D 背景；宿主文字/操作控件放在安全区内。来宾 UIKit 菜单仍按
-  同一帧的 viewport/旋转矩阵做 1:1 命中映射，不另造一套坐标。
-- 正常游戏呈现不启用 CPU 读回。drawable/画布暂时不一致时，直渲按明确原因
-  退让到 GPU 复制/合成路径，等尺寸重新匹配后自动重入。
+  同一帧的 viewport/旋转矩阵做命中映射，不另造一套坐标。
+- 正常游戏呈现不启用 CPU 读回。直渲/GPU 复制只在源与当前输出像素一致时
+  使用；不同则走宿主 aspect-fit 呈现，避免旧 framebuffer 被拉伸。
 - 不改来宾指令、不放开解释器/JIT。本候选没有新增实际转译，因此不写新的
   translation history；严格 AOT 只增加一个宿主侧 equivalent entry。
 
-## 真实几何来源
+## 源屏幕锁与输出屏
 
-新增 `src/ios_display_bridge.m` 与 `src/ios_display.rs`：
+`src/ios_display.rs` 明确分开两个状态：
 
-- `UIWindowScene`（含 iOS 26+ `effectiveGeometry.interfaceOrientation`）、
-  `window.bounds`、`window.safeAreaInsets`、`UIScreen.nativeBounds`、
-  `nativeScale`、`window.screen` 以及 `SDL_GL_GetDrawableSize` 的实际 drawable。
-- 方向/场景/窗口/安全区通知只递增 generation；每 200 ms 重新读取快照，
-  因此漏通知不会留下旧几何。启动时最多等 1.5 s 让 scene 首次布局完成。
-- `src/ios_display_policy.rs` 是纯 Rust 几何策略，可在 Windows 单测：
-  归一化肖像点、真实物理像素、相机横屏比、安全区比例、表面代际与
-  `presentation_matches`。
-- `src/ds_aspect_policy.rs` 是跨端连续 FOV 策略；3:2 为基准，宽只扩左右，
-  窄扩上下，无设备名/比例档位/折叠分类输入。
+- **source**：Play 时 `configure` 采样并锁定的 `DisplayGeometry`。`ui_screen`、
+  `--screen-size`、`--scale-hack`、全屏 EAGL storage 和 `camera_aspect` 都只
+  读 source；`refresh` 永远不写它。
+- **destination**：每 200 ms 采样的当前输出。只用于 `Window::viewport` 的
+  aspect-fit 矩形、直渲资格和触控命中；输出变化不会改来宾画布。
+
+`src/ios_display_policy.rs` 是纯 Rust 策略，可在 Windows 单测：源可用性
+（只认 scene/display/drawable，不看角度/机型）、源点/物理像素、相机横屏比、
+`fit_rect` 等比矩形、黑边判定、源/目标像素与 aspect 比较、锁定 storage。
+`src/ds_aspect_policy.rs` 仍是跨端连续 FOV 策略。
 
 启动时 `ios_host` 在来宾创建 EAGL 视图前调用 `configure_ios_display`：
 
-1. 通过真实窗口报告肖像点尺寸（`--screen-size`）；
-2. 用物理 panel 的整数 `nativeScale` 作为渲染倍率（`--scale-hack`）；
+1. 等有效 scene/drawable（最多 1.5 s），锁定源肖像点尺寸（`--screen-size`）；
+2. 用源的物理 panel 整数 `nativeScale` 作为渲染倍率（`--scale-hack`）；
 3. 保留原版 `UIScreen.scale`（设备档 contents scale），避免原版 atlas UV
    与 UI 布局因 2x→3x 变化而错位；
-4. 全屏 EAGL layer 的 `renderbufferStorage:fromDrawable:` 直接使用真实
-   drawable 像素，而不是 `320x480 * scale_hack`。
+4. 全屏 EAGL layer 的 `renderbufferStorage:fromDrawable:` 始终使用锁定源
+   drawable 像素，即使 pen 已翻到另一块屏，也不改来宾分辨率。
 
-`Window::screen_scale` 在 R7 路径保持设备档 scale；`Window::viewport` 在
-来宾逻辑比与真实 drawable 比相差小于 0.6% 时取整个 drawable，避免亚像素
-舍入产生单边黑条。触摸仍走同一 `viewport()`/`rotation_matrix()` 逆变换。
+`Window::viewport` 在 iOS R7 路径使用 `source.camera_aspect()` 对**当前
+SDL drawable** 做等比居中；`present_frame` 先清黑再画该矩形，因此矩形外
+就是黑边。触摸使用同一个 `viewport()`，落在矩形外时不再 clamp 成边缘，
+而是拒绝 Down/Move；Up 仍会释放已按下的手指。
+
 
 ## 相机 equivalent entry
 
@@ -72,38 +78,38 @@
 
 ## 直渲资格、代际与回退
 
-- `DirectAttachmentKey` 现在包含 context、drawable、framebuffer、color、
+- `DirectAttachmentKey` 包含 context、drawable、framebuffer、color、
   topology generation、尺寸、RGBA8 格式、采样数（单采样 resolve）以及
-  **宿主 surface generation**。尺寸/格式/采样/context/附件/折叠换屏任一变化
-  都不会复用旧 surface。
+  **宿主 destination generation**。尺寸/格式/采样/context/附件/翻盖任一变化
+  都不复用旧 surface。
 - 删除了 `ds_drawable_topology` 中 `dimensions == (960,1440) && scale_hack==3`
-  的诊断写死；stock-draw 计时只认真实 drawable。
-- 全屏 EAGL storage 直接按真实 drawable 分配；`ios_surface_present` 在
-  probe/begin 两处检查 `presentation_matches`。不匹配时打印
-  `[IOSDisplay] direct-refused reason=... expected=... actual=...`，保留
-  GPU 复制/合成路径，不打开 CPU 读回；`ios_display` 在 scene/drawable 代际
-  变化时清空 direct attachment/warm burst 并立即重臂。
+  的诊断写死；stock-draw 计时只认当前 destination。
+- 全屏 EAGL storage 始终按锁定源 drawable 分配。`ios_surface_present` 在
+  probe/begin 两处检查 `presentation_matches`；源与目标像素/aspect 不同时
+  打印 `[IOSDisplay] direct-refused reason=destination-mismatch ...`，并且
+  EAGL present 走宿主 aspect-fit 路径，不把旧源 texture 直接拉伸到新屏。
 - 正常 CPU 读回仍由 `TOUCHHLE_IOS_ALLOW_CPU_READBACK` 控制且默认关闭；
   `[IOSPerf] presentation stats` 的 `cpu_readback` 应为 0。
 
 ## Duo / 折叠生命周期
 
-几何变化按以下方式保守处理：
+1. Play 锁定源；翻盖只更新 destination，记录
+   `[IOSDisplay] output-change ...` 与 `destination-generation`；
+2. `Window::viewport` 立即按源 aspect 在新 drawable 上居中，黑边由
+   `present_frame` 的黑色清屏产生；触摸矩形同步更新，黑边上的 Down/Move
+   被拒绝；
+3. 直渲/GPU 复制在源与目标不一致时退让，宿主呈现继续；源画布与相机
+   aspect 永不因翻盖变化，所以不会裁切/拉伸/改分辨率；
+4. 折回时 destination 变回原尺寸；若与源一致，直渲可重新进入；
+5. 安全区只改变宿主文字/控件矩形，不改变 3D 相机比；
+6. 冷启/退出再 Play 才重新采样并锁定新源；同屏方向变化仍走原 UIKit 路径，
+   普通 iPhone 在源/目标 aspect 一致时全屏无黑边。
 
-1. 检测 scene / screen / drawable / window points 变化，递增 surface
-   generation，记录 `[IOSDisplay] geometry event=...` 与
-   `[IOSDisplay] surface-rebuild generation=...`；
-2. 清空直渲 attach/surface 缓存，允许下一帧在尺寸匹配时立即重入；
-3. 来宾尚未重建 EAGL storage 时，直渲以 `stale-guest-canvas` 退让，
-   GPU 复制路径继续显示；不强行重排来宾 UIKit，也不把系统不可绘区
-   伪装成程序黑边；
-4. 安全区只改变宿主文字/控件矩形，不改变 3D 相机比。
-
-外屏/内屏、半开/展开/折回需要真实 Device Hub 或真机证据。当前预检
-（`D:/DeadSpaceR6/report/r7-display-20261208/ios-duo-preflight/`）显示：
-Mac 为 Xcode 27.2 (27B52)，但已装 iOS 27.2 运行时没有 iPhone Duo 设备类型，
-Device Hub/Simulator GUI 缺失，剩余约 10.25 GiB，未下载专用运行时。因此
-本轮**不能**声称 Duo 姿态通过；代码只提供上述保守检测/回退/重入路径。
+Duo 外屏/内屏、半开/展开/折回需要真实 Device Hub 或真机证据。现有
+`COORDINATION-022` 已确认同一 PID 四态几何；`DUO-LIVE-FOLD-VERIFIED.json`
+记录 `3535eb4` 上游戏翻到内屏后原 ViewGLES 不会重建 storage（首 viewport
+仍 1398×2034，内屏出现裁切），因此本候选改为“源锁定 + 输出等比合成”，
+不再等待 guest 重建。
 
 ## 构建
 
@@ -151,10 +157,13 @@ dSYM/结果约 1–2 GiB。建议至少 12–16 GiB 可用空间，并把旧 `ap
 已做：
 
 - `rustc --test` 独立编译并运行 `ds_aspect_policy`、`ios_display_policy`、
-  `ds_camera_projection` 的 17 个纯策略测试（全部通过）。
-- 在临时 host 检查开关下，对 `ios_display`、`ds_camera_projection` 平台层、
-  EAGL 全屏 storage 分支和 `Window::viewport` 分支做 `cargo check`
-  （解释器与 AOT 两种 feature 组合，均通过；临时开关已移除）。
+  `ds_camera_projection` 的纯策略测试（全部通过）；新增覆盖：
+  内屏起→外屏/折回、外屏起→内屏/折回、普通 iPhone、同屏旋转、无效/滞后
+  活动屏、源锁定 storage 不跟随输出、direct 仅在源/目标像素+aspect 一致时
+  成立、黑边拒绝。
+- 在临时 host 检查开关下，对完整宿主 crate 做 `cargo check`
+  （解释器 feature，通过；临时 libxml/空文件/模块 shim 已全部撤销）。
+  严格 AOT/Objective-C 分支仍需 Mac。
 - 全套 iOS `cargo build` 仍需 Mac/Xcode；Windows 没有 iOS SDK，且本工作树
   的二进制构建需要 `fetch-public.py` 的 vendored C 依赖。
 
@@ -163,12 +172,15 @@ UIWindowScene 通知、AOT 主机链接、真机/模拟器画面、输入、性�
 
 ## 验收待办（Mac/协调会话）
 
-1. SE 3 真机：中文启动器→新档→左右横屏→暂停继续→冷启；记录实际
-   drawable、内部画布、方向、安全区、呈现路径、CPU 读回=0。
+1. SE 3 真机：中文启动器→新档→左右横屏→暂停继续→冷启；记录
+   `[IOSDisplay] source-locked`、`compose`、`output-change`、实际 drawable、
+   内部画布、方向、安全区、呈现路径、CPU 读回=0。
 2. 严格 AOT 与 GPU 路径单列；确认 `[DScamera] armed mode=strict-aot-host-thunk`
-   和 `[IOSDisplay] installed` 出现，且无 `direct-refused` 持续刷屏。
-3. 宽幅（16:9/21:9）与 4:3/方形对照：人物/准星/Logo 比例、边缘剔除、
-   菜单命中、教程/章节/任务/字幕换行与安全区。
-4. 若 Device Hub 补齐 Duo：外屏冷启、闭合→半开→展开→折回、内外屏各一次
-   触控与暂停恢复；每条姿态至少三张不同取景原帧，记录 drawable/安全区
-   变化、重建代数、回稳帧数与 `verify-frame-edges.py` 结果。
+   出现；翻盖后相机 `SetPerspective` 仍使用 Play aspect（不因内/外屏改变），
+   无持续 `direct-refused` 刷屏。
+3. 普通 iPhone/宽幅对照：源=输出 aspect 时全屏、无黑边；黑边区域触摸
+   Down/Move 不产生游戏输入，可见区域边缘触摸仍命中。
+4. Duo：外屏 Play→内屏→折回；内屏 Play→外屏→折回；每段记录源锁定值、
+   destination 尺寸、compose 矩形/黑边、直渲是否退让、恢复帧；取三张
+   不同取景原帧，确认原画面完整、无拉伸裁切。若没有内屏冷启/同 PID
+   证据，明确标为未验证。
