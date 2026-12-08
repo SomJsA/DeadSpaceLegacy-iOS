@@ -283,7 +283,7 @@ pub fn refresh(window: *mut sdl2_sys::SDL_Window) {
             changes.summary()
         );
         #[cfg(feature = "ios-perf-3x")]
-        crate::ios_surface_present::on_display_surface_changed(changes.summary());
+        crate::ios_surface_present::on_display_surface_changed(&changes.summary());
     }
 }
 
