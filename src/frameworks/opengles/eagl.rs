@@ -530,16 +530,53 @@ pub const CLASSES: ClassExports = objc_classes! {
                 (fallback_width, fallback_height)
             };
             let scale_hack = env.options.scale_hack.get();
+            let layer_points = (
+                width.round().max(0.0) as u32,
+                height.round().max(0.0) as u32,
+            );
 
-            let mut width = width.round() as u32 * scale_hack;
-            let mut height = height.round() as u32 * scale_hack;
+            let (mut width, mut height, display_fullscreen);
+            #[cfg(target_os = "ios")]
+            {
+                if let Some(target) =
+                    crate::ios_display::fullscreen_renderbuffer_pixels(layer_points)
+                {
+                    // The R7 candidate follows the real full-screen drawable
+                    // instead of a fixed 320x480 * scale product. The guest's
+                    // logical points/camera aspect already come from the same
+                    // panel, so this is a pixel-extent change only.
+                    log!(
+                        "[IOSDisplay] renderbuffer fullscreen layer={}x{} target={}x{} scale_hack={}",
+                        layer_points.0,
+                        layer_points.1,
+                        target.0,
+                        target.1,
+                        scale_hack
+                    );
+                    width = target.0.max(1);
+                    height = target.1.max(1);
+                    display_fullscreen = true;
+                } else {
+                    width = (layer_points.0 * scale_hack).max(1);
+                    height = (layer_points.1 * scale_hack).max(1);
+                    display_fullscreen = false;
+                }
+            }
+            #[cfg(not(target_os = "ios"))]
+            {
+                width = (layer_points.0 * scale_hack).max(1);
+                height = (layer_points.1 * scale_hack).max(1);
+                display_fullscreen = false;
+            }
 
             // If even the fallback produced a degenerate size, clamp to a
             // minimum 1x1 so the GL call below cannot receive a zero extent.
             width = width.max(1);
             height = height.max(1);
 
-            if std::env::var_os("TOUCHHLE_FORCE_LANDSCAPE_RENDERBUFFER").is_some() {
+            if !display_fullscreen
+                && std::env::var_os("TOUCHHLE_FORCE_LANDSCAPE_RENDERBUFFER").is_some()
+            {
                 let is_landscape = env
                     .window
                     .as_ref()

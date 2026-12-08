@@ -486,6 +486,27 @@ impl Dyld {
         self.aot_thunks.insert(address, (encode_a32_svc(service), HostThunk::Service(service)));
     }
 
+    /// Register a verified host replacement at a normal guest function entry.
+    /// The strict AOT dispatcher checks this table before entering a translated
+    /// page, so the replacement runs without editing guest bytes or artifacts.
+    #[cfg(feature = "cpu-aot-strict")]
+    pub(crate) fn note_aot_camera_replacement(&mut self, mem: &Mem, address: u32) {
+        let Some(instruction) = read_word(mem, address) else {
+            log!(
+                "[DScamera] AOT equivalent entry {address:#010x} is unreadable; not registered"
+            );
+            return;
+        };
+        if self.aot_thunks.contains_key(&address) {
+            log!(
+                "[DScamera] AOT equivalent entry {address:#010x} already has a thunk; keeping the existing one"
+            );
+            return;
+        }
+        self.aot_thunks
+            .insert(address, (instruction, HostThunk::CameraSetPerspective));
+    }
+
     #[cfg(feature = "cpu-aot-strict")]
     fn note_restored_aot_stub(&mut self, mem: &Mem, entry: u32, pointer: u32, entry_size: u32) {
         // These exact instructions were emitted by link_by_restoring_stub.

@@ -1555,6 +1555,8 @@ impl Environment {
         crate::frameworks::opengles::prime_es2_scoped_fog(&mut self);
         #[cfg(target_os = "ios")]
         crate::ds_shader_projection::prime(&mut self);
+        #[cfg(target_os = "ios")]
+        crate::ds_camera_projection::prime(&mut self);
         #[cfg(all(not(feature = "cpu-aot-strict"), any(target_os = "android", all(target_os = "ios", feature = "ios-perf-3x"))))]
         crate::ds_skin_math::prime(&mut self);
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x", not(feature = "cpu-aot-strict")))]
@@ -1854,6 +1856,7 @@ impl Environment {
         #[cfg(target_os = "ios")]
         if matches!(error, cpu::CpuError::Breakpoint)
             && (crate::ds_game_clock::handle_breakpoint(self)
+                || crate::ds_camera_projection::handle_breakpoint(self)
                 || crate::ds_shader_projection::handle_breakpoint(self)
                 || crate::ds_chapter_overlay::handle_breakpoint(self)
                 || crate::ds_objective_overlay::handle_breakpoint(self)) { return; }

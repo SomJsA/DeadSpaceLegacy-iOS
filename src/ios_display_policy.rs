@@ -1,0 +1,495 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+//! Pure geometry policy for the iOS host display.
+//!
+//! This module is intentionally free of UIKit/SDL/Objective-C so it can be
+//! unit-tested on Windows. `ios_display` feeds it a snapshot of the real
+//! `UIWindowScene`, window bounds, safe-area insets and drawable pixels.
+//!
+//! The host keeps the guest's **logical** coordinate system unchanged: the
+//! original app lays out its EAGL view from `UIScreen.bounds` in points and
+//! stores its camera aspect as the displayed landscape ratio. We therefore:
+//!
+//! * report the panel's real portrait point size through `UIScreen.bounds`;
+//! * force the EAGL renderbuffer to the real drawable's pixel extent when the
+//!   drawable is the full-screen layer;
+//! * present that frame through the existing rotation matrix, so the displayed
+//!   aspect equals the physical panel and no app-added bars are required;
+//! * keep the camera policy on the same continuous aspect (`landscape_aspect`).
+//!
+//! Safe-area insets do not shrink the 3D background. They are exported so
+//! interactive host overlays can stay inside the usable rectangle. Guest
+//! UIKit menus are mapped 1:1 by the existing viewport/touch transform.
+//!
+//! A fold, external-screen or scene swap may change the drawable while the
+//! guest has not yet recreated its EAGL storage. The policy reports that as a
+//! surface change; the present path then refuses direct publication with a
+//! concrete reason instead of presenting stale/extrapolated pixels. Once the
+//! guest's storage matches the new drawable again, the direct path re-enters.
+
+use crate::ds_aspect_policy::{aspect_class, landscape_aspect};
+
+/// Safe-area insets in logical points.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SafeInsets {
+    pub top: f32,
+    pub left: f32,
+    pub bottom: f32,
+    pub right: f32,
+}
+
+impl SafeInsets {
+    pub fn is_zero(self) -> bool {
+        self.top <= 0.0 && self.left <= 0.0 && self.bottom <= 0.0 && self.right <= 0.0
+    }
+
+    /// Clamp to a sane rectangle. A bogus inset must never make the usable
+    /// rectangle negative or steal more than 49% of an axis.
+    pub fn clamped(self, points: (u32, u32)) -> Self {
+        let (w, h) = (points.0.max(1) as f32, points.1.max(1) as f32);
+        let clamp = |value: f32, limit: f32| {
+            if value.is_finite() && value > 0.0 {
+                value.min(limit)
+            } else {
+                0.0
+            }
+        };
+        Self {
+            top: clamp(self.top, h * 0.49),
+            left: clamp(self.left, w * 0.49),
+            bottom: clamp(self.bottom, h * 0.49),
+            right: clamp(self.right, w * 0.49),
+        }
+    }
+}
+
+/// One sample of the real host display.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DisplayGeometry {
+    pub scene_available: bool,
+    /// `UIInterfaceOrientation`: 1 portrait, 2 upside down, 3 landscape left,
+    /// 4 landscape right. Kept numeric to avoid UIKit dependencies.
+    pub orientation: u32,
+    /// Monotonic notification/hash generation from the Objective-C bridge.
+    pub generation: u32,
+    /// Stable identity of the screen/window scene (hashed pointer).
+    pub display_id: u32,
+    /// `UIScreen.nativeBounds` in physical pixels.
+    pub panel_pixels: (u32, u32),
+    /// Actual EAGL/SDL drawable pixels for the current window.
+    pub drawable_pixels: (u32, u32),
+    /// `UIWindow.bounds` in logical points (current orientation).
+    pub window_points: (u32, u32),
+    pub native_scale: f32,
+    pub content_scale: f32,
+    pub safe_points: SafeInsets,
+}
+
+fn valid_extent(value: f32) -> Option<u32> {
+    if value.is_finite() && (1.0..(u32::MAX as f32)).contains(&value) {
+        Some(value.round() as u32)
+    } else {
+        None
+    }
+}
+
+impl DisplayGeometry {
+    /// Validate a raw snapshot. Returns `None` when even the drawable extent is
+    /// unusable; the caller must then keep the previous/legacy path.
+    pub fn new(
+        scene_available: bool,
+        orientation: u32,
+        generation: u32,
+        display_id: u32,
+        panel_pixels: (f32, f32),
+        drawable_pixels: (f32, f32),
+        window_points: (f32, f32),
+        native_scale: f32,
+        content_scale: f32,
+        safe_points: SafeInsets,
+    ) -> Option<Self> {
+        let drawable = (
+            valid_extent(drawable_pixels.0)?,
+            valid_extent(drawable_pixels.1)?,
+        );
+        let panel = (
+            valid_extent(panel_pixels.0).unwrap_or(drawable.0),
+            valid_extent(panel_pixels.1).unwrap_or(drawable.1),
+        );
+        let points = (
+            valid_extent(window_points.0).unwrap_or(drawable.0),
+            valid_extent(window_points.1).unwrap_or(drawable.1),
+        );
+        let native_scale = if native_scale.is_finite() && native_scale > 0.0 {
+            native_scale
+        } else {
+            1.0
+        };
+        let content_scale = if content_scale.is_finite() && content_scale > 0.0 {
+            content_scale
+        } else {
+            native_scale
+        };
+        Some(Self {
+            scene_available,
+            orientation: orientation.clamp(1, 4),
+            generation,
+            display_id,
+            panel_pixels: panel,
+            drawable_pixels: drawable,
+            window_points: points,
+            native_scale,
+            content_scale,
+            safe_points: safe_points.clamped(points),
+        })
+    }
+
+    /// Portrait point extent used for `UIScreen.bounds` / `--screen-size`.
+    ///
+    /// The window bounds are the authoritative UIKit layout extent. If they
+    /// are temporarily unavailable, derive points from the physical panel.
+    pub fn portrait_points(&self) -> (u32, u32) {
+        let mut points = self.window_points;
+        if points.0 == 0 || points.1 == 0 {
+            let scale = self.native_scale.max(1.0);
+            points = (
+                (self.panel_pixels.0 as f32 / scale).round().max(1.0) as u32,
+                (self.panel_pixels.1 as f32 / scale).round().max(1.0) as u32,
+            );
+        }
+        if points.0 <= points.1 {
+            points
+        } else {
+            (points.1, points.0)
+        }
+    }
+
+    /// The displayed landscape aspect the camera must use.
+    pub fn camera_aspect(&self) -> Option<f32> {
+        landscape_aspect(self.drawable_pixels.0, self.drawable_pixels.1)
+    }
+
+    pub fn camera_class(&self) -> &'static str {
+        self.camera_aspect().map(aspect_class).unwrap_or("invalid")
+    }
+
+    /// Normalised safe-area fractions in the drawable's point space. Host
+    /// text/control overlays use these; the 3D viewport deliberately ignores
+    /// them so the scene can reach the continuous physical edge.
+    pub fn safe_fractions(&self) -> SafeInsets {
+        let w = self.window_points.0.max(1) as f32;
+        let h = self.window_points.1.max(1) as f32;
+        let safe = self.safe_points.clamped(self.window_points);
+        SafeInsets {
+            top: safe.top / h,
+            left: safe.left / w,
+            bottom: safe.bottom / h,
+            right: safe.right / w,
+        }
+    }
+
+    /// Identity of everything that requires a new drawable/surface layout.
+    pub fn surface_key(&self) -> (u32, (u32, u32), (u32, u32), (u32, u32)) {
+        (
+            self.display_id,
+            self.panel_pixels,
+            self.drawable_pixels,
+            self.portrait_points(),
+        )
+    }
+
+    /// Whether a frame with these pixels can be published directly to the
+    /// current drawable without stretching or cropping. The ordering of the
+    /// axes is ignored because presentation rotates the guest frame.
+    pub fn presentation_matches(&self, dimensions: (u32, u32)) -> bool {
+        let a = (
+            dimensions.0.min(dimensions.1),
+            dimensions.0.max(dimensions.1),
+        );
+        let b = (
+            self.drawable_pixels.0.min(self.drawable_pixels.1),
+            self.drawable_pixels.0.max(self.drawable_pixels.1),
+        );
+        a == b
+    }
+
+    /// The renderbuffer extent to allocate for a full-screen EAGL layer.
+    ///
+    /// Returns `None` when the layer is not the full screen (the app may have
+    /// a deliberately smaller EAGL surface); the caller keeps the legacy
+    /// bounds-times-scale computation in that case.
+    pub fn fullscreen_renderbuffer_pixels(&self, layer_points: (u32, u32)) -> Option<(u32, u32)> {
+        let screen = self.portrait_points();
+        let layer = if layer_points.0 <= layer_points.1 {
+            layer_points
+        } else {
+            (layer_points.1, layer_points.0)
+        };
+        if layer != screen {
+            return None;
+        }
+        let (drawable_w, drawable_h) = self.drawable_pixels;
+        let (short, long) = if drawable_w <= drawable_h {
+            (drawable_w, drawable_h)
+        } else {
+            (drawable_h, drawable_w)
+        };
+        // Match the layer's own orientation so the guest's viewport keeps the
+        // same axes it laid out from `UIScreen.bounds`.
+        if layer_points.0 <= layer_points.1 {
+            Some((short, long))
+        } else {
+            Some((long, short))
+        }
+    }
+
+    /// Log-friendly one-line description.
+    pub fn summary(&self) -> String {
+        let aspect = self.camera_aspect().unwrap_or(0.0);
+        format!(
+            "scene={} display={:#x} orientation={} panel={}x{} drawable={}x{} points={}x{} safe={:.1},{:.1},{:.1},{:.1} scale={:.3}/{:.3} aspect={:.5} class={}",
+            u8::from(self.scene_available),
+            self.display_id,
+            self.orientation,
+            self.panel_pixels.0,
+            self.panel_pixels.1,
+            self.drawable_pixels.0,
+            self.drawable_pixels.1,
+            self.window_points.0,
+            self.window_points.1,
+            self.safe_points.left,
+            self.safe_points.top,
+            self.safe_points.right,
+            self.safe_points.bottom,
+            self.native_scale,
+            self.content_scale,
+            aspect,
+            self.camera_class(),
+        )
+    }
+}
+
+/// What changed between two samples. Used only for logging and conservative
+/// cache invalidation; it is not a device/fold classification.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DisplayChanges {
+    pub scene: bool,
+    pub screen: bool,
+    pub drawable: bool,
+    pub points: bool,
+    pub orientation: bool,
+    pub safe_area: bool,
+}
+
+impl DisplayChanges {
+    pub fn any(self) -> bool {
+        self.scene
+            || self.screen
+            || self.drawable
+            || self.points
+            || self.orientation
+            || self.safe_area
+    }
+
+    /// A change that invalidates drawable/surface identity.
+    pub fn surface(self) -> bool {
+        self.scene || self.screen || self.drawable || self.points
+    }
+
+    pub fn summary(self) -> String {
+        let mut parts = Vec::new();
+        for (set, name) in [
+            (self.scene, "scene"),
+            (self.screen, "screen"),
+            (self.drawable, "drawable"),
+            (self.points, "points"),
+            (self.orientation, "orientation"),
+            (self.safe_area, "safe-area"),
+        ] {
+            if set {
+                parts.push(name);
+            }
+        }
+        if parts.is_empty() {
+            "none".to_owned()
+        } else {
+            parts.join("+")
+        }
+    }
+}
+
+pub fn diff(previous: &DisplayGeometry, current: &DisplayGeometry) -> DisplayChanges {
+    DisplayChanges {
+        scene: previous.scene_available != current.scene_available
+            || previous.display_id != current.display_id,
+        screen: previous.panel_pixels != current.panel_pixels,
+        drawable: previous.drawable_pixels != current.drawable_pixels,
+        points: previous.portrait_points() != current.portrait_points(),
+        orientation: previous.orientation != current.orientation,
+        safe_area: previous.safe_points != current.safe_points,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn geometry(
+        panel: (u32, u32),
+        drawable: (u32, u32),
+        points: (u32, u32),
+        safe: SafeInsets,
+    ) -> DisplayGeometry {
+        DisplayGeometry::new(
+            true,
+            3,
+            1,
+            0x1234,
+            (panel.0 as f32, panel.1 as f32),
+            (drawable.0 as f32, drawable.1 as f32),
+            (points.0 as f32, points.1 as f32),
+            3.0,
+            3.0,
+            safe,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn iphone_portrait_drawable_becomes_fullscreen_landscape_aspect() {
+        let g = geometry(
+            (1179, 2556),
+            (1179, 2556),
+            (393, 852),
+            SafeInsets::default(),
+        );
+        assert_eq!(g.portrait_points(), (393, 852));
+        assert_eq!(g.camera_aspect(), Some(2556.0 / 1179.0));
+        assert_eq!(
+            g.fullscreen_renderbuffer_pixels((393, 852)),
+            Some((1179, 2556))
+        );
+        assert!(g.presentation_matches((1179, 2556)));
+        assert!(g.presentation_matches((2556, 1179)));
+        assert!(!g.presentation_matches((960, 1440)));
+    }
+
+    #[test]
+    fn ipad_4_3_is_narrow_and_keeps_its_own_pixel_extent() {
+        let g = geometry(
+            (2048, 2732),
+            (2048, 2732),
+            (1024, 1366),
+            SafeInsets::default(),
+        );
+        assert_eq!(g.camera_class(), "narrow");
+        assert_eq!(
+            g.fullscreen_renderbuffer_pixels((1024, 1366)),
+            Some((2048, 2732))
+        );
+    }
+
+    #[test]
+    fn smaller_guest_layer_keeps_legacy_bounds_path() {
+        let g = geometry(
+            (1179, 2556),
+            (1179, 2556),
+            (393, 852),
+            SafeInsets::default(),
+        );
+        assert_eq!(g.fullscreen_renderbuffer_pixels((320, 480)), None);
+    }
+
+    #[test]
+    fn safe_insets_are_clamped_and_do_not_change_camera_aspect() {
+        let g = geometry(
+            (1179, 2556),
+            (1179, 2556),
+            (393, 852),
+            SafeInsets {
+                top: 47.0,
+                left: 10.0,
+                bottom: 34.0,
+                right: 10.0,
+            },
+        );
+        let fractions = g.safe_fractions();
+        assert!(fractions.top > 0.0 && fractions.top < 0.1);
+        assert!(fractions.bottom > 0.0 && fractions.bottom < 0.1);
+        assert_eq!(g.camera_aspect(), Some(2556.0 / 1179.0));
+        let wild = SafeInsets {
+            top: 10000.0,
+            left: 10000.0,
+            bottom: 10000.0,
+            right: 10000.0,
+        };
+        let clamped = wild.clamped((393, 852));
+        assert!(clamped.top < 852.0 * 0.5);
+        assert!(clamped.left < 393.0 * 0.5);
+    }
+
+    #[test]
+    fn fold_screen_swap_is_a_surface_change_but_safe_area_is_not() {
+        let outer = geometry(
+            (1080, 2340),
+            (1080, 2340),
+            (360, 780),
+            SafeInsets::default(),
+        );
+        let mut inner = outer;
+        inner.safe_points = SafeInsets {
+            top: 0.0,
+            left: 30.0,
+            bottom: 20.0,
+            right: 30.0,
+        };
+        let safe_only = diff(&outer, &inner);
+        assert!(safe_only.safe_area);
+        assert!(!safe_only.surface());
+
+        let unfolded = geometry(
+            (1768, 2208),
+            (1768, 2208),
+            (884, 1104),
+            SafeInsets::default(),
+        );
+        let swap = diff(&outer, &unfolded);
+        assert!(swap.screen && swap.drawable && swap.points);
+        assert!(swap.surface());
+    }
+
+    #[test]
+    fn portrait_point_derivation_handles_landscape_window_bounds() {
+        let g = geometry(
+            (2556, 1179),
+            (1179, 2556),
+            (852, 393),
+            SafeInsets::default(),
+        );
+        assert_eq!(g.portrait_points(), (393, 852));
+        assert_eq!(
+            g.fullscreen_renderbuffer_pixels((852, 393)),
+            Some((2556, 1179))
+        );
+    }
+
+    #[test]
+    fn invalid_drawable_is_rejected() {
+        assert!(DisplayGeometry::new(
+            true,
+            3,
+            1,
+            1,
+            (0.0, 0.0),
+            (0.0, 0.0),
+            (0.0, 0.0),
+            0.0,
+            0.0,
+            SafeInsets::default(),
+        )
+        .is_none());
+    }
+}

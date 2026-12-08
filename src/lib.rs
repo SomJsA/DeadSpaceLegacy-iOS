@@ -31,6 +31,9 @@ mod audio;
 mod bundle;
 mod cpu;
 mod debug;
+mod ds_aspect_policy;
+mod ds_camera_projection;
+mod ios_display_policy;
 mod ds_savestate;
 mod ds_texid;
 mod ds_texture_mips;
@@ -85,6 +88,10 @@ mod options;
 mod paths;
 mod stack;
 mod window;
+#[cfg(target_os = "ios")]
+mod ios_display;
+#[cfg(target_os = "ios")]
+pub use ios_display::configure as configure_ios_display;
 #[cfg(target_os = "ios")]
 mod ios_sdl;
 #[cfg(target_os = "ios")]

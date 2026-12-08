@@ -15,6 +15,20 @@ const COLOR_ATTACHMENT0: u32 = 0x8ce0;
 const CLEAR_BUFFER_BITS: u32 = 0x4000 | 0x0100 | 0x0400; // color, depth, stencil
 const QUERY_LIMIT: usize = 32;
 
+/// The verified original game path resolves to a single-sample RGBA8 drawable.
+/// These are part of the direct-attachment cache identity so a future sampled
+/// or format-changed attachment cannot reuse a surface from this one.
+pub(crate) const DRAWABLE_COLOR_FORMAT_RGBA8: u32 = 0x8058;
+pub(crate) const DRAWABLE_SAMPLES_RESOLVED: u32 = 1;
+
+pub(crate) fn drawable_color_format() -> u32 {
+    DRAWABLE_COLOR_FORMAT_RGBA8
+}
+
+pub(crate) fn drawable_samples() -> u32 {
+    DRAWABLE_SAMPLES_RESOLVED
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum FirstColorOp {
     None,
@@ -277,8 +291,7 @@ mod ios {
             state.dimensions = i32::try_from(dimensions.0).ok()
                 .zip(i32::try_from(dimensions.1).ok())
                 .filter(|&(width, height)| width > 0 && height > 0);
-            state.stock_draw_timing = dimensions == (960, 1440)
-                && env.options.scale_hack.get() == 3
+            state.stock_draw_timing = crate::ios_display::stock_draw_timing_matches(dimensions)
                 && env.options.force_composition
                 && !env.options.fast_present;
             log!(
@@ -501,6 +514,9 @@ mod ios {
                     color: state.drawable_rb,
                     generation: state.generation,
                     dimensions,
+                    color_format: drawable_color_format(),
+                    samples: drawable_samples(),
+                    surface_generation: crate::ios_display::surface_generation(),
                 };
                 let previous_present =
                     crate::window::DS_FRAME_COUNTER.load(std::sync::atomic::Ordering::Relaxed);

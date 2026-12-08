@@ -1,0 +1,170 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. */
+/*
+ * Real UIWindowScene / drawable / safe-area snapshot for the iOS host.
+ *
+ * The Rust side samples this at startup and then at a low rate. Notification
+ * callbacks only bump a generation; the snapshot values remain authoritative,
+ * so a missed notification cannot leave stale geometry installed.
+ */
+#import <UIKit/UIKit.h>
+#import <TargetConditionals.h>
+#include "SDL.h"
+#include "SDL_syswm.h"
+#include <math.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <string.h>
+
+typedef struct {
+    uint32_t version;
+    uint32_t scene_available;
+    uint32_t orientation;
+    uint32_t generation;
+    uint32_t display_id;
+    uint32_t panel_width;
+    uint32_t panel_height;
+    uint32_t drawable_width;
+    uint32_t drawable_height;
+    uint32_t point_width;
+    uint32_t point_height;
+    float native_scale;
+    float content_scale;
+    float safe_top;
+    float safe_left;
+    float safe_bottom;
+    float safe_right;
+} TouchHLEDisplaySnapshot;
+
+static _Atomic uint32_t touchhleDisplayGeneration = 1;
+
+void touchhle_ios_display_note_change(void) {
+    atomic_fetch_add_explicit(&touchhleDisplayGeneration, 1, memory_order_relaxed);
+}
+
+uint32_t touchhle_ios_display_generation(void) {
+    return atomic_load_explicit(&touchhleDisplayGeneration, memory_order_relaxed);
+}
+
+static void touchhleDisplayNotification(NSNotification *notification) {
+    (void)notification;
+    touchhle_ios_display_note_change();
+}
+
+__attribute__((constructor)) static void touchhleInstallDisplayObservers(void) {
+    NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+    NSArray<NSNotificationName> *names = @[
+        UIDeviceOrientationDidChangeNotification,
+        UIApplicationDidChangeStatusBarOrientationNotification,
+        UIApplicationDidBecomeActiveNotification,
+        UIApplicationWillEnterForegroundNotification,
+        UIApplicationDidEnterBackgroundNotification,
+        UIWindowDidBecomeKeyNotification,
+        UIWindowDidBecomeVisibleNotification,
+        UISceneDidActivateNotification,
+        UISceneWillDeactivateNotification,
+        UISceneWillConnectNotification,
+        UISceneDidDisconnectNotification,
+        UISceneDidEnterBackgroundNotification,
+        UISceneWillEnterForegroundNotification,
+    ];
+    for (NSNotificationName name in names) {
+        [center addObserverForName:name
+                            object:nil
+                             queue:nil
+                        usingBlock:^(NSNotification *notification) {
+                            touchhleDisplayNotification(notification);
+                        }];
+    }
+}
+
+static uint32_t touchhleHashPointer(const void *pointer) {
+    uintptr_t value = (uintptr_t)pointer;
+    uint32_t hash = 2166136261u;
+    for (unsigned int i = 0; i < sizeof(value); i++) {
+        hash ^= (uint32_t)((value >> (i * 8)) & 0xffu);
+        hash *= 16777619u;
+    }
+    return hash;
+}
+
+static UIWindow *touchhleResolveWindow(SDL_Window *sdl_window) {
+    if (sdl_window) {
+        SDL_SysWMinfo info;
+        SDL_VERSION(&info.version);
+        if (SDL_GetWindowWMInfo(sdl_window, &info) && info.subsystem == SDL_SYSWM_UIKIT) {
+            UIWindow *window = info.info.uikit.window;
+            if (window) return window;
+        }
+    }
+    UIApplication *application = UIApplication.sharedApplication;
+    for (UIWindow *window in application.windows) {
+        if (window.isKeyWindow) return window;
+    }
+    for (UIWindow *window in application.windows) {
+        return window;
+    }
+    return nil;
+}
+
+static UIInterfaceOrientation touchhleResolveOrientation(UIWindow *window) {
+    UIWindowScene *scene = window.windowScene;
+    if (scene) {
+#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 260000
+        if (@available(iOS 26.0, *)) {
+            return scene.effectiveGeometry.interfaceOrientation;
+        }
+#endif
+        return scene.interfaceOrientation;
+    }
+    return UIApplication.sharedApplication.statusBarOrientation;
+}
+
+int touchhle_ios_display_snapshot(SDL_Window *sdl_window, TouchHLEDisplaySnapshot *out) {
+    if (!out) return -1;
+    memset(out, 0, sizeof(*out));
+    out->version = 1;
+    out->generation = touchhle_ios_display_generation();
+
+    @autoreleasepool {
+        UIWindow *window = touchhleResolveWindow(sdl_window);
+        UIWindowScene *scene = window.windowScene;
+        UIScreen *screen = window.screen ?: UIScreen.mainScreen;
+        if (!screen) return -1;
+
+        CGRect native = screen.nativeBounds;
+        CGRect bounds = window ? window.bounds : screen.bounds;
+        UIEdgeInsets safe = window ? window.safeAreaInsets : UIEdgeInsetsZero;
+        CGFloat native_scale = screen.nativeScale > 0.0 ? screen.nativeScale : 1.0;
+        CGFloat content_scale = window && window.contentScaleFactor > 0.0
+            ? window.contentScaleFactor
+            : native_scale;
+
+        int drawable_width = 0;
+        int drawable_height = 0;
+        if (sdl_window) {
+            SDL_GL_GetDrawableSize(sdl_window, &drawable_width, &drawable_height);
+        }
+        if (drawable_width <= 0 || drawable_height <= 0) {
+            drawable_width = (int)llround(bounds.size.width * native_scale);
+            drawable_height = (int)llround(bounds.size.height * native_scale);
+        }
+        if (drawable_width <= 0 || drawable_height <= 0) return -1;
+
+        out->scene_available = scene != nil ? 1u : 0u;
+        out->orientation = (uint32_t)touchhleResolveOrientation(window);
+        out->display_id = touchhleHashPointer(screen) ^ touchhleHashPointer(scene);
+        out->panel_width = (uint32_t)llround(fabs(native.size.width));
+        out->panel_height = (uint32_t)llround(fabs(native.size.height));
+        out->drawable_width = (uint32_t)drawable_width;
+        out->drawable_height = (uint32_t)drawable_height;
+        out->point_width = (uint32_t)llround(fabs(bounds.size.width));
+        out->point_height = (uint32_t)llround(fabs(bounds.size.height));
+        out->native_scale = (float)native_scale;
+        out->content_scale = (float)content_scale;
+        out->safe_top = (float)safe.top;
+        out->safe_left = (float)safe.left;
+        out->safe_bottom = (float)safe.bottom;
+        out->safe_right = (float)safe.right;
+    }
+    return 0;
+}

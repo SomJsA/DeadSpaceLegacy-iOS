@@ -87,6 +87,11 @@ pub(crate) enum HostThunk {
     LoadPcFromIp,
     LoadPcFrom(u32),
     Corrupt(Option<u32>),
+    /// Strict-AOT equivalent entry for the verified original
+    /// `m3g::Camera::SetPerspective`. Registered only by `ds_camera_projection`
+    /// after the full ten-instruction fingerprint matches; no guest byte or
+    /// translated artifact is modified.
+    CameraSetPerspective,
 }
 
 fn linked_abi_version() -> u32 {
@@ -714,7 +719,7 @@ fn instruction_word(mem: &Mem, address: u32, thumb: bool) -> Option<u32> {
 
 fn run_host_thunk(
     frame: &mut Frame,
-    mem: &Mem,
+    mem: &mut Mem,
     pc: u32,
     thumb: bool,
     thunk: HostThunk,
@@ -769,6 +774,19 @@ fn run_host_thunk(
             };
             branch(frame, target);
             frame.ticks_left -= 1;
+        }
+        HostThunk::CameraSetPerspective => {
+            frame.ticks_left -= 1;
+            if !crate::ds_camera_projection::aot_set_perspective(&mut frame.regs, mem) {
+                return fault(
+                    pc,
+                    thumb,
+                    instruction_word(mem, pc, thumb),
+                    "camera equivalent entry failed",
+                );
+            }
+            let target = frame.regs[Cpu::LR];
+            branch(frame, target);
         }
         HostThunk::Corrupt(encoding) => {
             return fault(pc, thumb, encoding, "registered linker thunk differs");

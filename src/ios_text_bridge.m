@@ -136,6 +136,13 @@ extern UIWindow *touchhle_ios_window(SDL_Window *window);
     CGRect viewport = CGRectMake(b.origin.x + v.origin.x * b.size.width,
                                  b.origin.y + v.origin.y * b.size.height,
                                  v.size.width * b.size.width, v.size.height * b.size.height);
+    // The 3D background reaches the continuous physical edge, but host text
+    // and other interactive overlays stay inside the system safe area. If the
+    // intersection is empty (for example an unusual rotated coordinate space),
+    // keep the original viewport rather than hiding the overlay.
+    CGRect safeBounds = UIEdgeInsetsInsetRect(b, self.safeAreaInsets);
+    CGRect safeViewport = CGRectIntersection(viewport, safeBounds);
+    if (!CGRectIsEmpty(safeViewport)) viewport = safeViewport;
     CGFloat scale = viewport.size.height / self.referenceHeight;
     for (TouchHLETextCard *card in @[self.subtitle, self.objective, self.chapter]) {
         if (!card.hidden) [card placeInViewport:viewport scale:scale];

@@ -1526,6 +1526,8 @@ impl Window {
             log!("Warning: poll_for_events called off main stack, skipping");
             return;
         }
+        #[cfg(target_os = "ios")]
+        crate::ios_display::refresh_window(&self.window);
         if self.backgrounded && self.event_queue.is_empty() && self.high_priority_event.is_none() {
             self.wait_until_foreground();
             return;
@@ -4244,6 +4246,14 @@ impl Window {
                 }
             }
         }
+        #[cfg(target_os = "ios")]
+        if crate::ios_display::active() {
+            // The arbitrary-aspect experiment keeps the emulated device's
+            // contents scale: the original app derives atlas sub-rect UVs from
+            // UIScreen.scale, while the real renderbuffer extent is forced
+            // separately from the drawable.
+            return self.device_family.scale_factor();
+        }
         if self.host_screen_size.is_some() {
             1.0
         } else {
@@ -4297,6 +4307,13 @@ impl Window {
 
         let app_aspect = app_width as f32 / app_height as f32;
         let screen_aspect = screen_width as f32 / screen_height as f32;
+        #[cfg(target_os = "ios")]
+        if crate::ios_display::active() && (app_aspect - screen_aspect).abs() < 0.006 {
+            // The guest logical extent and the real drawable are derived from
+            // the same panel; a sub-pixel rounding difference must not create
+            // an app-added letterbox bar on one edge.
+            return (0, 0, screen_width, screen_height);
+        }
         let (scaled_width, scaled_height) = if app_aspect < screen_aspect {
             (
                 (screen_height as f32 * app_aspect).round() as u32,

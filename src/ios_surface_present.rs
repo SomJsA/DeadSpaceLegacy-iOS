@@ -224,6 +224,9 @@ impl LiveDirectFrame {
             color: self.color,
             generation: self.generation,
             dimensions: self.dimensions,
+            color_format: crate::ds_drawable_topology::drawable_color_format(),
+            samples: crate::ds_drawable_topology::drawable_samples(),
+            surface_generation: crate::ios_display::surface_generation(),
         }
     }
 }
@@ -351,6 +354,12 @@ pub(crate) struct DirectAttachmentKey {
     pub(crate) color: u32,
     pub(crate) generation: u64,
     pub(crate) dimensions: (i32, i32),
+    /// Drawable color format and sample count, so a sampled/format change can
+    /// never reuse an attachment surface from the previous layout.
+    pub(crate) color_format: u32,
+    pub(crate) samples: u32,
+    /// Host drawable/fold/scene epoch. Safe-area-only changes do not bump it.
+    pub(crate) surface_generation: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -454,7 +463,10 @@ mod warm_burst_tests {
         framebuffer: 3,
         color: 3,
         generation: 9,
-        dimensions: (960, 1440),
+        dimensions: (1170, 2532),
+        color_format: crate::ds_drawable_topology::DRAWABLE_COLOR_FORMAT_RGBA8,
+        samples: crate::ds_drawable_topology::DRAWABLE_SAMPLES_RESOLVED,
+        surface_generation: 1,
     };
 
     #[test]
@@ -476,8 +488,11 @@ mod warm_burst_tests {
         assert_eq!(take_warmed_attachment(&cached, KEY), Some(3));
         for key in [
             DirectAttachmentKey { drawable: 4, ..KEY },
-            DirectAttachmentKey { dimensions: (960, 1707), ..KEY },
-            DirectAttachmentKey { dimensions: (1440, 960), ..KEY },
+            DirectAttachmentKey { dimensions: (1170, 2556), ..KEY },
+            DirectAttachmentKey { dimensions: (2532, 1170), ..KEY },
+            DirectAttachmentKey { color_format: 0x8056, ..KEY },
+            DirectAttachmentKey { samples: 4, ..KEY },
+            DirectAttachmentKey { surface_generation: 2, ..KEY },
         ] {
             cached.replace(Some((KEY, 3)));
             assert_eq!(take_warmed_attachment(&cached, key), None);
@@ -686,6 +701,26 @@ pub(crate) fn direct_drawable_changed() {
     if DRAW_PROBE.load(Ordering::Relaxed) == NO_DRAW_PROBE {
         discard_warmed_direct_attachment(None);
         rearm_normal_direct(0);
+    }
+}
+
+/// The real scene/drawable/fold changed. Drop every attachment/surface keyed
+/// to the old layout and allow the next matching guest frame to re-enter the
+/// direct path without waiting for the ordinary retry interval.
+pub(crate) fn on_display_surface_changed(reason: &str) {
+    log!(
+        "[IOSPerf] display surface change reason={reason}; invalidating direct-present caches"
+    );
+    if DRAW_PROBE.load(Ordering::Relaxed) == NO_DRAW_PROBE {
+        discard_warmed_direct_attachment(None);
+        rearm_normal_direct(0);
+        // `rearm_normal_direct` only touches these for the ordinary direct
+        // mode; a live-after-present run must also be allowed to re-enter as
+        // soon as the new drawable extent matches.
+        DIRECT_REARM_AFTER.store(0, Ordering::Relaxed);
+        ATTACHMENT_PROBED.store(false, Ordering::Relaxed);
+        DIRECT_FRAME_ATTEMPTED.store(false, Ordering::Relaxed);
+        VERIFIED_DIRECT_ATTACHMENT.with(|verified| verified.set(None));
     }
 }
 
@@ -1023,6 +1058,18 @@ pub(crate) fn probe_direct_attachment(
         let DirectAttachmentKey {
             framebuffer, color, generation, dimensions: (width, height), ..
         } = key;
+        if !crate::ios_display::presentation_matches((width.max(0) as u32, height.max(0) as u32)) {
+            crate::ios_display::note_direct_refusal(
+                "drawable-layout",
+                crate::ios_display::drawable_pixels().unwrap_or((0, 0)),
+                (width.max(0) as u32, height.max(0) as u32),
+            );
+            // The guest may still allocate matching storage later (fold or
+            // scene relayout). Allow a bounded retry instead of latching the
+            // probe off for the rest of the process.
+            rearm_normal_direct(previous_present.saturating_add(120));
+            return;
+        }
         let (proof, surface) = inspect_attachment(key, reuse_direct_attachment_probe_surface());
         if attachment_restored(&proof) {
             VERIFIED_DIRECT_ATTACHMENT.with(|verified| verified.set(Some(key)));
@@ -1069,6 +1116,7 @@ fn accept_live_frame(
         color,
         generation,
         dimensions,
+        ..
     } = key;
     static DEFER_UNFORCED: OnceLock<bool> = OnceLock::new();
     let accepted_at = Instant::now();
@@ -1138,6 +1186,15 @@ pub(crate) fn begin_live_direct_frame(
         return false;
     }
     let DirectAttachmentKey { framebuffer, color, generation, dimensions: (width, height), .. } = key;
+    if !crate::ios_display::presentation_matches((width.max(0) as u32, height.max(0) as u32)) {
+        crate::ios_display::note_direct_refusal(
+            "stale-guest-canvas",
+            crate::ios_display::drawable_pixels().unwrap_or((0, 0)),
+            (width.max(0) as u32, height.max(0) as u32),
+        );
+        rearm_normal_direct(previous_present.saturating_add(30));
+        return false;
+    }
     let reuse_probe_surface = reuse_direct_attachment_probe_surface();
     let verified = VERIFIED_DIRECT_ATTACHMENT.with(Cell::get);
     if verified != Some(key) {

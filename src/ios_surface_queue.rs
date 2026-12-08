@@ -169,16 +169,16 @@ mod tests {
     fn new_generation_drains_pending_before_releasing_storage() {
         let events = Rc::new(RefCell::new(Vec::new()));
         let mut q = SurfaceQueue::default();
-        q.prepare((1, 960, 1440));
+        q.prepare((1, 1170, 2532));
         q.submit(
             Resource("fence", events.clone()),
             Resource("pixels", events.clone()),
             Instant::now(),
         );
-        assert!(!q.prepare((1, 1440, 960)));
+        assert!(!q.prepare((1, 2532, 1170)));
         assert_eq!(&*events.borrow(), &["fence", "pixels"]);
         assert!(!q.is_pending());
-        assert!(q.prepare((1, 1440, 960)));
+        assert!(q.prepare((1, 2532, 1170)));
     }
 
     #[test]

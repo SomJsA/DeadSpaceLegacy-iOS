@@ -159,6 +159,10 @@ unsafe extern "C" fn run_core(_: i32, _: *mut *mut c_char) -> i32 {
         };
         #[cfg(feature = "ios-perf-3x")]
         touchHLE::start_ios_execution_capture_window();
+        // Install the real UIWindowScene/drawable geometry before the guest
+        // creates its EAGL view. This appends --screen-size and the physical
+        // scale after the diagnostic performance defaults above.
+        touchHLE::configure_ios_display(&mut args);
         touchHLE::main(args.into_iter())
     }));
     let code = match outcome {
