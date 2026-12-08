@@ -119,15 +119,22 @@ impl DisplayGeometry {
             valid_extent(panel_pixels.0).unwrap_or(drawable.0),
             valid_extent(panel_pixels.1).unwrap_or(drawable.1),
         );
-        let points = (
-            valid_extent(window_points.0).unwrap_or(drawable.0),
-            valid_extent(window_points.1).unwrap_or(drawable.1),
-        );
         let native_scale = if native_scale.is_finite() && native_scale > 0.0 {
             native_scale
         } else {
             1.0
         };
+        let panel_points = (
+            (panel.0 as f32 / native_scale).round().max(1.0) as u32,
+            (panel.1 as f32 / native_scale).round().max(1.0) as u32,
+        );
+        // A window that has not completed its first layout can report an empty
+        // bounds while the drawable is already valid. Never promote physical
+        // pixels to logical points in that case; derive points from the panel.
+        let points = (
+            valid_extent(window_points.0).unwrap_or(panel_points.0),
+            valid_extent(window_points.1).unwrap_or(panel_points.1),
+        );
         let content_scale = if content_scale.is_finite() && content_scale > 0.0 {
             content_scale
         } else {
@@ -474,6 +481,26 @@ mod tests {
             g.fullscreen_renderbuffer_pixels((852, 393)),
             Some((2556, 1179))
         );
+    }
+
+    #[test]
+    fn empty_window_bounds_fall_back_to_panel_points() {
+        let g = DisplayGeometry::new(
+            true,
+            3,
+            1,
+            1,
+            (1170.0, 2532.0),
+            (1170.0, 2532.0),
+            (0.0, 0.0),
+            3.0,
+            3.0,
+            SafeInsets::default(),
+        )
+        .unwrap();
+        assert_eq!(g.window_points, (390, 844));
+        assert_eq!(g.portrait_points(), (390, 844));
+        assert_eq!(g.fullscreen_renderbuffer_pixels((390, 844)), Some((1170, 2532)));
     }
 
     #[test]
