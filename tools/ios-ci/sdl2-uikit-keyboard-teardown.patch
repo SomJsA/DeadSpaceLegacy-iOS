@@ -1,0 +1,96 @@
+diff --git a/src/video/uikit/SDL_uikitviewcontroller.h b/src/video/uikit/SDL_uikitviewcontroller.h
+index 6fdcbec..146b774 100644
+--- a/src/video/uikit/SDL_uikitviewcontroller.h
++++ b/src/video/uikit/SDL_uikitviewcontroller.h
+@@ -43,6 +43,10 @@
+ 
+ - (instancetype)initWithSDLWindow:(SDL_Window *)_window;
+ 
++/* Break the controller -> SDL_Window link before UIKit can retain this
++ * controller past the SDL window's lifetime. */
++- (void)detachFromSDLWindow;
++
+ - (void)setAnimationCallback:(int)interval
+                     callback:(void (*)(void*))callback
+                callbackParam:(void*)callbackParam;
+diff --git a/src/video/uikit/SDL_uikitviewcontroller.m b/src/video/uikit/SDL_uikitviewcontroller.m
+index a6b157f..2a9072e 100644
+--- a/src/video/uikit/SDL_uikitviewcontroller.m
++++ b/src/video/uikit/SDL_uikitviewcontroller.m
+@@ -347,6 +347,27 @@ SDL_HideHomeIndicatorHintChanged(void *userdata, const char *name, const char *o
+     [center removeObserver:self name:UITextFieldTextDidChangeNotification object:nil];
+ }
+ 
++- (void)detachFromSDLWindow
++{
++#if SDL_IPHONE_KEYBOARD
++    /* UIKit can keep a view controller alive through a window transition
++     * after SDL has destroyed its window. Remove the keyboard observers and
++     * end editing while the controller is still valid; otherwise a keyboard
++     * notification calls updateKeyboard with a stale SDL_Window pointer. */
++    [self deinitKeyboard];
++    if (textField) {
++        [textField resignFirstResponder];
++        [textField removeFromSuperview];
++    }
++    keyboardVisible = NO;
++    keyboardHeight = 0;
++#endif
++    if (window) {
++        NSLog(@"[SDL] keyboard detached from destroyed window %p", (void *)window);
++    }
++    self.window = NULL;
++}
++
+ /* reveal onscreen virtual keyboard */
+ - (void)showKeyboard
+ {
+@@ -426,9 +447,21 @@ SDL_HideHomeIndicatorHintChanged(void *userdata, const char *name, const char *o
+ 
+ - (void)updateKeyboard
+ {
++    /* The keyboard can outlive the SDL window during a scene transition.
++     * Never dereference the SDL window or the view's window after the
++     * controller has been detached. */
++    if (window == NULL || self.view == nil) {
++        return;
++    }
++
++    UIWindow *viewWindow = self.view.window;
++    if (viewWindow == nil || viewWindow.screen == nil) {
++        return;
++    }
++
+     CGAffineTransform t = self.view.transform;
+     CGPoint offset = CGPointMake(0.0, 0.0);
+-    CGRect frame = UIKit_ComputeViewFrame(window, self.view.window.screen);
++    CGRect frame = UIKit_ComputeViewFrame(window, viewWindow.screen);
+ 
+     if (self.keyboardHeight) {
+         int rectbottom = self.textInputRect.y + self.textInputRect.h;
+diff --git a/src/video/uikit/SDL_uikitwindow.m b/src/video/uikit/SDL_uikitwindow.m
+index 2b86a81..f8827e5 100644
+--- a/src/video/uikit/SDL_uikitwindow.m
++++ b/src/video/uikit/SDL_uikitwindow.m
+@@ -385,6 +385,13 @@ UIKit_DestroyWindow(_THIS, SDL_Window * window)
+ 
+             [data.viewcontroller stopAnimation];
+ 
++            /* UIKit can retain a view controller through an appearance
++             * transition after this SDL window is destroyed. Detach its
++             * keyboard observers and SDL_Window pointer before releasing the
++             * window; otherwise a keyboard notification can call
++             * updateKeyboard with a stale window/screen pointer. */
++            [data.viewcontroller detachFromSDLWindow];
++
+             /* Detach all views from this window. We use a copy of the array
+              * because setSDLWindow will remove the object from the original
+              * array, which would be undesirable if we were iterating over it. */
+@@ -399,6 +406,7 @@ UIKit_DestroyWindow(_THIS, SDL_Window * window)
+              * SDL window. */
+             data.uiwindow.rootViewController = nil;
+             data.uiwindow.hidden = YES;
++            data.viewcontroller = nil;
+         }
+     }
+     window->driverdata = NULL;

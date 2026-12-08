@@ -38,13 +38,16 @@ def run(args, label, env=None, cwd=ROOT):
     return result
 
 def prepare_sdl_scenes():
-    patch = Path(__file__).with_name('sdl2-uikit-scenes.patch')
     apply = ['git', '-c', 'core.autocrlf=false', 'apply', '--directory=' + SDL_SOURCE]
-    if subprocess.run([*apply, '--reverse', '--check', str(patch)], cwd=ROOT,
-                      capture_output=True).returncode == 0:
-        return
-    subprocess.run([*apply, '--check', str(patch)], cwd=ROOT, check=True)
-    subprocess.run([*apply, str(patch)], cwd=ROOT, check=True)
+    # Apply in order so an already scenes-patched vendor tree only receives the
+    # newer keyboard-teardown fix. Each patch is idempotent.
+    for name in ('sdl2-uikit-scenes.patch', 'sdl2-uikit-keyboard-teardown.patch'):
+        patch = Path(__file__).with_name(name)
+        if subprocess.run([*apply, '--reverse', '--check', str(patch)], cwd=ROOT,
+                          capture_output=True).returncode == 0:
+            continue
+        subprocess.run([*apply, '--check', str(patch)], cwd=ROOT, check=True)
+        subprocess.run([*apply, str(patch)], cwd=ROOT, check=True)
 
 
 parser = argparse.ArgumentParser()

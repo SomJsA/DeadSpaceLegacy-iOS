@@ -119,6 +119,12 @@ Mac 协调会话使用独立 checkout，先取公共源码：
 python3 tools/ios-ci/fetch-public.py
 ```
 
+`tools/ios-ci/build.py` 会按顺序应用两个 SDL UIKit patch：
+`sdl2-uikit-scenes.patch`（scene/drawable 适配）和
+`sdl2-uikit-keyboard-teardown.patch`（Play 切换时旧 view controller 的键盘
+observer teardown）。第二个 patch 兼容已经被第一个 patch 打过的 vendor；
+根因、栈和验证见 `dev-docs/IOS-SDL-KEYBOARD-TEARDOWN.md`。
+
 严格 AOT（真机，需已有同一 guest/AOT 输入）：
 
 ```sh
