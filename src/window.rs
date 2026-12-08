@@ -1341,6 +1341,12 @@ impl Window {
             let (width, height) = rotate_fullscreen_size(device_orientation, screen_size);
             let mut builder = video_ctx.window(title, width, height);
             builder.fullscreen().opengl();
+            #[cfg(target_os = "ios")]
+            if crate::ios_display::active() {
+                // The R7 path needs the EAGL drawable's physical pixel extent,
+                // not the logical point extent, before the first storage call.
+                builder.allow_highdpi();
+            }
             #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
             if crate::ios_gameplay_swaps::native_trial_output() {
                 builder.allow_highdpi();
