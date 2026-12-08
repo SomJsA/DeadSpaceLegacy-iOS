@@ -3,12 +3,23 @@ use crate::gles::{gles2_raw as gl, GLES};
 use crate::mem::Mem;
 use std::ffi::c_void;
 
-/// The first UI-ingame atlas in original 1.3.34, not the separate splash or
-/// main-menu atlas. A draw must also sample exactly the logo's atlas region.
-const HUD_ATLAS_KEY: u32 = 0x72f0_93c6;
+// Original 1.3.34's HUD atlases contain the same sprite at different offsets.
 const BASE_QUAD_ASPECT: f32 = 280.0 / 89.0;
-const LOGO_U: [f32; 2] = [2.0 / 1024.0, 407.0 / 1024.0];
-const LOGO_V: [f32; 2] = [139.0 / 512.0, 247.0 / 512.0];
+type AtlasRegion = ([f32; 2], [f32; 2]);
+
+fn logo_atlas_region(key: u32) -> Option<AtlasRegion> {
+    match key {
+        0x72f0_93c6 => Some((
+            [2.0 / 1024.0, 407.0 / 1024.0],
+            [139.0 / 512.0, 247.0 / 512.0],
+        )),
+        0x15cc_1142 => Some((
+            [966.0 / 2048.0, 1776.0 / 2048.0],
+            [2.0 / 2048.0, 218.0 / 2048.0],
+        )),
+        _ => None,
+    }
+}
 
 /// RenderHUD flushes a single quad with these arguments. The version and
 /// exact texture-region checks in the caller and `begin` scope the change.
@@ -130,9 +141,7 @@ pub(super) unsafe fn begin(
     }
     let mut texture = 0;
     gles.GetIntegerv(gl::TEXTURE_BINDING_2D, &mut texture);
-    if crate::ds_texid::lookup(texture as u32)?.key != HUD_ATLAS_KEY {
-        return None;
-    }
+    let (expected_u, expected_v) = logo_atlas_region(crate::ds_texid::lookup(texture as u32)?.key)?;
     let mut program = 0;
     let mut elements = 0;
     gles.GetIntegerv(gl::CURRENT_PROGRAM, &mut program);
@@ -182,8 +191,9 @@ pub(super) unsafe fn begin(
         4,
         format_args!("UV span={u_span:?} {v_span:?}, scale={uv_scale}, bias={uv_bias:?}"),
     );
-    if !same_span(u_span, LOGO_U)
-        || !(same_span(v_span, LOGO_V) || same_span(v_span, [1.0 - LOGO_V[1], 1.0 - LOGO_V[0]]))
+    if !same_span(u_span, expected_u)
+        || !(same_span(v_span, expected_v)
+            || same_span(v_span, [1.0 - expected_v[1], 1.0 - expected_v[0]]))
     {
         return None;
     }
