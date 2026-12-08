@@ -15,6 +15,9 @@ use crate::objc::nil;
 use crate::Environment;
 use std::slice::from_raw_parts;
 
+#[cfg(target_os = "ios")]
+#[path = "ds_intro_logo.rs"]
+mod ds_intro_logo;
 #[path = "ds_input_region.rs"]
 mod ds_input_region;
 #[path = "ds_qte.rs"]
@@ -2938,6 +2941,11 @@ fn glDrawElements(
     }
     #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
     let scoped_fog = (count > 0).then(|| scoped_fog_context(env)).flatten();
+    #[cfg(target_os = "ios")]
+    let fit_intro_logo = crate::ios_display::active()
+        && ds_intro_logo::sprite_batch(env.cpu.regs()[crate::cpu::Cpu::LR], mode, count, type_)
+        && env.bundle.bundle_identifier() == "com.ea.deadspace.bv"
+        && env.bundle.bundle_version() == "1.3.34";
     with_ctx_and_mem(env, |gles, mem| unsafe {
         let disabled_arrays = guard_client_vertex_arrays(gles, mem);
         let fog_state_backup = clamp_fog_state_values(gles);
@@ -2962,6 +2970,12 @@ fn glDrawElements(
             indices,
             gles11::ELEMENT_ARRAY_BUFFER_BINDING,
         );
+        #[cfg(target_os = "ios")]
+        let intro_logo = if fit_intro_logo {
+            ds_intro_logo::begin(gles, mem, indices)
+        } else {
+            None
+        };
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
         if let Some(context) = station_probe {
             super::ds_es2_station_probe::draw(context, station_probe_frame(), "elements", mode);
@@ -2974,6 +2988,8 @@ fn glDrawElements(
         });
         #[cfg(not(all(target_os = "ios", feature = "cpu-aot-strict")))]
         gles.DrawElements(mode, count, type_, indices);
+        #[cfg(target_os = "ios")]
+        ds_intro_logo::end(gles, intro_logo);
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
         crate::ds_drawable_topology::draw(topology);
         restore_fog_state_values(gles, fog_state_backup);

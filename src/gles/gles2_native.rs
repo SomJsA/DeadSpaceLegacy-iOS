@@ -1427,6 +1427,9 @@ impl GLES for GLES2Native<'_> {
     unsafe fn GetAttribLocation(&mut self, program: GLuint, name: *const GLchar) -> GLint {
         gles2::GetAttribLocation(program, name)
     }
+    unsafe fn GetUniformfv(&mut self, program: GLuint, location: GLint, params: *mut GLfloat) {
+        gles2::GetUniformfv(program, location, params)
+    }
     unsafe fn GetUniformLocation(&mut self, program: GLuint, name: *const GLchar) -> GLint {
         gles2::GetUniformLocation(program, name)
     }
