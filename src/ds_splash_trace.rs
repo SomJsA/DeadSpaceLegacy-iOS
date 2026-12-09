@@ -203,6 +203,7 @@ pub(crate) struct State {
     cache_ready_logged: bool,
     cache_complete_logged: bool,
     callback_logged: bool,
+    worker_thread: Option<usize>,
 }
 
 fn word(env: &Environment, address: u32) -> Option<u32> {
@@ -270,6 +271,41 @@ fn state_name(state: u32) -> &'static str {
         4 => "done",
         _ => "other",
     }
+}
+
+struct WorkerView {
+    tid: usize,
+    active: bool,
+    blocked: String,
+    pc: u32,
+    lr: u32,
+    saved_context: bool,
+}
+
+/// Read the already-saved state of another worker. This never swaps
+/// `current_thread`, calls `swap_context`, or otherwise changes scheduling.
+fn worker_view(env: &Environment, tid: usize) -> Option<WorkerView> {
+    let thread = env.threads.get(tid)?;
+    let (pc, lr, saved_context) = if tid == env.current_thread {
+        let regs = env.cpu.regs();
+        (regs[Cpu::PC], regs[Cpu::LR], false)
+    } else if let Some(context) = thread.guest_context.as_ref() {
+        (
+            context.regs[Cpu::PC],
+            context.regs[Cpu::LR],
+            true,
+        )
+    } else {
+        (0, 0, false)
+    };
+    Some(WorkerView {
+        tid,
+        active: thread.active,
+        blocked: format!("{:?}", thread.blocked_by),
+        pc,
+        lr,
+        saved_context,
+    })
 }
 
 /// Replay an original register load without touching APSR. `regs` is the same
@@ -678,6 +714,19 @@ fn handle_cache_update(env: &mut Environment) {
 
     let now = Instant::now();
     let frame = frame();
+    let worker = env
+        .framework_state
+        .opengles
+        .ds_splash_trace
+        .worker_thread
+        .and_then(|tid| worker_view(env, tid));
+    let worker_desc = match worker {
+        Some(w) => format!(
+            "tid={} active={} saved={} pc={:#010x} lr={:#010x} block={}",
+            w.tid, w.active, w.saved_context, w.pc, w.lr, w.blocked
+        ),
+        None => "unset".to_string(),
+    };
     let trace = &mut env.framework_state.opengles.ds_splash_trace;
     trace.cache_hits += 1;
     let key = ((finished as u64) << 40) ^ (task as u64 >> 8);
@@ -685,12 +734,13 @@ fn handle_cache_update(env: &mut Environment) {
         return;
     }
     echo!(
-        "[DSsplash] kind=cache-update frame={} task={:#x} finished28={} progress={:.6} missing={:#04x} hits={} action=observe-replay-mov",
+        "[DSsplash] kind=cache-update frame={} task={:#x} finished28={} progress={:.6} missing={:#04x} worker={} hits={} action=observe-replay-mov",
         frame,
         task,
         finished,
         progress,
         missing,
+        worker_desc,
         trace.cache_hits
     );
 }
@@ -749,14 +799,17 @@ fn handle_cache_worker(env: &mut Environment) {
     );
 
     let frame = frame();
+    let thread = env.current_thread;
     let trace = &mut env.framework_state.opengles.ds_splash_trace;
     if trace.worker_hits != 0 {
         return;
     }
     trace.worker_hits += 1;
+    trace.worker_thread = Some(thread);
     echo!(
-        "[DSsplash] kind=cache-worker frame={} task={:#x} finished28={} missing={:#04x} action=observe-replay-add",
+        "[DSsplash] kind=cache-worker frame={} thread={} task={:#x} finished28={} missing={:#04x} action=observe-replay-add",
         frame,
+        thread,
         task,
         finished,
         missing
