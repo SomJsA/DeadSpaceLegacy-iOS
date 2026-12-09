@@ -443,6 +443,18 @@ fn rotate_fullscreen_size(orientation: DeviceOrientation, screen_size: (u32, u32
         }
     }
 }
+
+/// The single source-to-present rotation used by both EAGL output and the
+/// inverse touch-coordinate transform. Keeping this as a pure function makes
+/// the left/right axis complement testable without a live SDL window.
+fn rotation_matrix_for(orientation: DeviceOrientation) -> Matrix<2> {
+    match orientation {
+        DeviceOrientation::Portrait => Matrix::identity(),
+        DeviceOrientation::PortraitUpsideDown => Matrix::z_rotation(PI),
+        DeviceOrientation::LandscapeLeft => Matrix::z_rotation(-FRAC_PI_2),
+        DeviceOrientation::LandscapeRight => Matrix::z_rotation(FRAC_PI_2),
+    }
+}
 /// Tell SDL2 what orientation we want. Only useful on Android.
 fn set_sdl2_orientation(orientation: DeviceOrientation) {
     // Despite the name, this hint works on Android too.
@@ -4223,22 +4235,50 @@ impl Window {
         if crate::ios_display::active() {
             // R7 has already locked the guest drawable/FBO/aspect/camera to
             // the Play source. A runtime UIDevice/UIApplication orientation
-            // request must not churn the host's exclusive SDL display mode,
-            // nor update `device_orientation` (which would rotate
-            // `rotation_matrix` and can flip the guest view by 180 degrees).
-            // Keep guest-visible orientation, input and composition on the
-            // locked source orientation; log the request for diagnosis.
+            // request must never re-enter the host's exclusive SDL display
+            // mode. The one safe logical transition is the first original
+            // landscape request when the current logical direction is still
+            // portrait: the source is already landscape, so only the shared
+            // output/input rotation matrix changes. Do this once; subsequent
+            // requests (including the opposite landscape) are logged and
+            // ignored so they cannot flip the view by 180 degrees.
             let source = crate::ios_display::source_geometry();
             let destination = crate::ios_display::destination_geometry();
-            eprintln!(
-                "[IOSDisplay] runtime-rotate-locked requested={:?} current={:?} \
-                 source_orientation={:?} source={:?} destination={:?} action=keep-source-locked",
-                new_orientation,
+            let source_landscape = source
+                .as_ref()
+                .is_some_and(|geometry| matches!(geometry.orientation, 3 | 4));
+            let current_landscape = matches!(
                 self.device_orientation,
-                source.as_ref().map(|geometry| geometry.orientation),
-                source.as_ref().map(|geometry| geometry.summary()),
-                destination.as_ref().map(|geometry| geometry.summary()),
+                DeviceOrientation::LandscapeLeft | DeviceOrientation::LandscapeRight
             );
+            let requested_landscape = matches!(
+                new_orientation,
+                DeviceOrientation::LandscapeLeft | DeviceOrientation::LandscapeRight
+            );
+            if source_landscape && requested_landscape && !current_landscape {
+                eprintln!(
+                    "[IOSDisplay] runtime-rotate-accept requested={:?} current={:?} \
+                     source_orientation={:?} source={:?} destination={:?} \
+                     action=logical-only-no-host-mode",
+                    new_orientation,
+                    self.device_orientation,
+                    source.as_ref().map(|geometry| geometry.orientation),
+                    source.as_ref().map(|geometry| geometry.summary()),
+                    destination.as_ref().map(|geometry| geometry.summary()),
+                );
+                self.device_orientation = new_orientation;
+            } else {
+                eprintln!(
+                    "[IOSDisplay] runtime-rotate-locked requested={:?} current={:?} \
+                     source_orientation={:?} source={:?} destination={:?} \
+                     action=keep-source-locked",
+                    new_orientation,
+                    self.device_orientation,
+                    source.as_ref().map(|geometry| geometry.orientation),
+                    source.as_ref().map(|geometry| geometry.summary()),
+                    destination.as_ref().map(|geometry| geometry.summary()),
+                );
+            }
             return;
         }
         if new_orientation == self.device_orientation {
@@ -4458,12 +4498,7 @@ impl Window {
         } else {
             orientation
         };
-        match orientation {
-            DeviceOrientation::Portrait => Matrix::identity(),
-            DeviceOrientation::PortraitUpsideDown => Matrix::z_rotation(PI),
-            DeviceOrientation::LandscapeLeft => Matrix::z_rotation(-FRAC_PI_2),
-            DeviceOrientation::LandscapeRight => Matrix::z_rotation(FRAC_PI_2),
-        }
+        rotation_matrix_for(orientation)
     }
 
     pub fn is_screen_saver_enabled(&self) -> bool {
@@ -4506,6 +4541,57 @@ impl Window {
 
 pub fn open_url(env: &mut Environment, url: &str) -> Result<(), String> {
     env.on_parent_stack_in_coroutine(|_, _| sdl2::url::open_url(url).map_err(|e| e.to_string()))
+}
+
+#[cfg(test)]
+mod rotation_axis_tests {
+    use super::*;
+
+    fn assert_vector(actual: [f32; 2], expected: [f32; 2]) {
+        for (actual, expected) in actual.into_iter().zip(expected) {
+            assert!(
+                (actual - expected).abs() < 1e-5,
+                "expected {:?}, got {:?}",
+                expected,
+                actual
+            );
+        }
+    }
+
+    #[test]
+    fn portrait_axes_are_identity() {
+        let portrait = rotation_matrix_for(DeviceOrientation::Portrait);
+        assert_vector(portrait.transform([1.0, 0.0]), [1.0, 0.0]);
+        assert_vector(portrait.transform([0.0, 1.0]), [0.0, 1.0]);
+    }
+
+    #[test]
+    fn landscape_left_and_right_axes_are_opposites() {
+        let left = rotation_matrix_for(DeviceOrientation::LandscapeLeft);
+        let right = rotation_matrix_for(DeviceOrientation::LandscapeRight);
+
+        // +x turns to +y on the left landscape and to -y on the right.
+        assert_vector(left.transform([1.0, 0.0]), [0.0, 1.0]);
+        assert_vector(left.transform([0.0, 1.0]), [-1.0, 0.0]);
+        assert_vector(right.transform([1.0, 0.0]), [0.0, -1.0]);
+        assert_vector(right.transform([0.0, 1.0]), [1.0, 0.0]);
+
+        // The touch path uses the exact inverse of the present matrix.
+        let left_inverse = left.inverse().expect("left rotation is invertible");
+        let right_inverse = right.inverse().expect("right rotation is invertible");
+        let point = [0.37, -0.81];
+        assert_vector(left_inverse.transform(left.transform(point)), point);
+        assert_vector(right_inverse.transform(right.transform(point)), point);
+        assert_vector(left_inverse.transform([0.0, 1.0]), [1.0, 0.0]);
+        assert_vector(right_inverse.transform([0.0, -1.0]), [1.0, 0.0]);
+    }
+
+    #[test]
+    fn upside_down_is_half_turn_not_landscape() {
+        let upside_down = rotation_matrix_for(DeviceOrientation::PortraitUpsideDown);
+        assert_vector(upside_down.transform([1.0, 0.0]), [-1.0, 0.0]);
+        assert_vector(upside_down.transform([0.0, 1.0]), [0.0, -1.0]);
+    }
 }
 
 /// Show an SDL messagebox for an error (typically after a panic).

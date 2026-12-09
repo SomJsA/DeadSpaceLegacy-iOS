@@ -1,89 +1,96 @@
-# R7 iOS 运行期 guest 旋转与宿主 fullscreen 分离（父 9d2f329）
+# R7 iOS 运行期旋转 / 逻辑方向与宿主 SDL 分离
 
-工单 `MACIOS-DSH-20261209-005`。基于 9d2f329 的源码干净基线做窄修；
-不操作设备，设备由 Mac 固定 DSH 协调会话独占。
+父：`ee1a7549064431c3c0e28f50a69f5b3ad49ab7e0`。
+工单 `MACIOS-DSH-20261209-005`；设备由 Mac 固定 DSH 协调独占。
 
-## 3924 实测证据（不是 9d2f329 实测）
+## 证据
 
-- 路径：
-  `D:/DeadSpaceR6/report/r7-display-20261208/ios-r7/3924e9b-inner-launcher/mac-verify-005/fold-and-touch/`
-- 时间：`2026-12-09 11:38:38–11:38:49 +08:00`（Asia/Hong_Kong）。
-  - `host-log.txt:22614–22622`：`launcher-play-callback` →
-    `launcher-play-intent` → `play-intent accepted` → `attempting original guest`；
-    `source-locked scene=1 display=0x19c02709 orientation=3 panel=2007x2853
-    drawable=2853x2007 points=951x669`。
-  - `host-log.txt:22762–22764`：宿主 drawable 一度变成 `2007x2853`，但同一
-    scene orientation 仍为 `3`（destination 更新为 2007×1412+0+720）。
-  - `host-log.txt:23341–23356`：exact 栈
-    `src/window.rs:4245:18 Window::rotate_device →
-    set_fullscreen(FullscreenType::True).unwrap()`
-    `"Screen orientation does not match display mode size"`。panic 本身无时间戳，
-    紧邻的 NS 日志在 `11:38:49.387`。
-- 这是 **first guest start 已成功、source 已锁定后** 的间歇首停，不是 launcher
-  未启动；不能再说 3924 未实测。
-- 同 log 中的另一独立 PID53077 曾到 EA 原版开机帧，但画面方向未证；3924
-  首停是间歇的，仍不能说 3924 完全不工作。
-- `meta.txt`：PID=61875；`state-game.json`：hingeAngle=180、activeScreen=inner、
-  displayId=3、rotation=rot90、orientation=landscape、951×669 pt。
+`D:/DeadSpaceR6/report/r7-display-20261208/ios-r7/ee1a754-runtime-rotate-lock/mac-verify-005/fold-menu-touch/`
+exact `ee1a754`，PID **8426**，`2026-12-09 12:22:39–12:25 +08:00`：
 
-**上一包 9d2f329 的 HANDOFF 写“3924 未测”现已过时；本条为补丁时间戳与证据。**
-9d2f329 本身仍没有设备实测。
+- `host-log.txt:26201–26212`：Play → guest callback/起 EA 和耳机 →
+  `source-locked ... orientation=3 panel=2007x2853 drawable=2853x2007
+  points=951x669 camera=1.42152`。
+- `:26940`、`:27426`：`runtime-rotate-locked requested=LandscapeLeft
+  current=Portrait source_orientation=Some(3)`。旧 guard 把逻辑方向冻结在
+  Portrait，输出因此仍是 identity matrix。
+- `:27532`：first present；`:29026–29031`：真物理翻盖 outer
+  `destination=2034x1398 rect=1987x1398+23+0`，回内满幅 2853×2007。
+- 整个 Play/真翻盖/回内过程没有旧 `set_fullscreen(True)` panic。
+- 但 t20 EA 和 t120 耳机画面都相对系统状态栏侧转约 90°。对 t120 旋转
+  +90° 后文字/耳机图标正向，而系统状态栏反向——说明旋转的是 guest 输出，
+  不是宿主状态栏。
 
-## 运行期首错
+### 耳机页
 
-`rotate_device` 在 R7 source 已锁定后仍走：
+- t20 是 EA logo；t120（约 2 分钟后）仍是耳机提示页，期间无自动前进：
+  该页是等待用户操作的提示页，不是自动过场。
+- 当前目录没有对耳机页的 tap 记录，也没有“原宽候选同页可点”的证据；
+  不能断言已可点。旧 Portrait→identity 矩阵下，触点反变换与侧转画面不一致，
+  即使有 tap 也不能作为可点证据。
+- 修复后应让 Mac 用原宽页中心/原版坐标 tap 同一页；不需要新增宿主按钮，
+  也不要把该页误当成黑边。
+
+## 方向拆分
+
+- **锁定的 guest source**：drawable 2853×2007、panel 2007×2853、
+  aspect/camera 1.42152。`ios_display` 的 source/destination 语义不变；
+  翻盖只更新 destination。
+- **逻辑方向**：`Window.device_orientation` 决定唯一 `rotation_matrix()`，
+  EAGL present 和 `window.rs` 触点 inverse 都用它。它不应由 source 宽高或
+  90° 魔数直接改写，也不应反复切 SDL mode。
+- **首个原版横屏请求**：exact guest request 是 `LandscapeLeft`；source scene
+  orientation=3 只用于确认 **source 是横轴**。当 current 仍为 Portrait、
+  source 已是横轴时，接受**这一次**逻辑方向切换：
+  - 只更新 `device_orientation`；
+  - 不调 `set_sdl2_orientation`/`set_fullscreen`；
+  - 不改 source/FBO/aspect/camera；
+  - 不重建窗口；
+  - `rotation_matrix()`/触控 inverse 使用同一个枚举，因此输出和触点一致。
+- 一旦 current 已是 landscape，后续请求（包括相反方向）记录
+  `runtime-rotate-locked` 并忽略，避免 180 反复翻转。
+- 没有在 `ios_display.rs::configure` 里硬塞一个 source-derived 方向：source
+  orientation=3 对外屏/旧路径不能可靠区分 left/right 和初值；实际 first
+  original landscape request 才是原始 1.3.34 的权威方向，且在 first present
+  之前到达（本 log :26940 早于 :27532）。configure 仍只负责 source
+  尺寸/scale/aspect/camera。非 R7 路径不经过该 guard。
+
+## 唯一矩阵/纯测试
+
+`rotation_matrix_for(DeviceOrientation)` 是唯一纯映射：
+Portrait identity、UpsideDown π、LandscapeLeft -π/2、LandscapeRight +π/2。
+`Window::rotation_matrix()`（含 `screen_flipped` 后）调用它；
+`eagl::present_renderbuffer` 和 `window.rs:1615` 的 inverse 共用它。
+
+`window.rs` 内测试覆盖：
+
+- Portrait 轴 identity；
+- LandscapeLeft 与 LandscapeRight 的 +x/+y 轴互补；
+- inverse 对 left/right 都能把任何点还原；
+- UpsideDown 是半转，不是横轴。
+
+黑边仍由 `ios_display_policy::fit_rect` 的源 camera aspect 决定，方向变化
+不改变 letterbox 阴性/无重建；非 R7 与其它平台的 `rotate_device` 全文不变。
+
+## 预期日志
 
 ```text
-set_sdl2_orientation(new)
-set_fullscreen(Off)
-resizable false/true
-set_fullscreen(True).unwrap()
+[IOSDisplay] runtime-rotate-accept requested=LandscapeLeft current=Portrait
+  source_orientation=Some(3) source=... drawable=2853x2007 ...
+  destination=... action=logical-only-no-host-mode
+[IOSDisplay] runtime-rotate-locked requested=LandscapeLeft current=LandscapeLeft
+  ... action=keep-source-locked
+[IOSDisplay] compose source_aspect=1.42152 ...
 ```
 
-该路不检查 active scene/已锁 source，触发 SDL `UIKit_SetDisplayMode` 的
-orientation/mode 轴错误。`device_orientation` 随后还会改变
-`rotation_matrix`，造成 180 倒的风险；因此不能只删/忽略 `unwrap`，也不能只
-更新 field。
+- 不应再出现该时刻的 `[SDL] uikit-display-mode phase=error` 或
+  `set_fullscreen(True)` panic。
+- 输出内容应正向；触控逆矩阵与输出同源。
+- 物理翻盖仍只改 destination/黑边/输入。
+- 若 Mac 在 t120 原宽页中心 tap 后仍无反应，保留 tap 坐标和该段 log；
+  再判断是 guest 页面等待手势/准星还是输入坐标问题，不先改源 aspect。
 
-## 窄修
+## 未验证
 
-只改 `Window::rotate_device` 的 R7 已锁路径：
-
-- 在 `ios_display::active()` 为 true 时，记录
-  `[IOSDisplay] runtime-rotate-locked requested=... current=...
-  source_orientation=... source=... destination=... action=keep-source-locked`
-  并 **直接 return**。
-- 不调用 `set_sdl2_orientation`、不 `set_fullscreen(Off/True)`、不碰任何其他
-  SDL 窗口/显示模式；因此没有新的 panic 路径，也不吞 panic。
-- 不更新 `device_orientation`；`rotation_matrix`、`viewport`、guest 输入和
-  display 合成继续使用 Play 时锁定的 source orientation。
-- 客方 `UIApplication.statusBarOrientation`、`UIDevice.orientation`、
-  `UIViewController.interfaceOrientation` 仍读同一个 `device_orientation`，
-  即 source-locked 语义；不会出现“语义已变但画面没变”或 180 倒。
-- 源 drawable/FBO/aspect/camera 不变；物理/scene 变化仍只走已有
-  `ios_display::refresh` 的目的输出更新。
-
-非 R7（`ios_display::active()` false）和所有非 iOS 平台走原来的
-`rotate_device`，不改 UIApplication/UIDevice/UIViewController 的读写端。
-这不是全局禁用旋转：只是在 R7 source 锁之后禁止宿主 exclusive mode churn。
-
-## Windows 可验项
-
-- `runtime-rotate-locked` 位于 `rotate_device` 的 `ios_display::active()` 分支，
-  在 equality return、`set_sdl2_orientation`、`set_fullscreen` 之前。
-- R7 分支内无 `set_fullscreen`/`unwrap`/`set_sdl2_orientation`；
-  非 R7 旧路径仍完整。
-- `rotation_matrix`/`viewport` 未改动；source/destination atomics 未改动。
-- Rust parse/py compile/static diff；实际 ObjC/Rust iOS 编译仍只能 Mac。
-- 预期可观测：`runtime-rotate-locked` 出现后，不再有该时刻的
-  `uikit-display-mode phase=error`，源 2853×2007/FBO/camera 不变；物理翻盖仍
-  只改 destination/黑边/输入。
-
-## 待 Mac 实测
-
-- 3924→最终候选内屏冷启 Play、第一条 guest start、运行期方向通知；
-- 确认 `runtime-rotate-locked` 出现，drawable 不再因 guest rotate 变为
-  2007×2853（真正的物理翻盖除外）；
-- 翻盖 source/destination、B 面回落、输入/黑边；
-- 外屏 b909 Play/fit 回归；
-- 若仍 panic，必须保留同一 PID 栈和该日志后的原始行。
+最终候选尚未 Mac 实测；ObjC/SDL 编译、耳机页可点、内屏/翻盖/外屏回归仍需
+协调会话。设备操作固定 Mac；不触 SE3。
