@@ -1,125 +1,151 @@
-# R7 Duo 耳机/第 1 章 Splash 最小只读诊断
+# R7 Duo PreGameFromStartup / Loader 最小只读诊断
 
-父候选：`e526879027f931501e3d6485113b14d9ffefa048`。
-工单 `MACIOS-DSH-20261209-005`。本候选只用于 **iOS Simulator**
-(`target_os=ios`, `target_abi=sim`, 非 `cpu-aot-strict`)，默认关闭；不是修复，
-也不声称已进入第 1 章。
+父链：`e526879` → `77d4a5e` → `f77d34e`。本候选只用于 **iOS Simulator**
+（`target_os=ios`、`target_abi=sim`、非 `cpu-aot-strict`），默认关闭；
+不是修复，不声称已进入第 1 章。
 
-## 为什么现在做
+## 先更正分类
 
-Mac 长时钟已证：同 PID64627、内屏 Play，EAGL 22→932，M3G 158 窗/942 ticks、
-`native_ms/wall_ms=0.999974`，frame 83 与 932 游戏区域逐像素同为正向前向
-耳机提示。因此外层 Timer 不慢；不能改 clock、不能强制跳过 Splash。
+f77 的 133 条 Headphone 更新显示：parent `index=1/count=2`，child vtable
+`0xa86e68`；frame60 起 state1，frame69 timer=1000，frame511 timer=45200；
+全部 hold 时 child `gate38=1/gate39=0`。f77 没有 draw 日志，是因为挂的是
+`PreMenuFromStartupSplash` 的 draw 点，没有命中实际类；不能据此推 PreMenu。
 
-原版只读反汇编确认 `HeadphoneSplash` 由 `Splash::Update 0x2630B0` 自动推进：
-ctor 参数 `1000,state=0`；`+0x2C` 累计、`+0x28` state、`+0x34` hold(1000)、
-`+0x38/+0x39` 为 Layer/Splash 加载标志。Headphone 自身 ctor 使 `+0x38/+0x39=0`，
-`OnPress 0x265D60` 空返回。故正常时钟下约 3 秒游戏时间应自动走完，不是等点击。
+独立 Win 空档首启对照已确认：
 
-现有未决分流只能在原版对象/父层/draw 上观察，而不是再改 Timer 或内容。
+```text
+ShowSoftGate 0x2b5ed0
+  -> Settings::GotProfileActive false 0x2b5f94
+  -> StartNewGameWithDifficulty 0xab18
+  -> LoadLevel flags=2 0xab60
+  -> PreGameFromStartup
+```
 
-## 探针（默认关，四处）
+PreGameFromStartup 在 `0x264520` 构造耳机，并在 `0x264654` 把最后一个
+child 的 `+0x38` 写 1；PreGameFromMenu 同一路径在 `0x2642ac`。所以
+child gate38=1 是该真实类的预期初始化，不是 f77 探针错；需要等 loader
+完成回调把 child gate39 置 1。PreMenuFromStartup 则在 `0x2649d4` 直接给
+临时 child 调 slot+0x14，不是本路径。
 
-环境：
+`LayerSplash::OnLoadingFinished 0x263074`：
+
+- 取 parent 当前 child，调 child vtable+0x14；Headphone 是 `0x265D54`，
+  只置 child `+0x39=1`；
+- 然后置 parent `+0x38=1`；
+- parent child 切换 `0x263274` 以 parent `+0x38` 调新 child vtable+0x10
+  （Headphone `0x265D4C`），覆盖新 child gate39。早通知/晚切 child 的时序
+  也必须在本轮日志中核对。
+
+当前 f77 只看到 child gate38=1/gate39=0，说明 loader 完成通知没有到达
+Headphone child。`splash-update` 的 `accumulated_timer`（有符号）是
+`+0x2C` 的已累计值，`timer_field` 是同一字段原始位；它不是 frame delta。
+下一步必须定位 cache 更新、cache 完成、LoadTaskGameWorld 完成还是
+ILoadingWaiter 回调。
+
+## 真实 loader 链
+
+```text
+LoadLevel flags=2
+  -> PreGameFromStartup (LayerSplash parent)
+  -> LoadTaskCache (Application+0x634)
+  -> LayerLoadingGameWorld::OnEvent 0xd458c
+       IsCacheTaskFinished 0x3b34: task+0x28
+       start LoadTaskGameWorld 0xd4710
+       task+0x5d set -> ILoadingWaiter callback 0xd4744
+  -> LayerSplash::OnLoadingFinished 0x263074 -> child +0x39
+```
+
+`LayerLoadingGameWorld::OnDraw 0xd4768` 在真实 draw 开头调用
+`CacheTaskUpdateRender 0x8748`；后者调 `LoadTaskCache::Update 0xEE998`。
+`Update` 用 render 进度，只有 >0.9 才在 `0xEE9F0` 写 `cache+0x28`。
+所以要分开：
+
+1. loader layer draw / cache update 没执行；
+2. cache update 执行但 worker 没完成；
+3. cache 完成但 `LayerLoadingGameWorld::OnEvent` 没看到/没启动下一步；
+4. LoadTaskGameWorld 的 `+0x5d` 未置位；
+5. `+0x5d` 已置位但 ILoadingWaiter 回调未到；
+6. 回调已到但 parent/child gate 时序又覆盖 gate39。
+
+## 探针（默认关，现有 env）
 
 ```text
 TOUCHHLE_DS_SPLASH_TRACE=1
 ```
 
-四处断点均在安装前核对原版 ARM 指令与 vtable。任何一处不匹配都会保持关闭。
+在 f77 的 splash 探针上增加只读 loader 附读；安装前仍核对原 ARM 字：
 
 | 用途 | site | 原指令 | 复放 |
 |---|---|---|---|
-| Headphone Splash::Update | `0x2630BC` | `LDR r2,[r0,#0x28]` | typed read state，`r2=state`，`PC+=4` |
-| LayerSplash::Update 活动子对象 | `0x2631C8` | `LDR r1,[r4,#0x34]` | typed read index，`r1=index`，`PC+=4` |
-| LayerSplash::OnDraw 实际子页 | `0x263F90` | `MOV r1,r4` | `r1=r4`，`PC+=4` |
-| PreMenuFromStartupSplash::OnDraw 实际子页 | `0x264760` | `MOV r1,r4` | `r1=r4`，`PC+=4` |
+| LayerSplash parent vtable | `0x2631C8` 既有点 | — | 只附读 parent `[+0]` |
+| PreGameFromStartup 真正 Draw | `0x2643B8` | `MOV r1,r4` | `r1=r4` |
+| PreGameFromMenu 真正 Draw | `0x26400C` | `MOV r1,r4` | `r1=r4` |
+| Loader draw 后 | `0xD4784` | `LDR r0,[r5,#0x34]` | **required typed** `task` |
+| CacheTaskFinished 为真 | `0xD4598` | `LDR r0,[r4,#0x34]` | **required typed** `task` |
+| LoadTaskGameWorld flag | `0xD4718` | `LDRB r0,[r0,#0x5D]` | **required typed u8**，零扩展 |
+| Waiter callback 前 | `0xD473C` | `LDR r4,[r0]` | **required typed** waiter vtable |
+| Cache update 入口 | `0xEE9A0` | `MOV r5,r0` | `r5=task` |
+| Cache progress >0.9 | `0xEE9D4` | `MOV r1,#0x3F800000` | `r1=1.0f bits` |
+| Cache worker 入口 | `0xEBF1C` | `ADD r5,sp,#0xB0` | `r5=sp+0xB0` |
 
-正常冷启在 `PreMenuFromStartupSplash::InitSplashScreens` 的 `0x2648A4` 构造耳机页。该层重写 `OnDraw`，活动子页在 `0x264760` 分派。按日志的 `site` 区分冷启层与基类。
+所有附加读取用 fallible + `missing` bitmask；**loader draw 的 task、
+CacheTaskFinished 的 task、`+0x5D` flag、callback 的 waiter vtable 是
+required load**，必须用 typed `Mem::read` 后再回放，缺读不得用 0/0x5f
+继续。既有 splash state/index required load 同样如此。新增点只读；不改
+cache/task/loader/waiter/gate；只回放原指令目标寄存器和 PC，flags 不改。
+cache 完成/ready/callback/worker 只记首次；loader/cache 采样沿用
+`Sampler`（前两条、状态变化、稳定 1000ms）。
 
-四处均不改 APSR/flags、时间、state、gate、
-timer、layer roster、draw 参数。`0x2630BC` 处 `r1` 已经是 `add`/`str` 后的
-**累计 timer**，日志字段为 `accumulated_timer`（有符号），不是原始 frame delta。
+`0xD473C` 的 r0 是 loader+0x1c 取出的 **ILoadingWaiter 对象**，不是
+shared_ptr；原 `LDR r4,[r0]` 得到对象 vtable（required typed），随后
+`0xD4740` 的 `LDR r4,[r4]` 才是 callback target，只作为附读并在日志
+`callback_target` 记录，missing 时不替代 required 值。
 
-- **required load** `+0x28 state`、`+0x34 index` 使用 `Mem::read` 的 typed
-  read；不可读时不会 `unwrap_or(0)` 静默继续。
-- 附读 vtable/timer/hold/gate38/gate39/child 允许缺失，但 `missing=` bitmask
-  记录；不是 required load。Splash：`01 vtable, 02 timer, 04 hold, 08 gate38,
-  10 gate39`；Layer update：`01 begin, 02 end, 04 child, 08 vtable, 10 child_state`；
-  draw：`01 index, 02 vtable, 04 child_state`。
-- 同一 `Sampler`：保留前两条，state/vtable/index 变化立即，稳定时 1000ms
-  一次；其他 splash vtable 只记首次。
-- `frame=` 使用 `DS_FRAME_COUNTER`，与 Mac 现有 EAGL/frame 日志对齐。
+`cache-update` 附读 `task+0x1C` 的 f32 进度（`0x47B024 GetProgress` 原确定），
+日志 `progress=`，便于区分 0/缓慢/接近 0.9；不再只看 `finished28=0`。
 
-## 一次运行该看什么
+## 一次运行预期
 
 ```text
-[DSsplash] original Splash/LayerSplash observer armed pid=... sites=4 ...
-[DSsplash] kind=splash-update frame=... accumulated_timer=... timer_field=...
-  state=0(fade-in)/1(hold)/3(fade-out)/4(done) hold=1000 gate38=0 gate39=0
-  missing=0x00 hits=...
-[DSsplash] kind=layer-update frame=... index=0 count=1 child=... child_vtable=...
-[DSsplash] kind=layer-draw frame=... site=0x264760 index=0 child_vtable=... child_state=...
+[DSsplash] kind=layer-update frame=... layer_vtable=0xa86f98 ...
+[DSsplash] kind=loader-draw frame=... loader=... task=... task_flag5d=0 ...
+[DSsplash] kind=cache-worker frame=... task=... finished28=0 ...
+[DSsplash] kind=cache-update frame=... task=... finished28=0 progress=0.123456 ...
+[DSsplash] kind=cache-complete frame=... task=... finished28=0 progress=...
+[DSsplash] kind=cache-ready frame=... loader=... task=...
+[DSsplash] kind=loader-task frame=... task_flag5d=1 ...
+[DSsplash] kind=loader-callback frame=... waiter=... waiter_vtable=... callback_target=...
 ```
 
-Mac 命令（复用上一轮脚本；只改 env 并保留同一 base/PID）：
+parent vtable 用来区分 `PreGameFromStartup`/`PreGameFromMenu`（以及是否
+仍是 PreMenu）；不以静态名字假定。
 
-```sh
-set +e
-U=6224FFCA-CE1D-4DB4-904B-FD9F553B1BA7
-D=/tmp/duoctl/duoctl-c6ff3e961a9858fb061907448e702d7d1617dc4a/skills/duoctl/scripts/duoctl
-R=/tmp/r7-splash-$(date +%H%M%S); mkdir -p "$R"
-xcrun simctl boot "$U" >/dev/null 2>&1
-xcrun simctl bootstatus "$U" -b >/dev/null 2>&1
-python3 "$D" -d "$U" open >/dev/null 2>&1; sleep 4
-DATA=$(xcrun simctl get_app_container "$U" dev.somjs.deadspacelegacy.nojithost data)
-HOST="$DATA/Documents/host-log.txt"; BASE=$(stat -f%z "$HOST" 2>/dev/null || echo 0)
-INBOX="$DATA/Documents/005-splash-inbox.txt"; printf '0 mark\n' > "$INBOX"
-echo BASE=$BASE > "$R/meta.txt"
-SIMCTL_CHILD_TOUCHHLE_DS_SPLASH_TRACE=1 \
-SIMCTL_CHILD_TOUCHHLE_DS_CONTROL_INBOX="$INBOX" \
-SIMCTL_CHILD_TOUCHHLE_DS_TOUCH_LOG=1 \
-SIMCTL_CHILD_TOUCHHLE_DS_MSAA=1 \
-xcrun simctl launch --terminate-running-process "$U" \
-  dev.somjs.deadspacelegacy.nojithost > "$R/launch.txt" 2>&1
-PID=$(awk '{print $2}' "$R/launch.txt"); echo PID=$PID >> "$R/meta.txt"
-sleep 8; python3 "$D" -d "$U" tap 128 548 > "$R/play.txt" 2>&1
-sleep 40; python3 "$D" -d "$U" screenshot "$R/t-40.png" >/dev/null 2>&1
-ps -p "$PID" -o pid,etime,time,state,comm >> "$R/ps.txt" 2>&1
-sleep 50; python3 "$D" -d "$U" screenshot "$R/t-90.png" >/dev/null 2>&1
-sleep 60; python3 "$D" -d "$U" screenshot "$R/t-150.png" >/dev/null 2>&1
-sleep 30; python3 "$D" -d "$U" screenshot "$R/t-180.png" >/dev/null 2>&1
-tail -c +$((BASE+1)) "$HOST" > "$R/host-new.txt"
-cat "$R/meta.txt"
-grep -E 'DSsplash|IOSDisplay|presentRenderbuffer' "$R/host-new.txt" | tail -80
-```
+分流：
 
-不要设 `TOUCHHLE_DS_GAME_CLOCK_TRACE`，不要读回，不要点耳机页；只 Play 一次。
-保存 `PID`、`BASE`、`Startup-final.json`、四张原图、`host-new.txt`。
+- 无 `loader-draw` / `cache-update`：loader layer draw 未执行，cache 渲染
+  更新没有被驱动；
+- 有 `cache-update`、无 `cache-worker`：cache worker 未启动；
+- 有 worker、无 `cache-complete`：progress 未过 0.9，worker/资源实际卡住；
+- 有 complete、无 `cache-ready`：`LayerLoadingGameWorld::OnEvent` 没看到
+  cache finished，或事件未到；
+- 有 ready、无 `loader-task flag5d=1`：LoadTaskGameWorld 未完成；
+- 有 flag5d=1、无 `loader-callback`：ILoadingWaiter 缺失/未回调；
+- 有 callback、但 Headphone 后续 gate39 仍 0：parent OnLoadingFinished
+  或 child 切换时序问题。
 
-## 分流判据
-
-| 观测 | 结论 |
-|---|---|
-| 无 `splash-update`，有 layer/draw，child_vtable=headphone | 子 Splash Update 未被调用 |
-| `splash-update` 持续 state 0/1，`accumulated_timer` 增长到 ≥1000 仍不切 | 状态推进/对象字段异常，不是外层时钟 |
-| state 3/4 后不再 draw headphone，draw/log 出现新 vtable | 原版已切页；对比截图是否更新 |
-| state 3/4、draw 仍 headphone | 父层仍画旧页/未移除 |
-| 新 child/vtable 已 draw，HOST 截图仍旧 | 原版/宿主合成分流问题 |
-| 完全无 layer/draw 日志 | 父层未跑该路径；先查 LayerSplash::Update 调用，不猜 |
-
-注意：若新页面不是 LayerSplash，draw 关联可能不足；此情况以截图 + 现有 EAGL
-present 关联，必要时再做**一次**有界 readback，不默认连续读回。
+**不写 gate38/39、不跳过 Splash、不改时间/画幅/source lock/GPU/分辨率。**
 
 ## 进入第 1 章的可操作判据（本诊断不保证）
 
-- 耳机页自动结束，原版菜单可见、可点，不靠跳过/伪造 OnLoadingFinished；
-- 新档/难度可操作，进入第 1 章；移动、转向与输入可见关联；
-- 内屏 source 2853×2007/1.42152 与视口/逆输入保持；翻盖/外屏按比、黑边阴性；
-- 同一 exact 版再做外屏 Play（2034×1398）、同 PID 折返、暂停继续。
+耳机页由真实 loader 完成回调自然结束；原版菜单出现且可点；真实操作选
+难度；进入 CHAPTER_01 后移动、转向与输入可见关联；内屏 2853×2007/1.42152
+和视口/逆输入保持；翻盖/外屏按比、黑边阴性并验证正/负触控；同一 exact 版
+外屏 Play、同 PID 折返、暂停继续。未达成前不称可玩。
 
 ## 边界
 
-- 非 Simulator、device、`cpu-aot-strict` 不安装；显式 env 也不生效。
-- 不改 AOT/签名/IPA/SE3；不改正常 present/readback/分辨率/GPU；不伪造输入。
-- 未验证：真实探针日志、父层状态、是否进入菜单/第1章；当前只是待审候选。
+- 非 Simulator、device、strict 不安装；显式 env 也不生效。
+- 不改 AOT/签名/IPA/SE3；不改正常 present/readback；不写 loader/gate；
+  不伪造 OnLoadingFinished；不自动过关。
+- 未验证：本轮 loader 探针日志、真实完成路径、菜单与第 1 章；Mac 仅由
+  指定协调会话操作。

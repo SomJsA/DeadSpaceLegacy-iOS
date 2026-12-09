@@ -22,9 +22,34 @@ const LAYER_UPDATE_LOAD: u32 = 0xe594_1034;
 
 /// LayerSplash::OnDraw: immediately before the active child's Draw call.
 const LAYER_DRAW_SITE: u32 = 0x0026_3f90;
-// PreMenuFromStartupSplash overrides OnDraw and constructs HeadphoneSplash.
+// PreMenuFromStartupSplash overrides OnDraw; actual PreGame classes have
+// their own override sites below.
 const STARTUP_DRAW_SITE: u32 = 0x0026_4760;
+const PREGAME_STARTUP_DRAW_SITE: u32 = 0x0026_43b8;
+const PREGAME_MENU_DRAW_SITE: u32 = 0x0026_400c;
 const LAYER_DRAW_MOV: u32 = 0xe1a0_1004;
+
+/// LayerLoadingGameWorld::OnDraw: after CacheTaskUpdateRender returns.
+const LOADER_DRAW_SITE: u32 = 0x000d_4784;
+const LOADER_DRAW_LOAD: u32 = 0xe595_0034;
+/// LayerLoadingGameWorld::OnEvent: IsCacheTaskFinished returned true.
+const CACHE_READY_SITE: u32 = 0x000d_4598;
+const CACHE_READY_LOAD: u32 = 0xe594_0034;
+/// LayerLoadingGameWorld::OnEvent: load-task flag +0x5D check.
+const LOADER_TASK_SITE: u32 = 0x000d_4718;
+const LOADER_TASK_LOAD: u32 = 0xe5d0_005d;
+/// LayerLoadingGameWorld::OnEvent: just before the waiter callback.
+const LOADER_CALLBACK_SITE: u32 = 0x000d_473c;
+const LOADER_CALLBACK_LOAD: u32 = 0xe590_4000;
+/// LoadTaskCache::Update entry: task is in r0.
+const CACHE_UPDATE_SITE: u32 = 0x000e_e9a0;
+const CACHE_UPDATE_MOV: u32 = 0xe1a0_5000;
+/// LoadTaskCache::Update: reached only when progress > 0.9.
+const CACHE_COMPLETE_SITE: u32 = 0x000e_e9d4;
+const CACHE_COMPLETE_MOV: u32 = 0xe3a0_15fe;
+/// LoadTaskCache::Run after storing its task on the stack.
+const CACHE_WORKER_SITE: u32 = 0x000e_bf1c;
+const CACHE_WORKER_ADD: u32 = 0xe28d_50b0;
 
 const SPLASH_ENTRY: u32 = 0x0026_30b0;
 const SPLASH_ADD: u32 = 0x0026_30b4;
@@ -81,6 +106,12 @@ const FINGERPRINTS: &[(u32, u32, &str)] = &[
     ),
     (STARTUP_DRAW_SITE, LAYER_DRAW_MOV, "startup-draw-mov"),
     (
+        PREGAME_STARTUP_DRAW_SITE,
+        LAYER_DRAW_MOV,
+        "pregame-startup-draw-mov",
+    ),
+    (PREGAME_MENU_DRAW_SITE, LAYER_DRAW_MOV, "pregame-menu-draw-mov"),
+    (
         STARTUP_DRAW_VTABLE_LOAD,
         0xe590_2000,
         "startup-draw-vtable-load",
@@ -95,6 +126,17 @@ const FINGERPRINTS: &[(u32, u32, &str)] = &[
         0xeb00_02c1,
         "startup-headphone-constructor-call",
     ),
+    (LOADER_DRAW_SITE, LOADER_DRAW_LOAD, "loader-draw-load"),
+    (CACHE_READY_SITE, CACHE_READY_LOAD, "cache-ready-load"),
+    (LOADER_TASK_SITE, LOADER_TASK_LOAD, "loader-task-load"),
+    (
+        LOADER_CALLBACK_SITE,
+        LOADER_CALLBACK_LOAD,
+        "loader-callback-load",
+    ),
+    (CACHE_UPDATE_SITE, CACHE_UPDATE_MOV, "cache-update-mov"),
+    (CACHE_COMPLETE_SITE, CACHE_COMPLETE_MOV, "cache-complete-mov"),
+    (CACHE_WORKER_SITE, CACHE_WORKER_ADD, "cache-worker-add"),
     (HEADPHONE_CTOR, 0xe92d_40f0, "headphone-ctor"),
 ];
 
@@ -103,6 +145,15 @@ const PATCH_SITES: &[u32] = &[
     LAYER_UPDATE_SITE,
     LAYER_DRAW_SITE,
     STARTUP_DRAW_SITE,
+    PREGAME_STARTUP_DRAW_SITE,
+    PREGAME_MENU_DRAW_SITE,
+    LOADER_DRAW_SITE,
+    CACHE_READY_SITE,
+    LOADER_TASK_SITE,
+    LOADER_CALLBACK_SITE,
+    CACHE_UPDATE_SITE,
+    CACHE_COMPLETE_SITE,
+    CACHE_WORKER_SITE,
 ];
 
 #[derive(Default)]
@@ -140,9 +191,18 @@ pub(crate) struct State {
     update: Sampler,
     layer: Sampler,
     draw: Sampler,
+    loader: Sampler,
+    cache: Sampler,
+    worker: Sampler,
     update_hits: u64,
     layer_hits: u64,
     draw_hits: u64,
+    loader_hits: u64,
+    cache_hits: u64,
+    worker_hits: u64,
+    cache_ready_logged: bool,
+    cache_complete_logged: bool,
+    callback_logged: bool,
 }
 
 fn word(env: &Environment, address: u32) -> Option<u32> {
@@ -178,6 +238,23 @@ fn optional_byte(env: &Environment, address: u32, missing: &mut u8, bit: u8) -> 
             *missing |= bit;
             0xff
         }
+    }
+}
+
+/// Required replay values use the host's typed memory accessor. A missing
+/// required value must not become an optional zero and continue.
+trait RequiredMem {
+    fn required_u32(&self, address: u32) -> u32;
+    fn required_u8(&self, address: u32) -> u8;
+}
+
+impl RequiredMem for crate::mem::Mem {
+    fn required_u32(&self, address: u32) -> u32 {
+        self.read(ConstPtr::<u32>::from_bits(address))
+    }
+
+    fn required_u8(&self, address: u32) -> u8 {
+        self.read(ConstPtr::<u8>::from_bits(address))
     }
 }
 
@@ -242,8 +319,39 @@ pub(crate) fn handle_breakpoint(env: &mut Environment) -> bool {
             handle_layer_update(env);
             true
         }
-        site @ (LAYER_DRAW_SITE | STARTUP_DRAW_SITE) => {
+        site @ (LAYER_DRAW_SITE
+        | STARTUP_DRAW_SITE
+        | PREGAME_STARTUP_DRAW_SITE
+        | PREGAME_MENU_DRAW_SITE) => {
             handle_layer_draw(env, site);
+            true
+        }
+        LOADER_DRAW_SITE => {
+            handle_loader_draw(env);
+            true
+        }
+        CACHE_READY_SITE => {
+            handle_cache_ready(env);
+            true
+        }
+        LOADER_TASK_SITE => {
+            handle_loader_task(env);
+            true
+        }
+        LOADER_CALLBACK_SITE => {
+            handle_loader_callback(env);
+            true
+        }
+        CACHE_UPDATE_SITE => {
+            handle_cache_update(env);
+            true
+        }
+        CACHE_COMPLETE_SITE => {
+            handle_cache_complete(env);
+            true
+        }
+        CACHE_WORKER_SITE => {
+            handle_cache_worker(env);
             true
         }
         _ => false,
@@ -259,7 +367,7 @@ fn handle_splash_update(env: &mut Environment) {
     let accumulated_timer = regs[1] as i32;
     let state_address = object.wrapping_add(SPLASH_STATE_OFFSET);
     // Required replay value: exact typed read, never a fallible/zero default.
-    let state = env.mem.read(ConstPtr::<u32>::from_bits(state_address));
+    let state = env.mem.required_u32(state_address);
     let mut missing = 0u8;
     let vtable = optional_word(env, object, &mut missing, 0x01);
     let timer = optional_word(
@@ -335,8 +443,9 @@ fn handle_layer_update(env: &mut Environment) {
     let layer = regs[4];
     let index_address = layer.wrapping_add(0x34);
     // Required replay value: exact typed read, never a fallible/zero default.
-    let index = env.mem.read(ConstPtr::<u32>::from_bits(index_address));
+    let index = env.mem.required_u32(index_address);
     let mut missing = 0u8;
+    let layer_vtable = optional_word(env, layer, &mut missing, 0x20);
     let begin = optional_word(env, layer.wrapping_add(0x20), &mut missing, 0x01);
     let end = optional_word(env, layer.wrapping_add(0x24), &mut missing, 0x02);
     let valid_range = end >= begin && (end - begin) % 8 == 0;
@@ -367,9 +476,10 @@ fn handle_layer_update(env: &mut Environment) {
         return;
     }
     echo!(
-        "[DSsplash] kind=layer-update frame={} layer={:#x} index={} count={} child={:#x} child_vtable={:#x} child_state={} missing={:#04x} hits={} action=observe-replay-ldr",
+        "[DSsplash] kind=layer-update frame={} layer={:#x} layer_vtable={:#x} index={} count={} child={:#x} child_vtable={:#x} child_state={} missing={:#04x} hits={} action=observe-replay-ldr",
         frame,
         layer,
+        layer_vtable,
         index,
         count,
         child,
@@ -416,6 +526,243 @@ fn handle_layer_draw(env: &mut Environment, site: u32) {
     );
 }
 
+fn handle_loader_draw(env: &mut Environment) {
+    let regs = *env.cpu.regs();
+    let loader = regs[5];
+    let mut missing = 0u8;
+    let state = optional_word(env, loader.wrapping_add(0x24), &mut missing, 0x01);
+    let flag = optional_byte(env, loader.wrapping_add(0x2c), &mut missing, 0x02);
+    // The original 0xD4784 LDR supplies r0; this is a required replay value.
+    let task = env.mem.required_u32(loader.wrapping_add(0x34));
+    let waiter = optional_word(env, loader.wrapping_add(0x1c), &mut missing, 0x08);
+    let task_flag = if task != 0 {
+        optional_byte(env, task.wrapping_add(0x5d), &mut missing, 0x10)
+    } else {
+        missing |= 0x10;
+        0xff
+    };
+
+    // Replay LDR r0,[r5,#0x34] exactly; LDR does not touch APSR flags.
+    replay_load(env.cpu.regs_mut(), LOADER_DRAW_SITE, 0, task);
+
+    let now = Instant::now();
+    let frame = frame();
+    let trace = &mut env.framework_state.opengles.ds_splash_trace;
+    trace.loader_hits += 1;
+    let key = ((state as u64) << 40) ^ ((task as u64) << 8) ^ flag as u64 ^ ((task_flag as u64) << 16);
+    if !trace.loader.allow(key, now) {
+        return;
+    }
+    echo!(
+        "[DSsplash] kind=loader-draw frame={} loader={:#x} state={} flag2c={} task={:#x} task_flag5d={} waiter={:#x} missing={:#04x} hits={} action=observe-replay-ldr",
+        frame,
+        loader,
+        state,
+        flag,
+        task,
+        task_flag,
+        waiter,
+        missing,
+        trace.loader_hits
+    );
+}
+
+fn handle_cache_ready(env: &mut Environment) {
+    let regs = *env.cpu.regs();
+    let loader = regs[4];
+    let mut missing = 0u8;
+    let state = optional_word(env, loader.wrapping_add(0x24), &mut missing, 0x01);
+    // The original 0xD4598 LDR supplies r0; this is a required replay value.
+    let task = env.mem.required_u32(loader.wrapping_add(0x34));
+    let waiter = optional_word(env, loader.wrapping_add(0x1c), &mut missing, 0x04);
+
+    // Replay LDR r0,[r4,#0x34] exactly; this site is reached only after
+    // Application::IsCacheTaskFinished() returned true.
+    replay_load(env.cpu.regs_mut(), CACHE_READY_SITE, 0, task);
+
+    let frame = frame();
+    let trace = &mut env.framework_state.opengles.ds_splash_trace;
+    if trace.cache_ready_logged {
+        return;
+    }
+    trace.cache_ready_logged = true;
+    echo!(
+        "[DSsplash] kind=cache-ready frame={} loader={:#x} state={} task={:#x} waiter={:#x} missing={:#04x} action=observe-replay-ldr",
+        frame,
+        loader,
+        state,
+        task,
+        waiter,
+        missing
+    );
+}
+
+fn handle_loader_task(env: &mut Environment) {
+    let regs = *env.cpu.regs();
+    let loader = regs[4];
+    let task = regs[0];
+    let mut missing = 0u8;
+    // The original 0xD4718 LDRB supplies r0; zero-extension is required.
+    let flag = env.mem.required_u8(task.wrapping_add(0x5d));
+    let state = optional_word(env, loader.wrapping_add(0x24), &mut missing, 0x02);
+
+    // Replay LDRB r0,[r0,#0x5D] exactly; LDRB does not touch APSR flags.
+    replay_load(env.cpu.regs_mut(), LOADER_TASK_SITE, 0, flag as u32);
+
+    let now = Instant::now();
+    let frame = frame();
+    let trace = &mut env.framework_state.opengles.ds_splash_trace;
+    trace.loader_hits += 1;
+    let key = ((flag as u64) << 40) ^ ((task as u64) << 8) ^ state as u64;
+    if !trace.loader.allow(key, now) {
+        return;
+    }
+    echo!(
+        "[DSsplash] kind=loader-task frame={} loader={:#x} task={:#x} task_flag5d={} state={} missing={:#04x} hits={} action=observe-replay-ldrb",
+        frame,
+        loader,
+        task,
+        flag,
+        state,
+        missing,
+        trace.loader_hits
+    );
+}
+
+fn handle_loader_callback(env: &mut Environment) {
+    let regs = *env.cpu.regs();
+    let loader = regs[4];
+    // At 0xD473C, r0 is the ILoadingWaiter object (loaded from loader+0x1C),
+    // not a shared_ptr. The required original LDR r4,[r0] yields its vtable.
+    let waiter = regs[0];
+    let waiter_vtable = env.mem.required_u32(waiter);
+    let mut missing = 0u8;
+    // 0xD4740 loads the callback target from the vtable; this is attached
+    // corroboration only, and must never replace the required replay above.
+    let callback_target = optional_word(env, waiter_vtable, &mut missing, 0x01);
+
+    // Replay LDR r4,[r0] exactly; LDR does not touch APSR flags.
+    replay_load(env.cpu.regs_mut(), LOADER_CALLBACK_SITE, 4, waiter_vtable);
+
+    let frame = frame();
+    let trace = &mut env.framework_state.opengles.ds_splash_trace;
+    if trace.callback_logged {
+        return;
+    }
+    trace.callback_logged = true;
+    echo!(
+        "[DSsplash] kind=loader-callback frame={} loader={:#x} waiter={:#x} waiter_vtable={:#x} callback_target={:#x} missing={:#04x} action=observe-replay-ldr",
+        frame,
+        loader,
+        waiter,
+        waiter_vtable,
+        callback_target,
+        missing
+    );
+}
+
+fn handle_cache_update(env: &mut Environment) {
+    let regs = *env.cpu.regs();
+    let task = regs[0];
+    let mut missing = 0u8;
+    let finished = optional_byte(env, task.wrapping_add(0x28), &mut missing, 0x01);
+    let progress = f32::from_bits(optional_word(
+        env,
+        task.wrapping_add(0x1c),
+        &mut missing,
+        0x02,
+    ));
+
+    // Replay MOV r5,r0 exactly; MOV without an S suffix does not touch flags.
+    replay_load(env.cpu.regs_mut(), CACHE_UPDATE_SITE, 5, task);
+
+    let now = Instant::now();
+    let frame = frame();
+    let trace = &mut env.framework_state.opengles.ds_splash_trace;
+    trace.cache_hits += 1;
+    let key = ((finished as u64) << 40) ^ (task as u64 >> 8);
+    if !trace.cache.allow(key, now) {
+        return;
+    }
+    echo!(
+        "[DSsplash] kind=cache-update frame={} task={:#x} finished28={} progress={:.6} missing={:#04x} hits={} action=observe-replay-mov",
+        frame,
+        task,
+        finished,
+        progress,
+        missing,
+        trace.cache_hits
+    );
+}
+
+fn handle_cache_complete(env: &mut Environment) {
+    let regs = *env.cpu.regs();
+    let task = regs[5];
+    let mut missing = 0u8;
+    let finished = optional_byte(env, task.wrapping_add(0x28), &mut missing, 0x01);
+    let progress = f32::from_bits(optional_word(
+        env,
+        task.wrapping_add(0x1c),
+        &mut missing,
+        0x02,
+    ));
+
+    // Replay MOV r1,#0x3f800000 exactly; MOV without an S suffix does not
+    // touch flags.
+    replay_load(env.cpu.regs_mut(), CACHE_COMPLETE_SITE, 1, 0x3f80_0000);
+
+    let frame = frame();
+    let trace = &mut env.framework_state.opengles.ds_splash_trace;
+    if trace.cache_complete_logged {
+        return;
+    }
+    trace.cache_complete_logged = true;
+    echo!(
+        "[DSsplash] kind=cache-complete frame={} task={:#x} finished28={} progress={:.6} missing={:#04x} action=observe-replay-mov",
+        frame,
+        task,
+        finished,
+        progress,
+        missing
+    );
+}
+
+fn handle_cache_worker(env: &mut Environment) {
+    let regs = *env.cpu.regs();
+    let stack = regs[13];
+    let mut missing = 0u8;
+    let task = optional_word(env, stack.wrapping_add(0x18), &mut missing, 0x01);
+    let finished = if task != 0 {
+        optional_byte(env, task.wrapping_add(0x28), &mut missing, 0x02)
+    } else {
+        missing |= 0x02;
+        0xff
+    };
+
+    // Replay ADD r5,sp,#0xB0 exactly; ADD without an S suffix does not touch
+    // flags. This is the original worker entry after its stack frame setup.
+    replay_load(
+        env.cpu.regs_mut(),
+        CACHE_WORKER_SITE,
+        5,
+        stack.wrapping_add(0xb0),
+    );
+
+    let frame = frame();
+    let trace = &mut env.framework_state.opengles.ds_splash_trace;
+    if trace.worker_hits != 0 {
+        return;
+    }
+    trace.worker_hits += 1;
+    echo!(
+        "[DSsplash] kind=cache-worker frame={} task={:#x} finished28={} missing={:#04x} action=observe-replay-add",
+        frame,
+        task,
+        finished,
+        missing
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -428,12 +775,28 @@ mod tests {
         assert_eq!(LAYER_UPDATE_LOAD, 0xe594_1034);
         assert_eq!(LAYER_DRAW_SITE, 0x0026_3f90);
         assert_eq!(LAYER_DRAW_MOV, 0xe1a0_1004);
+        assert_eq!(LOADER_DRAW_SITE, 0x000d_4784);
+        assert_eq!(LOADER_DRAW_LOAD, 0xe595_0034);
+        assert_eq!(CACHE_READY_SITE, 0x000d_4598);
+        assert_eq!(CACHE_READY_LOAD, 0xe594_0034);
+        assert_eq!(LOADER_TASK_SITE, 0x000d_4718);
+        assert_eq!(LOADER_TASK_LOAD, 0xe5d0_005d);
+        assert_eq!(LOADER_CALLBACK_SITE, 0x000d_473c);
+        assert_eq!(LOADER_CALLBACK_LOAD, 0xe590_4000);
+        assert_eq!(CACHE_UPDATE_SITE, 0x000e_e9a0);
+        assert_eq!(CACHE_UPDATE_MOV, 0xe1a0_5000);
+        assert_eq!(CACHE_COMPLETE_SITE, 0x000e_e9d4);
+        assert_eq!(CACHE_COMPLETE_MOV, 0xe3a0_15fe);
+        assert_eq!(CACHE_WORKER_SITE, 0x000e_bf1c);
+        assert_eq!(CACHE_WORKER_ADD, 0xe28d_50b0);
         assert_eq!(HEADPHONE_VTABLE, 0x00a8_6e68);
         assert_eq!(HEADPHONE_UPDATE_SLOT, 0x00a8_6e74);
         assert_eq!(HEADPHONE_UPDATE_FN, 0x0026_30b0);
         assert_eq!(HEADPHONE_VTABLE_DTOR, 0x0026_3dac);
         assert_eq!(STARTUP_DRAW_SITE, 0x0026_4760);
-        assert_eq!(FINGERPRINTS.len(), 19);
+        assert_eq!(PREGAME_STARTUP_DRAW_SITE, 0x0026_43b8);
+        assert_eq!(PREGAME_MENU_DRAW_SITE, 0x0026_400c);
+        assert_eq!(FINGERPRINTS.len(), 28);
         assert!(FINGERPRINTS
             .iter()
             .any(|&(site, word, _)| { site == SPLASH_UPDATE_SITE && word == SPLASH_UPDATE_LOAD }));
@@ -441,6 +804,49 @@ mod tests {
         assert!(PATCH_SITES.contains(&LAYER_UPDATE_SITE));
         assert!(PATCH_SITES.contains(&LAYER_DRAW_SITE));
         assert!(PATCH_SITES.contains(&STARTUP_DRAW_SITE));
+        assert!(PATCH_SITES.contains(&PREGAME_STARTUP_DRAW_SITE));
+        assert!(PATCH_SITES.contains(&PREGAME_MENU_DRAW_SITE));
+        for site in [
+            LOADER_DRAW_SITE,
+            CACHE_READY_SITE,
+            LOADER_TASK_SITE,
+            LOADER_CALLBACK_SITE,
+            CACHE_UPDATE_SITE,
+            CACHE_COMPLETE_SITE,
+            CACHE_WORKER_SITE,
+        ] {
+            assert!(PATCH_SITES.contains(&site));
+        }
+    }
+
+    #[test]
+    fn required_reads_are_typed_zero_extending_and_replayed_as_required() {
+        struct MockRequired {
+            word: u32,
+            byte: u8,
+        }
+        impl RequiredMem for MockRequired {
+            fn required_u32(&self, _address: u32) -> u32 {
+                self.word
+            }
+            fn required_u8(&self, _address: u32) -> u8 {
+                self.byte
+            }
+        }
+
+        let mock = MockRequired {
+            word: 0x89ab_cdef,
+            byte: 0x5d,
+        };
+        let value = mock.required_u32(0x1234_5678);
+        let byte = mock.required_u8(0x1234_5678) as u32;
+        let mut regs = [0x1111_1111; 16];
+        replay_load(&mut regs, LOADER_DRAW_SITE, 0, value);
+        replay_load(&mut regs, LOADER_TASK_SITE, 0, byte);
+        assert_eq!(regs[0], byte);
+        assert_eq!(value, 0x89ab_cdef);
+        assert_eq!(regs[Cpu::PC], LOADER_TASK_SITE + 4);
+        assert_eq!(mock.required_u8(0x1234_5678), 0x5d);
     }
 
     #[test]
