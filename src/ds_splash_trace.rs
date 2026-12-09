@@ -51,6 +51,24 @@ const CACHE_COMPLETE_MOV: u32 = 0xe3a0_15fe;
 const CACHE_WORKER_SITE: u32 = 0x000e_bf1c;
 const CACHE_WORKER_ADD: u32 = 0xe28d_50b0;
 
+/// Low-frequency top-level phase-return anchors in LoadTaskCache::Run. These
+/// are the instructions immediately after the first call of each known Resource
+/// phase, not per-vertex/per-frame hooks.
+const PHASE_IMAGE2D_SITE: u32 = 0x000e_c0c0;
+const PHASE_IMAGE2D_LOAD: u32 = 0xe59d_10d0;
+const PHASE_SOUND_FSB_SITE: u32 = 0x000e_cebc;
+const PHASE_SOUND_FSB_LOAD: u32 = 0xe59d_1270;
+const PHASE_SUBTITLE_SITE: u32 = 0x000e_d3d4;
+const PHASE_SUBTITLE_LOAD: u32 = 0xe59d_1330;
+const PHASE_CACHE_NODE_SITE: u32 = 0x000e_d5c0;
+const PHASE_CACHE_NODE_LOAD: u32 = 0xe59d_1370;
+const PHASE_CACHE_IMAGE_SITE: u32 = 0x000e_e05c;
+const PHASE_CACHE_IMAGE_LOAD: u32 = 0xe59d_1510;
+const PHASE_PARTICLE_SITE: u32 = 0x000e_e5f8;
+const PHASE_PARTICLE_LOAD: u32 = 0xe59d_1610;
+const PHASE_SET_PROGRESS_SITE: u32 = 0x000e_e900;
+const PHASE_SET_PROGRESS_LDRB: u32 = 0xe5da_0050;
+
 const SPLASH_ENTRY: u32 = 0x0026_30b0;
 const SPLASH_ADD: u32 = 0x0026_30b4;
 const SPLASH_STORE: u32 = 0x0026_30b8;
@@ -145,6 +163,37 @@ const FINGERPRINTS: &[(u32, u32, &str)] = &[
         "cache-complete-mov",
     ),
     (CACHE_WORKER_SITE, CACHE_WORKER_ADD, "cache-worker-add"),
+    (PHASE_IMAGE2D_SITE, PHASE_IMAGE2D_LOAD, "phase-image2d-load"),
+    (
+        PHASE_SOUND_FSB_SITE,
+        PHASE_SOUND_FSB_LOAD,
+        "phase-sound-fsb-load",
+    ),
+    (
+        PHASE_SUBTITLE_SITE,
+        PHASE_SUBTITLE_LOAD,
+        "phase-subtitle-load",
+    ),
+    (
+        PHASE_CACHE_NODE_SITE,
+        PHASE_CACHE_NODE_LOAD,
+        "phase-cache-node-load",
+    ),
+    (
+        PHASE_CACHE_IMAGE_SITE,
+        PHASE_CACHE_IMAGE_LOAD,
+        "phase-cache-image-load",
+    ),
+    (
+        PHASE_PARTICLE_SITE,
+        PHASE_PARTICLE_LOAD,
+        "phase-particle-load",
+    ),
+    (
+        PHASE_SET_PROGRESS_SITE,
+        PHASE_SET_PROGRESS_LDRB,
+        "phase-set-progress-ldrb",
+    ),
     (HEADPHONE_CTOR, 0xe92d_40f0, "headphone-ctor"),
 ];
 
@@ -162,6 +211,13 @@ const PATCH_SITES: &[u32] = &[
     CACHE_UPDATE_SITE,
     CACHE_COMPLETE_SITE,
     CACHE_WORKER_SITE,
+    PHASE_IMAGE2D_SITE,
+    PHASE_SOUND_FSB_SITE,
+    PHASE_SUBTITLE_SITE,
+    PHASE_CACHE_NODE_SITE,
+    PHASE_CACHE_IMAGE_SITE,
+    PHASE_PARTICLE_SITE,
+    PHASE_SET_PROGRESS_SITE,
 ];
 
 #[derive(Default)]
@@ -212,6 +268,8 @@ pub(crate) struct State {
     cache_complete_logged: bool,
     callback_logged: bool,
     cache_worker: Option<(u32, usize)>,
+    phase_started: Option<Instant>,
+    phase_seen: u16,
 }
 
 fn word(env: &Environment, address: u32) -> Option<u32> {
@@ -380,6 +438,16 @@ pub(crate) fn handle_breakpoint(env: &mut Environment) -> bool {
         }
         LOADER_CALLBACK_SITE => {
             handle_loader_callback(env);
+            true
+        }
+        site @ (PHASE_IMAGE2D_SITE
+        | PHASE_SOUND_FSB_SITE
+        | PHASE_SUBTITLE_SITE
+        | PHASE_CACHE_NODE_SITE
+        | PHASE_CACHE_IMAGE_SITE
+        | PHASE_PARTICLE_SITE
+        | PHASE_SET_PROGRESS_SITE) => {
+            handle_loader_phase(env, site);
             true
         }
         CACHE_UPDATE_SITE => {
@@ -805,18 +873,109 @@ fn handle_cache_worker(env: &mut Environment) {
 
     let frame = frame();
     let thread = env.current_thread;
+    let now = Instant::now();
     let trace = &mut env.framework_state.opengles.ds_splash_trace;
     if trace.worker_hits != 0 {
         return;
     }
     trace.worker_hits += 1;
     trace.cache_worker = Some((task, thread));
+    trace.phase_started = Some(now);
     echo!(
         "[DSsplash] kind=cache-worker frame={} thread={} task={:#x} finished28={} missing={:#04x} action=observe-replay-add",
         frame,
         thread,
         task,
         finished,
+        missing
+    );
+}
+
+fn handle_loader_phase(env: &mut Environment, site: u32) {
+    let regs = *env.cpu.regs();
+    let sp = regs[Cpu::SP];
+    let (target, value, label, bit) = match site {
+        PHASE_IMAGE2D_SITE => (
+            1,
+            env.mem.required_u32(sp.wrapping_add(0xd0)),
+            "image2d-first-return",
+            1u16 << 0,
+        ),
+        PHASE_SOUND_FSB_SITE => (
+            1,
+            env.mem.required_u32(sp.wrapping_add(0x270)),
+            "sound-fsb-first-return",
+            1u16 << 1,
+        ),
+        PHASE_SUBTITLE_SITE => (
+            1,
+            env.mem.required_u32(sp.wrapping_add(0x330)),
+            "subtitle-first-return",
+            1u16 << 2,
+        ),
+        PHASE_CACHE_NODE_SITE => (
+            1,
+            env.mem.required_u32(sp.wrapping_add(0x370)),
+            "cache-node-first-return",
+            1u16 << 3,
+        ),
+        PHASE_CACHE_IMAGE_SITE => (
+            1,
+            env.mem.required_u32(sp.wrapping_add(0x510)),
+            "cache-image-first-return",
+            1u16 << 4,
+        ),
+        PHASE_PARTICLE_SITE => (
+            1,
+            env.mem.required_u32(sp.wrapping_add(0x610)),
+            "particle-first-return",
+            1u16 << 5,
+        ),
+        PHASE_SET_PROGRESS_SITE => (
+            0,
+            env.mem.required_u8(regs[10].wrapping_add(0x50)) as u32,
+            "set-progress-0.95",
+            1u16 << 6,
+        ),
+        _ => return,
+    };
+
+    // Replay the original post-call LDR/LDRB exactly. The required typed
+    // reads above happen first; LDR/LDRB never touch APSR flags.
+    replay_load(env.cpu.regs_mut(), site, target, value);
+
+    let now = Instant::now();
+    let (task, started, first) = {
+        let trace = &mut env.framework_state.opengles.ds_splash_trace;
+        let first = trace.phase_seen & bit == 0;
+        trace.phase_seen |= bit;
+        (
+            trace.cache_worker.map(|(task, _)| task),
+            trace.phase_started,
+            first,
+        )
+    };
+    if !first {
+        return;
+    }
+    let elapsed_ms = started.map_or(0, |start| now.saturating_duration_since(start).as_millis());
+    let mut missing = 0u8;
+    let progress = task.filter(|task| *task != 0).map_or(f32::NAN, |task| {
+        f32::from_bits(optional_word(
+            env,
+            task.wrapping_add(0x1c),
+            &mut missing,
+            0x01,
+        ))
+    });
+    echo!(
+        "[DSsplash] kind=loader-phase frame={} site={:#x} phase={} task={:#x} elapsed_ms={} progress={:.6} missing={:#04x} action=observe-replay-ldr",
+        frame(),
+        site,
+        label,
+        task.unwrap_or(0),
+        elapsed_ms,
+        progress,
         missing
     );
 }
@@ -854,7 +1013,14 @@ mod tests {
         assert_eq!(STARTUP_DRAW_SITE, 0x0026_4760);
         assert_eq!(PREGAME_STARTUP_DRAW_SITE, 0x0026_43b8);
         assert_eq!(PREGAME_MENU_DRAW_SITE, 0x0026_400c);
-        assert_eq!(FINGERPRINTS.len(), 28);
+        assert_eq!(PHASE_IMAGE2D_SITE, 0x000e_c0c0);
+        assert_eq!(PHASE_SOUND_FSB_SITE, 0x000e_cebc);
+        assert_eq!(PHASE_SUBTITLE_SITE, 0x000e_d3d4);
+        assert_eq!(PHASE_CACHE_NODE_SITE, 0x000e_d5c0);
+        assert_eq!(PHASE_CACHE_IMAGE_SITE, 0x000e_e05c);
+        assert_eq!(PHASE_PARTICLE_SITE, 0x000e_e5f8);
+        assert_eq!(PHASE_SET_PROGRESS_SITE, 0x000e_e900);
+        assert_eq!(FINGERPRINTS.len(), 35);
         assert!(FINGERPRINTS
             .iter()
             .any(|&(site, word, _)| { site == SPLASH_UPDATE_SITE && word == SPLASH_UPDATE_LOAD }));
@@ -872,6 +1038,13 @@ mod tests {
             CACHE_UPDATE_SITE,
             CACHE_COMPLETE_SITE,
             CACHE_WORKER_SITE,
+            PHASE_IMAGE2D_SITE,
+            PHASE_SOUND_FSB_SITE,
+            PHASE_SUBTITLE_SITE,
+            PHASE_CACHE_NODE_SITE,
+            PHASE_CACHE_IMAGE_SITE,
+            PHASE_PARTICLE_SITE,
+            PHASE_SET_PROGRESS_SITE,
         ] {
             assert!(PATCH_SITES.contains(&site));
         }

@@ -125,6 +125,7 @@ cache-update 到 frame529，progress=0/finished=0；loader-draw 的 `+0x34=0`；
 [DSsplash] kind=layer-update frame=... layer_vtable=0xa86f98 ...
 [DSsplash] kind=loader-draw frame=... loader=... task=... task_flag5d=0 ...
 [DSsplash] kind=cache-worker frame=... thread=... task=... finished28=0 ...
+[DSsplash] kind=loader-phase frame=... site=... phase=image2d-first-return task=... elapsed_ms=... progress=...
 [DSsplash] kind=cache-update frame=... task=... finished28=0 progress=0.123456 ... worker=tid=... active=... saved=... pc=... lr=... block=...
 [DSsplash] kind=cache-complete frame=... task=... finished28=0 progress=...
 [DSsplash] kind=cache-ready frame=... loader=... task=...
@@ -164,3 +165,27 @@ parent vtable 用来区分 `PreGameFromStartup`/`PreGameFromMenu`（以及是否
   不伪造 OnLoadingFinished；不自动过关。
 - 未验证：本轮 loader 探针日志、真实完成路径、菜单与第 1 章；Mac 仅由
   指定协调会话操作。
+
+## 007dee LoadTaskCache::Run phase-return anchors
+
+The 007dee samples show tid 7 active with 119 distinct worker PCs and only one
+temporary Mutex(2); they prove the worker is executing resource parsing and is
+not pinned to one PC, but they do not identify a completed top-level resource
+phase. Add seven one-shot phase-return anchors, each at the instruction after
+the first call of a known stage. They are not per-vertex or per-frame hooks.
+
+| phase | site | original word | first call completed |
+|---|---|---|---|
+| image2d-first-return | `0xEC0C0` | `E59D10D0` | `ModelCache::LoadImage2D` |
+| sound-fsb-first-return | `0xECEBC` | `E59D1270` | `SoundManager::LoadFSB` |
+| subtitle-first-return | `0xED3D4` | `E59D1330` | `SubtitleData::Load` |
+| cache-node-first-return | `0xED5C0` | `E59D1370` | `ModelCache::CachePreloadNode` |
+| cache-image-first-return | `0xEE05C` | `E59D1510` | `ModelCache::CachePreloadImage2D` |
+| particle-first-return | `0xEE5F8` | `E59D1610` | `GameObjectParticleSystem::CacheSystem` |
+| set-progress-0.95 | `0xEE900` | `E5DA0050` | `Task::SetProgress(0.95)` returned |
+
+Each anchor uses a required typed game-memory load and replays only the
+original target register and PC. It logs once per process:
+`kind=loader-phase phase=... elapsed_ms=... progress=...`, where elapsed time is
+measured from the sampled cache-worker entry, not guest time. No clock, thread,
+task, progress, gate, loader, input, resolution or splash value is changed.
