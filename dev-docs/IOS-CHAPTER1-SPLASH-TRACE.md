@@ -200,3 +200,78 @@ original target register and PC. It logs once per process:
 `kind=loader-phase phase=... elapsed_ms=... progress=...`, where elapsed time is
 measured from the sampled cache-worker entry, not guest time. No clock, thread,
 task, progress, gate, loader, input, resolution or splash value is changed.
+
+## 007dee3 long-run world-task gate branch
+
+The 007dee3 long run now proves the cache path finished, but not the world task:
+
+- frame1193 `cache-complete progress=0.95`, frame1194 `cache-ready`;
+- `loader-draw` binds task `0x3047A640`, yet `task_flag5d=0` through frame2147;
+- 953 loader-task lines have no callback and gate39 stays 0, while world
+  textures and chapter hooks continue;
+- the original Run code explains the fork exactly:
+
+```text
+0xD324C  BL LayerGameWorld::LoadLevel
+0xD3250  LDRB r0,[r4,#0x5C]   ; InitHud completion
+0xD3254  CMP r0,#0
+0xD3258  BNE 0xD3260
+0xD325C  B 0xD325C            ; one-time read, then unconditional self-loop
+0xD3260  ...                  ; success path
+0xD3488  STRB r0=1,[r5,#0x5C] ; InitHud write
+0xD3B58  UpdateRender -> renderer handoff, progress
+0xD3BA4  STRB r0=1,[r5,#0x5D] ; completion flag
+```
+
+`+0x5C` is the InitHud gate read once after LoadLevel; `+0x5D` is the later
+UpdateRender completion flag. They are not interchangeable. The new diagnostic
+does not write either field.
+
+### Six one-shot anchors
+
+The first four establish that the bound object is the real LoadTaskGameWorld
+and how far Run gets; the last two establish HUD and renderer completion.
+
+| phase | site | original word | purpose |
+|---|---|---|---|
+| world-run-entry | `0xD3064` | `E1A04000` | `this` in r0; record task, thread, vtable |
+| runwithrenderer1-return | `0xD311C` | `E59D0058` | first RunWithRenderer returned |
+| runwithrenderer2-return | `0xD31AC` | `E59D0068` | second RunWithRenderer returned |
+| loadlevel-return | `0xD3250` | `E5D4005C` | LoadLevel returned; live `+0x5C` |
+| init-hud-will-write | `0xD3484` | `E3A00001` | original MOV before InitHud store |
+| update-render-success | `0xD3BA0` | `E3A00001` | original MOV before `+0x5D=1` |
+
+Expected vtable is `0xA7C4E8`; the log prints raw `vtable` and `vtable_ok`.
+Each site replays only the original register/PC, with required typed reads for
+the LDR/LDRB. Memory and scheduler are unchanged.
+
+The existing loader-task sample is now one-second throttled by the live task,
+and when its task equals the world task it adds the saved worker
+`pc/lr/active/block`. No per-frame 953-line repetition. There is no self-loop
+breakpoint; the world PC sample shows whether it is at `0xD325C`.
+
+### Logs
+
+```text
+[DSsplash] kind=world-run-entry ... task=0x... thread=... vtable=... vtable_ok=...
+[DSsplash] kind=world-phase ... phase=runwithrenderer1-return ... thread=... world_tid=...
+[DSsplash] kind=world-phase ... phase=runwithrenderer2-return ...
+[DSsplash] kind=world-phase ... phase=loadlevel-return ... flag5c=... flag5d=... ...
+[DSsplash] kind=world-phase ... phase=init-hud-will-write ... flag5c=...
+[DSsplash] kind=world-phase ... phase=update-render-success ... progress=...
+[DSsplash] kind=loader-task ... task_vtable=... task_flag5d=... world=tid=... pc=... lr=... block=...
+```
+
+### Decision
+
+- Wrong vtable or `world-run-entry` absent: the bound object is not the real
+  LoadTaskGameWorld Run; do not touch the flag.
+- Both RunWithRenderer returns and LoadLevel return, `flag5c=0`, world PC at
+  `0xD325C`: original self-loop is the blocker. If InitHud later writes `+5C=1`
+  while the worker remains at `0xD325C`, a narrow re-read/scheduler fix is
+  justified; if it never writes, continue at the original HUD entry path.
+- `update-render-success` appears but `task_flag5d` remains 0: inspect the
+  original store/task identity; do not set the field.
+- If the world worker executes other PCs, follow those PCs instead of assuming
+  the self-loop.
+
