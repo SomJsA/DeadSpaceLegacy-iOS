@@ -1388,6 +1388,9 @@ impl Window {
             window
         };
 
+        #[cfg(target_os = "ios")]
+        crate::ios_landing::sync_guest_window(&window);
+
         if env::consts::OS == "android" {
             // Sanity check
             let gl_attr = video_ctx.gl_attr();

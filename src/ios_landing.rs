@@ -28,6 +28,11 @@ extern "C" {
         capacity: usize,
     ) -> bool;
     fn touchhle_ios_landing_take_play(window: *mut sdl2_sys::SDL_Window) -> bool;
+    fn touchhle_ios_landing_sync_window(
+        window: *mut sdl2_sys::SDL_Window,
+        phase: *const c_char,
+    ) -> bool;
+    fn touchhle_ios_landing_diagnose(window: *mut sdl2_sys::SDL_Window, phase: *const c_char);
     fn touchhle_ios_landing_tier() -> i32;
     fn touchhle_ios_landing_take_settings() -> bool;
     fn touchhle_ios_landing_sources(included: bool, local: bool);
@@ -56,6 +61,24 @@ type ImportJob = JoinHandle<Result<LaunchResource, String>>;
 
 fn localized<'a>(english: &'a str, chinese: &'a str) -> &'a str {
     if unsafe { touchhle_ios_text_is_chinese() } { chinese } else { english }
+}
+
+/// Keep the launcher's SDL UIWindow on the active UIWindowScene. Duo can
+/// connect/activate a different scene when the launcher is opened directly on
+/// the inner panel or when the user folds after the launcher appears.
+pub(crate) fn sync_launcher_window(window: &sdl2::video::Window) -> bool {
+    unsafe { touchhle_ios_landing_sync_window(window.raw(), c"launcher".as_ptr()) }
+}
+
+/// The guest window is created after Play; align it once before its EAGL view
+/// exists. After the guest starts, fold handling belongs to the Play-locked
+/// source/destination path and this function is not called again.
+pub(crate) fn sync_guest_window(window: &sdl2::video::Window) {
+    unsafe { touchhle_ios_landing_sync_window(window.raw(), c"guest-initial".as_ptr()) };
+}
+
+fn diagnose_launcher(window: &sdl2::video::Window, phase: &std::ffi::CStr) {
+    unsafe { touchhle_ios_landing_diagnose(window.raw(), phase.as_ptr()) };
 }
 type FolderJob = JoinHandle<Result<FolderOutcome, String>>;
 
@@ -293,6 +316,7 @@ pub fn show(documents: &Path) -> Result<Option<PreparedLaunch>, String> {
         .opengl()
         .build()
         .map_err(|e| e.to_string())?;
+    let _ = sync_launcher_window(&window);
     let context = window.gl_create_context()?;
     window.gl_make_current(&context)?;
     gl::load_with(|name| video.gl_get_proc_address(name).cast());
@@ -309,6 +333,7 @@ pub fn show(documents: &Path) -> Result<Option<PreparedLaunch>, String> {
         refresh(&window, resource.as_ref(), &notice, false, included.as_ref(), &state.assets)?;
         eprintln!("[IOSHost] setup overlay passed safe area, hit testing and SDL drawable restoration");
     }
+    diagnose_launcher(&window, c"ready");
     eprintln!("[IOSHost] mobile-landing-ready");
     let mut events = sdl.event_pump()?;
     let mut import: Option<ImportJob> = None;
@@ -379,6 +404,7 @@ pub fn show(documents: &Path) -> Result<Option<PreparedLaunch>, String> {
                 refresh(&window, resource.as_ref(), &notice, true, included.as_ref(), &state.assets)?;
             } else if unsafe { touchhle_ios_landing_take_play(window.raw()) } {
                 if let Some(game) = resource.as_ref() {
+                    eprintln!("[IOSHost] play-intent accepted resource={}", game.ipa.display());
                     match storage::inspect_ipa(&game.ipa) {
                         Ok(()) => return Ok(resource.map(|resource| PreparedLaunch { resource, data_root: state.saves })),
                         Err(error) => {
@@ -386,6 +412,8 @@ pub fn show(documents: &Path) -> Result<Option<PreparedLaunch>, String> {
                             refresh(&window, resource.as_ref(), &notice, false, included.as_ref(), &state.assets)?;
                         }
                     }
+                } else {
+                    eprintln!("[IOSHost] play-intent ignored reason=no-resource");
                 }
             }
         }
@@ -426,6 +454,10 @@ pub fn show(documents: &Path) -> Result<Option<PreparedLaunch>, String> {
         }
         if unsafe { touchhle_ios_landing_take_settings() } {
             refresh(&window, resource.as_ref(), &notice, import.is_some() || folder.is_some(), included.as_ref(), &state.assets)?;
+        }
+        if sync_launcher_window(&window) {
+            refresh(&window, resource.as_ref(), &notice, import.is_some() || folder.is_some(), included.as_ref(), &state.assets)?;
+            dirty = true;
         }
         if dirty {
             let (width, height) = window.drawable_size();

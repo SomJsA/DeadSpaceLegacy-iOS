@@ -111,6 +111,14 @@ Duo 外屏/内屏、半开/展开/折回需要真实 Device Hub 或真机证据�
 仍 1398×2034，内屏出现裁切），因此本候选改为“源锁定 + 输出等比合成”，
 不再等待 guest 重建。
 
+## 启动器 active scene
+
+Duo 的内屏冷启和外屏 launcher→内屏 Play 由独立宿主生命周期处理：
+`ios_landing_bridge.m` 把 launcher/guest-initial 的 SDL `UIWindow` 同步到当前
+foreground-active `UIWindowScene`，并在 Play 后、guest EAGL 创建前对齐一次；
+guest 启动后不再周期迁移，b909 的 Play source/destination 合成保持原路径。
+诊断/根因见 `dev-docs/IOS-LAUNCHER-SCENE-LIFECYCLE.md`。
+
 ## 构建
 
 Mac 协调会话使用独立 checkout，先取公共源码：

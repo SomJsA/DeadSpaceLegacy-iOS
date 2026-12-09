@@ -87,6 +87,20 @@ static uint32_t touchhleHashPointer(const void *pointer) {
     return hash;
 }
 
+static UIWindowScene *touchhleActiveWindowScene(void) {
+    UIApplication *application = UIApplication.sharedApplication;
+    UIScreen *mainScreen = UIScreen.mainScreen;
+    UIWindowScene *fallback = nil;
+    for (UIScene *item in application.connectedScenes) {
+        if (![item isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *scene = (UIWindowScene *)item;
+        if (scene.activationState != UISceneActivationStateForegroundActive) continue;
+        if (!fallback) fallback = scene;
+        if (mainScreen && scene.screen == mainScreen) return scene;
+    }
+    return fallback;
+}
+
 static UIWindow *touchhleResolveWindow(SDL_Window *sdl_window) {
     if (sdl_window) {
         SDL_SysWMinfo info;
@@ -95,6 +109,19 @@ static UIWindow *touchhleResolveWindow(SDL_Window *sdl_window) {
             UIWindow *window = info.info.uikit.window;
             if (window) return window;
         }
+    }
+    UIWindowScene *active = touchhleActiveWindowScene();
+    if (active) {
+        for (UIWindow *window in active.windows) {
+            if (!window.hidden) return window;
+        }
+        for (UIWindow *window in active.windows) {
+            return window;
+        }
+        /* The active scene can be foreground while the previous SDL window is
+         * already gone. Do not fall through to a window owned by another
+         * scene/screen; let the snapshot use the active scene bounds below. */
+        return nil;
     }
     UIApplication *application = UIApplication.sharedApplication;
     for (UIWindow *window in application.windows) {
@@ -106,8 +133,8 @@ static UIWindow *touchhleResolveWindow(SDL_Window *sdl_window) {
     return nil;
 }
 
-static UIInterfaceOrientation touchhleResolveOrientation(UIWindow *window) {
-    UIWindowScene *scene = window.windowScene;
+static UIInterfaceOrientation touchhleResolveOrientation(UIWindow *window, UIWindowScene *active) {
+    UIWindowScene *scene = window.windowScene ?: active;
     if (scene) {
 #if __IPHONE_OS_VERSION_MAX_ALLOWED >= 260000
         if (@available(iOS 26.0, *)) {
@@ -127,12 +154,14 @@ int touchhle_ios_display_snapshot(SDL_Window *sdl_window, TouchHLEDisplaySnapsho
 
     @autoreleasepool {
         UIWindow *window = touchhleResolveWindow(sdl_window);
-        UIWindowScene *scene = window.windowScene;
-        UIScreen *screen = window.screen ?: UIScreen.mainScreen;
+        UIWindowScene *active = window ? nil : touchhleActiveWindowScene();
+        UIWindowScene *scene = window.windowScene ?: active;
+        UIScreen *screen = window.screen ?: scene.screen ?: UIScreen.mainScreen;
         if (!screen) return -1;
 
         CGRect native = screen.nativeBounds;
-        CGRect bounds = window ? window.bounds : screen.bounds;
+        CGRect bounds = window ? window.bounds
+                              : (scene ? scene.coordinateSpace.bounds : screen.bounds);
         UIEdgeInsets safe = window ? window.safeAreaInsets : UIEdgeInsetsZero;
         CGFloat native_scale = screen.nativeScale > 0.0 ? screen.nativeScale : 1.0;
         CGFloat content_scale = window && window.contentScaleFactor > 0.0
@@ -151,7 +180,7 @@ int touchhle_ios_display_snapshot(SDL_Window *sdl_window, TouchHLEDisplaySnapsho
         if (drawable_width <= 0 || drawable_height <= 0) return -1;
 
         out->scene_available = scene != nil ? 1u : 0u;
-        out->orientation = (uint32_t)touchhleResolveOrientation(window);
+        out->orientation = (uint32_t)touchhleResolveOrientation(window, scene);
         out->display_id = touchhleHashPointer(screen) ^ touchhleHashPointer(scene);
         out->panel_width = (uint32_t)llround(fabs(native.size.width));
         out->panel_height = (uint32_t)llround(fabs(native.size.height));

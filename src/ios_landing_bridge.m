@@ -9,6 +9,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <mach/mach.h>
 #include <stddef.h>
@@ -129,6 +130,7 @@ int32_t touchhle_ios_fps_limit_preference(void) {
 
 static BOOL launcherSettingsDirty;
 static BOOL launcherLanguageDirty;
+static bool landing_diagnostics_enabled(void);
 static bool includedGamePresent;
 static bool localGamePresent;
 static int32_t gameSourceRequest;
@@ -289,7 +291,16 @@ static UIButton *launcherSectionButton(NSString *title, UIScrollView *scroll, UI
     [super dealloc];
 }
 
-- (void)startGame { self.playRequested = YES; }
+- (void)startGame {
+    self.playRequested = YES;
+    fprintf(stderr,
+            "[IOSHost] launcher-play-callback overlay=%p window=%p bounds=%.0fx%.0f "
+            "playFrame=%.0fx%.0f enabled=%d\n",
+            (__bridge void *)self, (__bridge void *)self.window,
+            self.bounds.size.width, self.bounds.size.height,
+            self.play.frame.size.width, self.play.frame.size.height,
+            self.play.enabled ? 1 : 0);
+}
 
 - (void)setHDTextEnabled:(UISwitch *)control {
     [[NSUserDefaults standardUserDefaults] setInteger:control.on ? 7 : 0 forKey:textLayersKey];
@@ -370,6 +381,20 @@ static UIButton *launcherSectionButton(NSString *title, UIScrollView *scroll, UI
 }
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     UIView *hit = [super hitTest:point withEvent:event];
+    if (landing_diagnostics_enabled()) {
+        UITouch *touch = event.allTouches.anyObject;
+        if (touch && touch.phase == UITouchPhaseBegan) {
+            CGPoint inWindow = [self convertPoint:point toView:self.window];
+            fprintf(stderr,
+                    "[IOSHost] launcher-hit point=%.1f,%.1f window=%.1f,%.1f overlay=%.0fx%.0f "
+                    "play=%.0fx%.0f hit=%s\n",
+                    inWindow.x, inWindow.y, self.window ? self.window.bounds.size.width : 0.0,
+                    self.window ? self.window.bounds.size.height : 0.0,
+                    self.bounds.size.width, self.bounds.size.height,
+                    self.play.frame.size.width, self.play.frame.size.height,
+                    hit ? NSStringFromClass([hit class]).UTF8String : "nil");
+        }
+    }
     return hit == self ? nil : hit;
 }
 @end
@@ -409,6 +434,157 @@ static TouchHLESettingsButton *settings_button(TouchHLEHostOverlay *overlay) {
             return (TouchHLESettingsButton *)subview;
     }
     return nil;
+}
+
+static bool landing_diagnostics_enabled(void) {
+    return getenv("TOUCHHLE_IOS_LANDING_DIAGNOSE") != NULL;
+}
+
+static void landing_log_scenes(const char *phase) {
+    @autoreleasepool {
+        UIApplication *application = UIApplication.sharedApplication;
+        UIScreen *mainScreen = UIScreen.mainScreen;
+        fprintf(stderr, "[IOSHost] launcher-scenes phase=%s count=%lu mainScreen=%p\n",
+                phase, (unsigned long)application.connectedScenes.count, (__bridge void *)mainScreen);
+        for (UIScene *item in application.connectedScenes) {
+            if (![item isKindOfClass:[UIWindowScene class]]) {
+                fprintf(stderr, "[IOSHost] launcher-scenes phase=%s nonWindowScene=%p\n",
+                        phase, (__bridge void *)item);
+                continue;
+            }
+            UIWindowScene *scene = (UIWindowScene *)item;
+            UIScreen *screen = scene.screen;
+            CGRect native = screen ? screen.nativeBounds : CGRectZero;
+            CGRect points = scene.coordinateSpace.bounds;
+            fprintf(stderr,
+                    "[IOSHost] launcher-scenes phase=%s scene=%p screen=%p state=%ld "
+                    "interface=%ld points=%.0fx%.0f native=%.0fx%.0f\n",
+                    phase, (__bridge void *)scene, (__bridge void *)screen,
+                    (long)scene.activationState, (long)scene.interfaceOrientation,
+                    points.size.width, points.size.height,
+                    native.size.width, native.size.height);
+        }
+    }
+}
+
+static UIWindowScene *landing_active_scene(UIWindow *current) {
+    UIApplication *application = UIApplication.sharedApplication;
+    UIScreen *mainScreen = UIScreen.mainScreen;
+    UIWindowScene *fallback = nil;
+    UIWindowScene *currentScene = current.windowScene;
+
+    if (currentScene && currentScene.activationState == UISceneActivationStateForegroundActive &&
+        (!mainScreen || currentScene.screen == mainScreen)) {
+        return currentScene;
+    }
+    for (UIScene *item in application.connectedScenes) {
+        if (![item isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *scene = (UIWindowScene *)item;
+        if (scene.activationState != UISceneActivationStateForegroundActive) continue;
+        if (!fallback) fallback = scene;
+        if (mainScreen && scene.screen == mainScreen) return scene;
+    }
+    if (fallback) return fallback;
+    if (currentScene) return currentScene;
+    for (UIWindow *window in application.windows) {
+        if (window.isKeyWindow && window.windowScene) return window.windowScene;
+    }
+    return nil;
+}
+
+static void landing_log_window(const char *phase, UIWindow *window, UIWindowScene *active) {
+    @autoreleasepool {
+        if (!window) {
+            fprintf(stderr, "[IOSHost] launcher-window phase=%s window=null active=%p\n",
+                    phase, (__bridge void *)active);
+            return;
+        }
+        TouchHLEHostOverlay *overlay = host_overlay(window);
+        UIView *root = window.rootViewController.view;
+        UIButton *play = overlay.play;
+        CGRect overlayFrame = overlay ? overlay.frame : CGRectZero;
+        CGRect playFrame = play ? play.frame : CGRectZero;
+        CGPoint playCenter = play ? CGPointMake(CGRectGetMidX(play.bounds), CGRectGetMidY(play.bounds)) : CGPointZero;
+        CGPoint playCenterInWindow = play ? [play convertPoint:playCenter toView:window] : CGPointZero;
+        UIView *playHit = nil;
+        if (play && play.enabled) {
+            playHit = [window hitTest:playCenterInWindow withEvent:nil];
+        }
+        fprintf(stderr,
+                "[IOSHost] launcher-window phase=%s window=%p scene=%p screen=%p activeScene=%p "
+                "bounds=%.0fx%.0f root=%p overlay=%p overlayFrame=%.0fx%.0f play=%p playFrame=%.0fx%.0f "
+                "playCenter=%.0f,%.0f hit=%s hidden=%d key=%d\n",
+                phase, (__bridge void *)window, (__bridge void *)window.windowScene,
+                (__bridge void *)window.screen, (__bridge void *)active,
+                window.bounds.size.width, window.bounds.size.height,
+                (__bridge void *)root, (__bridge void *)overlay,
+                overlayFrame.size.width, overlayFrame.size.height,
+                (__bridge void *)play, playFrame.size.width, playFrame.size.height,
+                playCenterInWindow.x, playCenterInWindow.y,
+                playHit ? NSStringFromClass([playHit class]).UTF8String : "nil",
+                window.hidden ? 1 : 0, window.isKeyWindow ? 1 : 0);
+    }
+}
+
+bool touchhle_ios_landing_sync_window(SDL_Window *sdlWindow, const char *phase) {
+    @autoreleasepool {
+        UIWindow *window = touchhle_ios_window(sdlWindow);
+        if (!window) {
+            if (landing_diagnostics_enabled()) {
+                fprintf(stderr, "[IOSHost] launcher-sync phase=%s window=null\n", phase);
+            }
+            return false;
+        }
+        UIWindowScene *active = landing_active_scene(window);
+        if (!active) {
+            if (landing_diagnostics_enabled()) {
+                fprintf(stderr, "[IOSHost] launcher-sync phase=%s no active window scene\n", phase);
+            }
+            return false;
+        }
+
+        BOOL changed = NO;
+        if (window.windowScene != active) {
+            window.windowScene = active;
+            changed = YES;
+        }
+        CGRect bounds = active.coordinateSpace.bounds;
+        if (!CGRectEqualToRect(window.frame, bounds)) {
+            window.frame = bounds;
+            changed = YES;
+        }
+        if (!changed) {
+            return false;
+        }
+
+        [window makeKeyAndVisible];
+        [window layoutIfNeeded];
+        UIView *root = window.rootViewController.view;
+        TouchHLEHostOverlay *overlay = host_overlay(window);
+        if (root && overlay) {
+            attach_overlay(overlay, root);
+            [overlay setNeedsLayout];
+            [overlay layoutIfNeeded];
+        }
+        fprintf(stderr,
+                "[IOSHost] launcher-sync phase=%s window=%p scene=%p screen=%p bounds=%.0fx%.0f "
+                "overlay=%p play=%p\n",
+                phase, (__bridge void *)window, (__bridge void *)window.windowScene,
+                (__bridge void *)window.screen, window.bounds.size.width, window.bounds.size.height,
+                (__bridge void *)overlay, (__bridge void *)(overlay ? overlay.play : nil));
+        landing_log_scenes(phase);
+        landing_log_window(phase, window, active);
+        return true;
+    }
+}
+
+void touchhle_ios_landing_diagnose(SDL_Window *sdlWindow, const char *phase) {
+    @autoreleasepool {
+        UIWindow *window = touchhle_ios_window(sdlWindow);
+        UIWindowScene *active = landing_active_scene(window);
+        landing_log_scenes(phase);
+        landing_log_window(phase, window, active);
+    }
 }
 
 bool touchhle_ios_landing_set(SDL_Window *sdlWindow, const char *text, const char *subtitle) {
@@ -678,6 +854,16 @@ bool touchhle_ios_landing_take_play(SDL_Window *window) {
     TouchHLEHostOverlay *overlay = host_overlay(touchhle_ios_window(window));
     BOOL requested = overlay.playRequested;
     overlay.playRequested = NO;
+    if (requested) {
+        fprintf(stderr,
+                "[IOSHost] launcher-play-intent window=%p overlay=%p overlayFrame=%.0fx%.0f "
+                "playFrame=%.0fx%.0f\n",
+                (__bridge void *)touchhle_ios_window(window), (__bridge void *)overlay,
+                overlay ? overlay.frame.size.width : 0.0,
+                overlay ? overlay.frame.size.height : 0.0,
+                overlay ? overlay.play.frame.size.width : 0.0,
+                overlay ? overlay.play.frame.size.height : 0.0);
+    }
     return requested;
 }
 
