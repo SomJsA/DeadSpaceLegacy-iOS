@@ -18,7 +18,7 @@ ctor 参数 `1000,state=0`；`+0x2C` 累计、`+0x28` state、`+0x34` hold(1000)
 
 现有未决分流只能在原版对象/父层/draw 上观察，而不是再改 Timer 或内容。
 
-## 探针（默认关，三处）
+## 探针（默认关，四处）
 
 环境：
 
@@ -26,15 +26,18 @@ ctor 参数 `1000,state=0`；`+0x2C` 累计、`+0x28` state、`+0x34` hold(1000)
 TOUCHHLE_DS_SPLASH_TRACE=1
 ```
 
-三处断点，均只在安装前核对原版 ARM 字与 Headphone vtable；任何不匹配都不写：
+四处断点均在安装前核对原版 ARM 指令与 vtable。任何一处不匹配都会保持关闭。
 
 | 用途 | site | 原指令 | 复放 |
 |---|---|---|---|
 | Headphone Splash::Update | `0x2630BC` | `LDR r2,[r0,#0x28]` | typed read state，`r2=state`，`PC+=4` |
 | LayerSplash::Update 活动子对象 | `0x2631C8` | `LDR r1,[r4,#0x34]` | typed read index，`r1=index`，`PC+=4` |
 | LayerSplash::OnDraw 实际子页 | `0x263F90` | `MOV r1,r4` | `r1=r4`，`PC+=4` |
+| PreMenuFromStartupSplash::OnDraw 实际子页 | `0x264760` | `MOV r1,r4` | `r1=r4`，`PC+=4` |
 
-三处均不改 APSR/flags、时间、state、gate、
+正常冷启在 `PreMenuFromStartupSplash::InitSplashScreens` 的 `0x2648A4` 构造耳机页。该层重写 `OnDraw`，活动子页在 `0x264760` 分派。按日志的 `site` 区分冷启层与基类。
+
+四处均不改 APSR/flags、时间、state、gate、
 timer、layer roster、draw 参数。`0x2630BC` 处 `r1` 已经是 `add`/`str` 后的
 **累计 timer**，日志字段为 `accumulated_timer`（有符号），不是原始 frame delta。
 
@@ -51,12 +54,12 @@ timer、layer roster、draw 参数。`0x2630BC` 处 `r1` 已经是 `add`/`str` �
 ## 一次运行该看什么
 
 ```text
-[DSsplash] original Splash/LayerSplash observer armed pid=... sites=3 ...
+[DSsplash] original Splash/LayerSplash observer armed pid=... sites=4 ...
 [DSsplash] kind=splash-update frame=... accumulated_timer=... timer_field=...
   state=0(fade-in)/1(hold)/3(fade-out)/4(done) hold=1000 gate38=0 gate39=0
   missing=0x00 hits=...
 [DSsplash] kind=layer-update frame=... index=0 count=1 child=... child_vtable=...
-[DSsplash] kind=layer-draw frame=... index=0 child_vtable=... child_state=...
+[DSsplash] kind=layer-draw frame=... site=0x264760 index=0 child_vtable=... child_state=...
 ```
 
 Mac 命令（复用上一轮脚本；只改 env 并保留同一 base/PID）：

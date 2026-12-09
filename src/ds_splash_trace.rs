@@ -1,6 +1,6 @@
 //! Opt-in, read-only observer for the original R7 splash/layer state machine.
 //!
-//! The three patched instructions are replayed one-for-one. No guest state,
+//! Patched instructions are replayed one-for-one. No guest state,
 //! delta, timer, state, gate, layer roster or draw command is rewritten.
 use crate::{
     cpu::Cpu,
@@ -22,6 +22,8 @@ const LAYER_UPDATE_LOAD: u32 = 0xe594_1034;
 
 /// LayerSplash::OnDraw: immediately before the active child's Draw call.
 const LAYER_DRAW_SITE: u32 = 0x0026_3f90;
+// PreMenuFromStartupSplash overrides OnDraw and constructs HeadphoneSplash.
+const STARTUP_DRAW_SITE: u32 = 0x0026_4760;
 const LAYER_DRAW_MOV: u32 = 0xe1a0_1004;
 
 const SPLASH_ENTRY: u32 = 0x0026_30b0;
@@ -33,6 +35,11 @@ const LAYER_CHILD_LOAD: u32 = 0x0026_31cc;
 const LAYER_DRAW_ENTRY: u32 = 0x0026_3f2c;
 const LAYER_DRAW_CHILD_LOAD: u32 = 0x0026_3f8c;
 const LAYER_DRAW_VTABLE_LOAD: u32 = 0x0026_3f94;
+const STARTUP_DRAW_ENTRY: u32 = 0x0026_46fc;
+const STARTUP_DRAW_CHILD_LOAD: u32 = 0x0026_475c;
+const STARTUP_DRAW_VTABLE_LOAD: u32 = 0x0026_4764;
+const STARTUP_DRAW_VTABLE_SLOT: u32 = 0x00a8_7038;
+const STARTUP_HEADPHONE_CTOR_CALL: u32 = 0x0026_48a4;
 const HEADPHONE_CTOR: u32 = 0x0026_53b0;
 
 /// Object vtable installed by HeadphoneSplash::C2; +0xC is Splash::Update.
@@ -66,10 +73,37 @@ const FINGERPRINTS: &[(u32, u32, &str)] = &[
         0xe590_2000,
         "layer-draw-vtable-load",
     ),
+    (STARTUP_DRAW_ENTRY, 0xe92d_40b0, "startup-draw-entry"),
+    (
+        STARTUP_DRAW_CHILD_LOAD,
+        0xe790_0182,
+        "startup-draw-child-load",
+    ),
+    (STARTUP_DRAW_SITE, LAYER_DRAW_MOV, "startup-draw-mov"),
+    (
+        STARTUP_DRAW_VTABLE_LOAD,
+        0xe590_2000,
+        "startup-draw-vtable-load",
+    ),
+    (
+        STARTUP_DRAW_VTABLE_SLOT,
+        STARTUP_DRAW_ENTRY,
+        "startup-draw-vtable-slot",
+    ),
+    (
+        STARTUP_HEADPHONE_CTOR_CALL,
+        0xeb00_02c1,
+        "startup-headphone-constructor-call",
+    ),
     (HEADPHONE_CTOR, 0xe92d_40f0, "headphone-ctor"),
 ];
 
-const PATCH_SITES: &[u32] = &[SPLASH_UPDATE_SITE, LAYER_UPDATE_SITE, LAYER_DRAW_SITE];
+const PATCH_SITES: &[u32] = &[
+    SPLASH_UPDATE_SITE,
+    LAYER_UPDATE_SITE,
+    LAYER_DRAW_SITE,
+    STARTUP_DRAW_SITE,
+];
 
 #[derive(Default)]
 struct Sampler {
@@ -192,7 +226,7 @@ pub(crate) fn prime(env: &mut Environment) {
         env.cpu.invalidate_cache_range(site, 4);
     }
     env.framework_state.opengles.ds_splash_trace.armed = true;
-    echo!("[DSsplash] original Splash/LayerSplash observer armed pid={} sites=3; state/timing/draw unchanged; diagnostic overhead present", std::process::id());
+    echo!("[DSsplash] original Splash/LayerSplash observer armed pid={} sites={}; state/timing/draw unchanged; diagnostic overhead present", std::process::id(), PATCH_SITES.len());
 }
 
 pub(crate) fn handle_breakpoint(env: &mut Environment) -> bool {
@@ -208,8 +242,8 @@ pub(crate) fn handle_breakpoint(env: &mut Environment) -> bool {
             handle_layer_update(env);
             true
         }
-        LAYER_DRAW_SITE => {
-            handle_layer_draw(env);
+        site @ (LAYER_DRAW_SITE | STARTUP_DRAW_SITE) => {
+            handle_layer_draw(env, site);
             true
         }
         _ => false,
@@ -346,7 +380,7 @@ fn handle_layer_update(env: &mut Environment) {
     );
 }
 
-fn handle_layer_draw(env: &mut Environment) {
+fn handle_layer_draw(env: &mut Environment, site: u32) {
     let regs = *env.cpu.regs();
     let graphics = regs[4];
     let layer = regs[5];
@@ -357,19 +391,21 @@ fn handle_layer_draw(env: &mut Environment) {
     let child_state = optional_word(env, child.wrapping_add(0x28), &mut missing, 0x04);
 
     // Replay MOV r1,r4 exactly; MOV without an S suffix does not touch flags.
-    replay_load(env.cpu.regs_mut(), LAYER_DRAW_SITE, 1, graphics);
+    replay_load(env.cpu.regs_mut(), site, 1, graphics);
 
     let now = Instant::now();
     let frame = frame();
     let trace = &mut env.framework_state.opengles.ds_splash_trace;
     trace.draw_hits += 1;
-    let key = ((index as u64) << 40) ^ ((child_vtable as u64) << 8) ^ child_state as u64;
+    let key =
+        ((index as u64) << 40) ^ ((child_vtable as u64) << 8) ^ child_state as u64 ^ site as u64;
     if !trace.draw.allow(key, now) {
         return;
     }
     echo!(
-        "[DSsplash] kind=layer-draw frame={} layer={:#x} index={} child={:#x} child_vtable={:#x} child_state={} missing={:#04x} hits={} action=observe-replay-mov",
+        "[DSsplash] kind=layer-draw frame={} site={:#x} layer={:#x} index={} child={:#x} child_vtable={:#x} child_state={} missing={:#04x} hits={} action=observe-replay-mov",
         frame,
+        site,
         layer,
         index,
         child,
@@ -396,13 +432,15 @@ mod tests {
         assert_eq!(HEADPHONE_UPDATE_SLOT, 0x00a8_6e74);
         assert_eq!(HEADPHONE_UPDATE_FN, 0x0026_30b0);
         assert_eq!(HEADPHONE_VTABLE_DTOR, 0x0026_3dac);
-        assert_eq!(FINGERPRINTS.len(), 13);
+        assert_eq!(STARTUP_DRAW_SITE, 0x0026_4760);
+        assert_eq!(FINGERPRINTS.len(), 19);
         assert!(FINGERPRINTS
             .iter()
             .any(|&(site, word, _)| { site == SPLASH_UPDATE_SITE && word == SPLASH_UPDATE_LOAD }));
         assert!(PATCH_SITES.contains(&SPLASH_UPDATE_SITE));
         assert!(PATCH_SITES.contains(&LAYER_UPDATE_SITE));
         assert!(PATCH_SITES.contains(&LAYER_DRAW_SITE));
+        assert!(PATCH_SITES.contains(&STARTUP_DRAW_SITE));
     }
 
     #[test]
@@ -433,9 +471,16 @@ mod tests {
         assert_eq!(regs[1], 7);
         assert_eq!(regs[Cpu::PC], LAYER_UPDATE_SITE + 4);
 
-        replay_load(&mut regs, LAYER_DRAW_SITE, 1, 0xdead_beef);
-        assert_eq!(regs[1], 0xdead_beef);
-        assert_eq!(regs[Cpu::PC], LAYER_DRAW_SITE + 4);
+        for site in [LAYER_DRAW_SITE, STARTUP_DRAW_SITE] {
+            let mut regs = [0xa5a5_a5a5; 16];
+            regs[4] = 0xdead_beef;
+            let mut expected = regs;
+            expected[1] = regs[4];
+            expected[Cpu::PC] = site + 4;
+            let source = regs[4];
+            replay_load(&mut regs, site, 1, source);
+            assert_eq!(regs, expected);
+        }
     }
 
     #[test]
