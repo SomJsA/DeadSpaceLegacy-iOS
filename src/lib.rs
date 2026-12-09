@@ -42,6 +42,8 @@ mod ds_texture_upload_sync;
 #[cfg(any(target_os = "android", target_os = "ios"))]
 mod ds_chapter_overlay;
 mod ds_game_clock;
+#[cfg(any(test, all(target_os = "ios", target_abi = "sim", not(feature = "cpu-aot-strict"))))]
+mod ds_splash_trace;
 #[cfg(any(target_os = "ios", test))]
 mod ds_shader_projection;
 #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
