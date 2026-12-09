@@ -43,6 +43,7 @@ def prepare_sdl_scenes():
         'sdl2-uikit-scenes.patch',
         'sdl2-uikit-keyboard-teardown.patch',
         'sdl2-uikit-detached-controller.patch',
+        'sdl2-uikit-r7-active-scene.patch',
     )]
     # The newest patch depends on the earlier ones. If it is already applied,
     # an older patch's reverse-check may fail because the newer patch changed

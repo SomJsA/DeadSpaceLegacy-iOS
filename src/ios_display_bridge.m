@@ -13,6 +13,7 @@
 #include <math.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 typedef struct {
@@ -99,6 +100,53 @@ static UIWindowScene *touchhleActiveWindowScene(void) {
         if (mainScreen && scene.screen == mainScreen) return scene;
     }
     return fallback;
+}
+
+#if !TARGET_OS_TV
+extern void UIKit_SetPrimaryWindowScene(UIWindowScene *scene);
+#endif
+
+void touchhle_ios_display_activate_scene(void) {
+    @autoreleasepool {
+#if !TARGET_OS_TV
+        UIWindowScene *active = touchhleActiveWindowScene();
+        if (!active) {
+            for (UIWindow *window in UIApplication.sharedApplication.windows) {
+                if (window.windowScene) {
+                    active = window.windowScene;
+                    break;
+                }
+            }
+        }
+        if (!active) {
+            fprintf(stderr, "[IOSHost] play-source-scene active=null\n");
+            return;
+        }
+        UIInterfaceOrientation orientation = UIInterfaceOrientationUnknown;
+#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 260000
+        if (@available(iOS 26.0, *)) {
+            orientation = active.effectiveGeometry.interfaceOrientation;
+        } else
+#endif
+        {
+            orientation = active.interfaceOrientation;
+        }
+        CGRect points = active.coordinateSpace.bounds;
+        CGRect native = active.screen ? active.screen.nativeBounds : CGRectZero;
+        fprintf(stderr,
+                "[IOSHost] play-source-scene scene=%p screen=%p main=%d state=%ld "
+                "orientation=%ld points=%.0fx%.0f native=%.0fx%.0f statusBar=%ld\n",
+                (__bridge void *)active, (__bridge void *)active.screen,
+                active.screen == UIScreen.mainScreen ? 1 : 0,
+                (long)active.activationState, (long)orientation,
+                points.size.width, points.size.height,
+                native.size.width, native.size.height,
+                (long)UIApplication.sharedApplication.statusBarOrientation);
+        UIKit_SetPrimaryWindowScene(active);
+#else
+        fprintf(stderr, "[IOSHost] play-source-scene unsupported tvOS\n");
+#endif
+    }
 }
 
 static UIWindow *touchhleResolveWindow(SDL_Window *sdl_window) {

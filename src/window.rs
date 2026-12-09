@@ -1337,8 +1337,22 @@ impl Window {
         let mut window = if Self::rotatable_fullscreen() {
             // Without this, SDL will force fullscreen mode to be portrait.
             set_sdl2_orientation(device_orientation);
+            #[cfg(target_os = "ios")]
+            if crate::ios_display::active() {
+                // R7 only: re-orient SDL's display mode axes from the active
+                // UIWindowScene immediately before the fullscreen builder runs.
+                crate::ios_display::activate_scene();
+            }
             let screen_size = video_ctx.display_bounds(0).unwrap().size();
             let (width, height) = rotate_fullscreen_size(device_orientation, screen_size);
+            #[cfg(target_os = "ios")]
+            if crate::ios_display::active() {
+                eprintln!(
+                    "[IOSHost] guest-fullscreen-request display=0 bounds={}x{} orientation={:?} \
+                     window={}x{} type=exclusive",
+                    screen_size.0, screen_size.1, device_orientation, width, height
+                );
+            }
             let mut builder = video_ctx.window(title, width, height);
             builder.fullscreen().opengl();
             #[cfg(target_os = "ios")]
@@ -1387,6 +1401,16 @@ impl Window {
                 .unwrap();
             window
         };
+
+        #[cfg(target_os = "ios")]
+        if crate::ios_display::active() {
+            let size = window.size();
+            let drawable = window.drawable_size();
+            eprintln!(
+                "[IOSHost] guest-fullscreen-created size={}x{} drawable={}x{}",
+                size.0, size.1, drawable.0, drawable.1
+            );
+        }
 
         #[cfg(target_os = "ios")]
         crate::ios_landing::sync_guest_window(&window);

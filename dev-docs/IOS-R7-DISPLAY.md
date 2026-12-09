@@ -119,6 +119,10 @@ foreground-active `UIWindowScene`，并在 Play 后、guest EAGL 创建前对齐
 guest 启动后不再周期迁移，b909 的 Play source/destination 合成保持原路径。
 诊断/根因见 `dev-docs/IOS-LAUNCHER-SCENE-LIFECYCLE.md`。
 
+Play 前的 SDL 独占 fullscreen 显示模式轴和 active UIWindowScene 对齐见
+`dev-docs/IOS-PLAY-FULLSCREEN-MODE.md`；第四段 SDL overlay 只由 R7 宿主调用
+setter，非 R7 不改变旧行为。
+
 ## 构建
 
 Mac 协调会话使用独立 checkout，先取公共源码：

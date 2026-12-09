@@ -53,6 +53,7 @@ extern "C" {
         out: *mut RawSnapshot,
     ) -> i32;
     fn touchhle_ios_display_generation() -> u32;
+    fn touchhle_ios_display_activate_scene();
 }
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -127,6 +128,10 @@ pub fn configure(args: &mut Vec<String>) -> bool {
         echo!("[IOSDisplay] disabled by TOUCHHLE_IOS_DISPLAY=0");
         return false;
     }
+    // Make the scene that owns this Play action authoritative inside SDL before
+    // the guest fullscreen window selects a display mode. This updates SDL's
+    // desktop/current mode axes as well as the scene used by UIKit mode checks.
+    unsafe { touchhle_ios_display_activate_scene() };
     let deadline = Instant::now() + Duration::from_millis(1500);
     let mut geometry = read_snapshot(std::ptr::null_mut());
     while geometry
@@ -177,6 +182,14 @@ pub fn configure(args: &mut Vec<String>) -> bool {
 
 pub fn active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Re-orient SDL's display-mode axes from the active UIWindowScene. This is
+/// called at configure and again immediately before the guest fullscreen
+/// window is built (SDL video may have initialized after configure in the
+/// controlled auto-launch path).
+pub(crate) fn activate_scene() {
+    unsafe { touchhle_ios_display_activate_scene() };
 }
 
 /// The immutable Play source used by guest UIScreen, renderbuffer storage and
