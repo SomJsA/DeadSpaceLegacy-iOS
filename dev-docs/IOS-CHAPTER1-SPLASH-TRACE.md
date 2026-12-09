@@ -113,8 +113,8 @@ cache-update 到 frame529，progress=0/finished=0；loader-draw 的 `+0x34=0`；
 
 因此从既有低频 cache-update 读取记录到的 worker 线程：
 
-- `cache-worker` 入口保存 `env.current_thread`；
-- cache-update 只读 `env.threads[tid].active`、`blocked_by`、
+- `cache-worker` 入口保存任务地址和 `env.current_thread`；
+- cache-update 通过已有采样节流且任务地址匹配后，才读取 `env.threads[tid].active`、`blocked_by`、
   `guest_context.regs[PC/LR]`（当前线程才用 `env.cpu`）；
 - 不 swap、不切线程、不改调度；日志 `worker=tid=... active=...
   saved=... pc=... lr=... block=...`。

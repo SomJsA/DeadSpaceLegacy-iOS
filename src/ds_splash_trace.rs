@@ -110,7 +110,11 @@ const FINGERPRINTS: &[(u32, u32, &str)] = &[
         LAYER_DRAW_MOV,
         "pregame-startup-draw-mov",
     ),
-    (PREGAME_MENU_DRAW_SITE, LAYER_DRAW_MOV, "pregame-menu-draw-mov"),
+    (
+        PREGAME_MENU_DRAW_SITE,
+        LAYER_DRAW_MOV,
+        "pregame-menu-draw-mov",
+    ),
     (
         STARTUP_DRAW_VTABLE_LOAD,
         0xe590_2000,
@@ -135,7 +139,11 @@ const FINGERPRINTS: &[(u32, u32, &str)] = &[
         "loader-callback-load",
     ),
     (CACHE_UPDATE_SITE, CACHE_UPDATE_MOV, "cache-update-mov"),
-    (CACHE_COMPLETE_SITE, CACHE_COMPLETE_MOV, "cache-complete-mov"),
+    (
+        CACHE_COMPLETE_SITE,
+        CACHE_COMPLETE_MOV,
+        "cache-complete-mov",
+    ),
     (CACHE_WORKER_SITE, CACHE_WORKER_ADD, "cache-worker-add"),
     (HEADPHONE_CTOR, 0xe92d_40f0, "headphone-ctor"),
 ];
@@ -203,7 +211,7 @@ pub(crate) struct State {
     cache_ready_logged: bool,
     cache_complete_logged: bool,
     callback_logged: bool,
-    worker_thread: Option<usize>,
+    cache_worker: Option<(u32, usize)>,
 }
 
 fn word(env: &Environment, address: u32) -> Option<u32> {
@@ -290,11 +298,7 @@ fn worker_view(env: &Environment, tid: usize) -> Option<WorkerView> {
         let regs = env.cpu.regs();
         (regs[Cpu::PC], regs[Cpu::LR], false)
     } else if let Some(context) = thread.guest_context.as_ref() {
-        (
-            context.regs[Cpu::PC],
-            context.regs[Cpu::LR],
-            true,
-        )
+        (context.regs[Cpu::PC], context.regs[Cpu::LR], true)
     } else {
         (0, 0, false)
     };
@@ -585,7 +589,8 @@ fn handle_loader_draw(env: &mut Environment) {
     let frame = frame();
     let trace = &mut env.framework_state.opengles.ds_splash_trace;
     trace.loader_hits += 1;
-    let key = ((state as u64) << 40) ^ ((task as u64) << 8) ^ flag as u64 ^ ((task_flag as u64) << 16);
+    let key =
+        ((state as u64) << 40) ^ ((task as u64) << 8) ^ flag as u64 ^ ((task_flag as u64) << 16);
     if !trace.loader.allow(key, now) {
         return;
     }
@@ -714,12 +719,18 @@ fn handle_cache_update(env: &mut Environment) {
 
     let now = Instant::now();
     let frame = frame();
-    let worker = env
-        .framework_state
-        .opengles
-        .ds_splash_trace
-        .worker_thread
-        .and_then(|tid| worker_view(env, tid));
+    let (hits, worker) = {
+        let trace = &mut env.framework_state.opengles.ds_splash_trace;
+        trace.cache_hits += 1;
+        let key = ((finished as u64) << 40) ^ (task as u64 >> 8);
+        if !trace.cache.allow(key, now) {
+            return;
+        }
+        (trace.cache_hits, trace.cache_worker)
+    };
+    let worker = worker
+        .filter(|(worker_task, _)| *worker_task == task)
+        .and_then(|(_, tid)| worker_view(env, tid));
     let worker_desc = match worker {
         Some(w) => format!(
             "tid={} active={} saved={} pc={:#010x} lr={:#010x} block={}",
@@ -727,12 +738,6 @@ fn handle_cache_update(env: &mut Environment) {
         ),
         None => "unset".to_string(),
     };
-    let trace = &mut env.framework_state.opengles.ds_splash_trace;
-    trace.cache_hits += 1;
-    let key = ((finished as u64) << 40) ^ (task as u64 >> 8);
-    if !trace.cache.allow(key, now) {
-        return;
-    }
     echo!(
         "[DSsplash] kind=cache-update frame={} task={:#x} finished28={} progress={:.6} missing={:#04x} worker={} hits={} action=observe-replay-mov",
         frame,
@@ -741,7 +746,7 @@ fn handle_cache_update(env: &mut Environment) {
         progress,
         missing,
         worker_desc,
-        trace.cache_hits
+        hits
     );
 }
 
@@ -805,7 +810,7 @@ fn handle_cache_worker(env: &mut Environment) {
         return;
     }
     trace.worker_hits += 1;
-    trace.worker_thread = Some(thread);
+    trace.cache_worker = Some((task, thread));
     echo!(
         "[DSsplash] kind=cache-worker frame={} thread={} task={:#x} finished28={} missing={:#04x} action=observe-replay-add",
         frame,
