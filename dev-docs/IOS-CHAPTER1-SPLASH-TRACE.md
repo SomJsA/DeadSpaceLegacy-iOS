@@ -125,7 +125,7 @@ cache-update 到 frame529，progress=0/finished=0；loader-draw 的 `+0x34=0`；
 [DSsplash] kind=layer-update frame=... layer_vtable=0xa86f98 ...
 [DSsplash] kind=loader-draw frame=... loader=... task=... task_flag5d=0 ...
 [DSsplash] kind=cache-worker frame=... thread=... task=... finished28=0 ...
-[DSsplash] kind=loader-phase frame=... site=... phase=image2d-first-return task=... elapsed_ms=... progress=...
+[DSsplash] kind=loader-phase frame=... site=... phase=image2d-first-return task=... thread=... elapsed_ms=... progress=...
 [DSsplash] kind=cache-update frame=... task=... finished28=0 progress=0.123456 ... worker=tid=... active=... saved=... pc=... lr=... block=...
 [DSsplash] kind=cache-complete frame=... task=... finished28=0 progress=...
 [DSsplash] kind=cache-ready frame=... loader=... task=...
@@ -182,7 +182,18 @@ the first call of a known stage. They are not per-vertex or per-frame hooks.
 | cache-node-first-return | `0xED5C0` | `E59D1370` | `ModelCache::CachePreloadNode` |
 | cache-image-first-return | `0xEE05C` | `E59D1510` | `ModelCache::CachePreloadImage2D` |
 | particle-first-return | `0xEE5F8` | `E59D1610` | `GameObjectParticleSystem::CacheSystem` |
+| cache-node-last-return | `0xEDEEC` | `E59D14D0` | twelfth `CachePreloadNode` (`fx_linegun_mine_detonate.m3g`) |
 | set-progress-0.95 | `0xEE900` | `E5DA0050` | `Task::SetProgress(0.95)` returned |
+
+The first CachePreloadNode return is labelled `slasher.m3g`; the added last
+return labels the twelfth model `fx_linegun_mine_detonate.m3g`, so the first
+return is not mistaken for all twelve model preloads.
+
+Attribution is checked against this Run frame, not just a bit: replay the
+original LDR/LDRB, then safely read `[sp+0x18]` (the `this` stored by the
+0xEBF10 prologue). Mark `phase_seen` and log only when
+`(run_this, current_thread) == (cache_worker_task, cache_worker_tid)`; missing
+or mismatching data leaves the phase unmarked. The log includes `thread=`.
 
 Each anchor uses a required typed game-memory load and replays only the
 original target register and PC. It logs once per process:

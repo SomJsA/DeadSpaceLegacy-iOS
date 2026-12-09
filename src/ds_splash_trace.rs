@@ -68,6 +68,9 @@ const PHASE_PARTICLE_SITE: u32 = 0x000e_e5f8;
 const PHASE_PARTICLE_LOAD: u32 = 0xe59d_1610;
 const PHASE_SET_PROGRESS_SITE: u32 = 0x000e_e900;
 const PHASE_SET_PROGRESS_LDRB: u32 = 0xe5da_0050;
+/// Return after the last of the twelve CachePreloadNode model loads.
+const PHASE_CACHE_NODE_LAST_SITE: u32 = 0x000e_edeec;
+const PHASE_CACHE_NODE_LAST_LOAD: u32 = 0xe59d_14d0;
 
 const SPLASH_ENTRY: u32 = 0x0026_30b0;
 const SPLASH_ADD: u32 = 0x0026_30b4;
@@ -190,6 +193,11 @@ const FINGERPRINTS: &[(u32, u32, &str)] = &[
         "phase-particle-load",
     ),
     (
+        PHASE_CACHE_NODE_LAST_SITE,
+        PHASE_CACHE_NODE_LAST_LOAD,
+        "phase-cache-node-last-load",
+    ),
+    (
         PHASE_SET_PROGRESS_SITE,
         PHASE_SET_PROGRESS_LDRB,
         "phase-set-progress-ldrb",
@@ -217,6 +225,7 @@ const PATCH_SITES: &[u32] = &[
     PHASE_CACHE_NODE_SITE,
     PHASE_CACHE_IMAGE_SITE,
     PHASE_PARTICLE_SITE,
+    PHASE_CACHE_NODE_LAST_SITE,
     PHASE_SET_PROGRESS_SITE,
 ];
 
@@ -377,6 +386,14 @@ fn replay_load(regs: &mut [u32; 16], site: u32, target: usize, value: u32) {
     regs[Cpu::PC] = site + 4;
 }
 
+fn phase_belongs_to_worker(
+    run_this: u32,
+    current_thread: usize,
+    cache_worker: Option<(u32, usize)>,
+) -> bool {
+    cache_worker == Some((run_this, current_thread))
+}
+
 pub(crate) fn prime(env: &mut Environment) {
     if std::env::var("TOUCHHLE_DS_SPLASH_TRACE").as_deref() != Ok("1") {
         return;
@@ -446,6 +463,7 @@ pub(crate) fn handle_breakpoint(env: &mut Environment) -> bool {
         | PHASE_CACHE_NODE_SITE
         | PHASE_CACHE_IMAGE_SITE
         | PHASE_PARTICLE_SITE
+        | PHASE_CACHE_NODE_LAST_SITE
         | PHASE_SET_PROGRESS_SITE) => {
             handle_loader_phase(env, site);
             true
@@ -916,7 +934,7 @@ fn handle_loader_phase(env: &mut Environment, site: u32) {
         PHASE_CACHE_NODE_SITE => (
             1,
             env.mem.required_u32(sp.wrapping_add(0x370)),
-            "cache-node-first-return",
+            "cache-node-first-return:slasher.m3g",
             1u16 << 3,
         ),
         PHASE_CACHE_IMAGE_SITE => (
@@ -937,6 +955,12 @@ fn handle_loader_phase(env: &mut Environment, site: u32) {
             "set-progress-0.95",
             1u16 << 6,
         ),
+        PHASE_CACHE_NODE_LAST_SITE => (
+            1,
+            env.mem.required_u32(sp.wrapping_add(0x4d0)),
+            "cache-node-last-return:fx_linegun_mine_detonate.m3g",
+            1u16 << 7,
+        ),
         _ => return,
     };
 
@@ -944,36 +968,42 @@ fn handle_loader_phase(env: &mut Environment, site: u32) {
     // reads above happen first; LDR/LDRB never touch APSR flags.
     replay_load(env.cpu.regs_mut(), site, target, value);
 
+    // This Run frame keeps `this` at [sp+0x18] from 0xEBF10 onward. A phase
+    // only belongs to the sampled worker when the current Run `this`, recorded
+    // task and current thread all agree; missing data must not mark a phase.
+    let mut task_missing = 0u8;
+    let run_this = optional_word(env, sp.wrapping_add(0x18), &mut task_missing, 0x01);
+    if task_missing != 0 {
+        return;
+    }
     let now = Instant::now();
     let (task, started, first) = {
         let trace = &mut env.framework_state.opengles.ds_splash_trace;
+        if !phase_belongs_to_worker(run_this, env.current_thread, trace.cache_worker) {
+            return;
+        }
         let first = trace.phase_seen & bit == 0;
         trace.phase_seen |= bit;
-        (
-            trace.cache_worker.map(|(task, _)| task),
-            trace.phase_started,
-            first,
-        )
+        (Some(run_this), trace.phase_started, first)
     };
     if !first {
         return;
     }
     let elapsed_ms = started.map_or(0, |start| now.saturating_duration_since(start).as_millis());
     let mut missing = 0u8;
-    let progress = task.filter(|task| *task != 0).map_or(f32::NAN, |task| {
-        f32::from_bits(optional_word(
-            env,
-            task.wrapping_add(0x1c),
-            &mut missing,
-            0x01,
-        ))
-    });
+    let progress = f32::from_bits(optional_word(
+        env,
+        run_this.wrapping_add(0x1c),
+        &mut missing,
+        0x01,
+    ));
     echo!(
-        "[DSsplash] kind=loader-phase frame={} site={:#x} phase={} task={:#x} elapsed_ms={} progress={:.6} missing={:#04x} action=observe-replay-ldr",
+        "[DSsplash] kind=loader-phase frame={} site={:#x} phase={} task={:#x} thread={} elapsed_ms={} progress={:.6} missing={:#04x} action=observe-replay-ldr",
         frame(),
         site,
         label,
         task.unwrap_or(0),
+        env.current_thread,
         elapsed_ms,
         progress,
         missing
@@ -1019,8 +1049,9 @@ mod tests {
         assert_eq!(PHASE_CACHE_NODE_SITE, 0x000e_d5c0);
         assert_eq!(PHASE_CACHE_IMAGE_SITE, 0x000e_e05c);
         assert_eq!(PHASE_PARTICLE_SITE, 0x000e_e5f8);
+        assert_eq!(PHASE_CACHE_NODE_LAST_SITE, 0x000e_edeec);
         assert_eq!(PHASE_SET_PROGRESS_SITE, 0x000e_e900);
-        assert_eq!(FINGERPRINTS.len(), 35);
+        assert_eq!(FINGERPRINTS.len(), 36);
         assert!(FINGERPRINTS
             .iter()
             .any(|&(site, word, _)| { site == SPLASH_UPDATE_SITE && word == SPLASH_UPDATE_LOAD }));
@@ -1044,6 +1075,7 @@ mod tests {
             PHASE_CACHE_NODE_SITE,
             PHASE_CACHE_IMAGE_SITE,
             PHASE_PARTICLE_SITE,
+            PHASE_CACHE_NODE_LAST_SITE,
             PHASE_SET_PROGRESS_SITE,
         ] {
             assert!(PATCH_SITES.contains(&site));
@@ -1078,6 +1110,14 @@ mod tests {
         assert_eq!(value, 0x89ab_cdef);
         assert_eq!(regs[Cpu::PC], LOADER_TASK_SITE + 4);
         assert_eq!(mock.required_u8(0x1234_5678), 0x5d);
+    }
+
+    #[test]
+    fn phase_attribution_requires_both_same_task_and_thread() {
+        assert!(phase_belongs_to_worker(0x1234, 7, Some((0x1234, 7))));
+        assert!(!phase_belongs_to_worker(0x1234, 7, Some((0x1235, 7))));
+        assert!(!phase_belongs_to_worker(0x1234, 7, Some((0x1234, 8))));
+        assert!(!phase_belongs_to_worker(0x1234, 7, None));
     }
 
     #[test]
