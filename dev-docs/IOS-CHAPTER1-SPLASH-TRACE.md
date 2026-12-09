@@ -238,8 +238,8 @@ and how far Run gets; the last two establish HUD and renderer completion.
 | runwithrenderer1-return | `0xD311C` | `E59D0058` | first RunWithRenderer returned |
 | runwithrenderer2-return | `0xD31AC` | `E59D0068` | second RunWithRenderer returned |
 | loadlevel-return | `0xD3250` | `E5D4005C` | LoadLevel returned; live `+0x5C` |
-| init-hud-will-write | `0xD3484` | `E3A00001` | original MOV before InitHud store |
-| update-render-success | `0xD3BA0` | `E3A00001` | original MOV before `+0x5D=1` |
+| hud-init-returned-prestore | `0xD3484` | `E3A00001` | original MOV before InitHud store |
+| renderer-completion-prestore | `0xD3BA0` | `E3A00001` | original MOV before `+0x5D=1` |
 
 Expected vtable is `0xA7C4E8`; the log prints raw `vtable` and `vtable_ok`.
 Each site replays only the original register/PC, with required typed reads for
@@ -274,4 +274,40 @@ breakpoint; the world PC sample shows whether it is at `0xD325C`.
   original store/task identity; do not set the field.
 - If the world worker executes other PCs, follow those PCs instead of assuming
   the self-loop.
+
+### Review corrections and DynamicText fork
+
+- `0xD311C` and `0xD31AC` are in the same Run frame: `0xD3064 MOV r4,r0`
+  and both calls are made with r0=r4, and the callee preserves r4. Use
+  `regs[4]` for both, require the saved world tid, and do not borrow another
+  thread's ID through a task=0 fallback.
+- `0xD3484` is before the `+0x5C` store, so its label is
+  `hud-init-returned-prestore`, not success. `0xD3BA0` is before the `+0x5D`
+  store, so its label is `renderer-completion-prestore`. Neither substitutes
+  for an actual renderer entry/wait observation.
+- Add a throttled `world-renderer-entry` at `0xD3B64` (`MOV r5,r0`) to prove
+  UpdateRender is actually entered, independent of the later completion store.
+- Other-thread HUD/UpdateRender calls are legitimate, but still require the
+  live task and vtable `0xA7C4E8`; the worker-only Run stages additionally
+  require `current_thread == world_tid`.
+
+The most important second fork is `DynamicTextData::IsValid`:
+
+```text
+0xD30B0  BL DynamicTextData::IsValid
+0xD30B4  CMP r0,#0
+0xD30B8  BEQ 0xD31E8        ; skip both RunWithRenderer calls
+```
+
+The new `0xD30B8` anchor replays only the conditional branch: it reads APSR Z
+and r0, then selects `0xD31E8` or `0xD30BC`; it never rewrites flags. Its
+`valid=0` log means both RunWithRenderer calls are skipped, and the later
+`+0x5C`/`+0x5D` path cannot be assumed to have run. The constant `0xA7C510`
+shows the second callback is `0xD33F4` InitHud, so this fork must be observed
+before blaming HUD or setting any flag.
+
+The long-run tail still shows `Apply specular mask` at frame2147. That is not
+evidence of a permanent self-loop; the saved worker PC sample is the deciding
+evidence. Renderer completion/prestore is not evidence that UpdateRender was
+entered or waited.
 

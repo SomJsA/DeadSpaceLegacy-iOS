@@ -75,6 +75,8 @@ const PHASE_CACHE_NODE_LAST_LOAD: u32 = 0xe59d_14d0;
 /// LoadTaskGameWorld::Run and its original HUD/renderer gate.
 const WORLD_RUN_ENTRY_SITE: u32 = 0x000d_3064;
 const WORLD_RUN_ENTRY_MOV: u32 = 0xe1a0_4000;
+const WORLD_DYNTEXT_BRANCH_SITE: u32 = 0x000d_30b8;
+const WORLD_DYNTEXT_BRANCH_BEQ: u32 = 0x0a00_004a;
 const WORLD_RWR1_RETURN_SITE: u32 = 0x000d_311c;
 const WORLD_RWR1_RETURN_LOAD: u32 = 0xe59d_0058;
 const WORLD_RWR2_RETURN_SITE: u32 = 0x000d_31ac;
@@ -83,6 +85,8 @@ const WORLD_LOADLEVEL_RETURN_SITE: u32 = 0x000d_3250;
 const WORLD_LOADLEVEL_RETURN_LDRB: u32 = 0xe5d4_005c;
 const WORLD_INIT_HUD_SITE: u32 = 0x000d_3484;
 const WORLD_INIT_HUD_MOV: u32 = 0xe3a0_0001;
+const WORLD_UPDATE_RENDER_ENTRY_SITE: u32 = 0x000d_3b64;
+const WORLD_UPDATE_RENDER_ENTRY_MOV: u32 = 0xe1a0_5000;
 const WORLD_UPDATE_RENDER_SITE: u32 = 0x000d_3ba0;
 const WORLD_UPDATE_RENDER_MOV: u32 = 0xe3a0_0001;
 const WORLD_TASK_VTABLE: u32 = 0x00a7_c4e8;
@@ -223,6 +227,11 @@ const FINGERPRINTS: &[(u32, u32, &str)] = &[
         "world-run-entry-mov",
     ),
     (
+        WORLD_DYNTEXT_BRANCH_SITE,
+        WORLD_DYNTEXT_BRANCH_BEQ,
+        "world-dyntext-branch-beq",
+    ),
+    (
         WORLD_RWR1_RETURN_SITE,
         WORLD_RWR1_RETURN_LOAD,
         "world-rwr1-return-load",
@@ -241,6 +250,11 @@ const FINGERPRINTS: &[(u32, u32, &str)] = &[
         WORLD_INIT_HUD_SITE,
         WORLD_INIT_HUD_MOV,
         "world-init-hud-mov",
+    ),
+    (
+        WORLD_UPDATE_RENDER_ENTRY_SITE,
+        WORLD_UPDATE_RENDER_ENTRY_MOV,
+        "world-update-render-entry-mov",
     ),
     (
         WORLD_UPDATE_RENDER_SITE,
@@ -273,10 +287,12 @@ const PATCH_SITES: &[u32] = &[
     PHASE_CACHE_NODE_LAST_SITE,
     PHASE_SET_PROGRESS_SITE,
     WORLD_RUN_ENTRY_SITE,
+    WORLD_DYNTEXT_BRANCH_SITE,
     WORLD_RWR1_RETURN_SITE,
     WORLD_RWR2_RETURN_SITE,
     WORLD_LOADLEVEL_RETURN_SITE,
     WORLD_INIT_HUD_SITE,
+    WORLD_UPDATE_RENDER_ENTRY_SITE,
     WORLD_UPDATE_RENDER_SITE,
 ];
 
@@ -335,6 +351,7 @@ pub(crate) struct State {
     world_started: Option<Instant>,
     world_seen: u8,
     loader_task: Sampler,
+    renderer: Sampler,
 }
 
 fn word(env: &Environment, address: u32) -> Option<u32> {
@@ -525,10 +542,12 @@ pub(crate) fn handle_breakpoint(env: &mut Environment) -> bool {
             true
         }
         site @ (WORLD_RUN_ENTRY_SITE
+        | WORLD_DYNTEXT_BRANCH_SITE
         | WORLD_RWR1_RETURN_SITE
         | WORLD_RWR2_RETURN_SITE
         | WORLD_LOADLEVEL_RETURN_SITE
         | WORLD_INIT_HUD_SITE
+        | WORLD_UPDATE_RENDER_ENTRY_SITE
         | WORLD_UPDATE_RENDER_SITE) => {
             handle_world_gate(env, site);
             true
@@ -1030,20 +1049,122 @@ fn handle_world_gate(env: &mut Environment, site: u32) {
         _ => {}
     }
 
-    let (task, target, value, label, bit) = match site {
+    if site == WORLD_DYNTEXT_BRANCH_SITE {
+        // Replay the original conditional branch exactly. The flags are the
+        // CMP result already in APSR; only PC is selected, never rewritten.
+        let task = regs[4];
+        let valid = regs[0] != 0;
+        let z = env.cpu.cpsr() & (1 << 30) != 0;
+        let target = if z { 0xd31e8 } else { 0xd30bc };
+        env.cpu.regs_mut()[Cpu::PC] = target;
+        let (world_task, world_tid, started) = {
+            let trace = &env.framework_state.opengles.ds_splash_trace;
+            let Some((world_task, world_tid)) = trace.world_task else {
+                return;
+            };
+            (world_task, world_tid, trace.world_started)
+        };
+        if task != world_task || current_thread != world_tid {
+            return;
+        }
+        let vtable = optional_word(env, task, &mut missing, 0x01);
+        if vtable != WORLD_TASK_VTABLE {
+            return;
+        }
+        let first = {
+            let trace = &mut env.framework_state.opengles.ds_splash_trace;
+            let first = trace.world_seen & 0x40 == 0;
+            trace.world_seen |= 0x40;
+            first
+        };
+        if !first {
+            return;
+        }
+        echo!(
+            "[DSsplash] kind=world-phase frame={} site={:#x} phase=dynamictext-valid-branch task={:#x} thread={} world_tid={} vtable={:#x} valid={} branch_taken={} elapsed_ms={} action=observe-replay-branch",
+            frame(),
+            site,
+            task,
+            current_thread,
+            world_tid,
+            vtable,
+            valid,
+            z,
+            started.map_or(0, |start| now.saturating_duration_since(start).as_millis())
+        );
+        return;
+    }
+
+    if site == WORLD_UPDATE_RENDER_ENTRY_SITE {
+        let task = regs[0];
+        // Replay MOV r5,r0 exactly; this is the renderer entry, not completion.
+        replay_load(env.cpu.regs_mut(), site, 5, task);
+        let (world_task, world_tid, started) = {
+            let trace = &env.framework_state.opengles.ds_splash_trace;
+            let Some((world_task, world_tid)) = trace.world_task else {
+                return;
+            };
+            (world_task, world_tid, trace.world_started)
+        };
+        if task != world_task {
+            return;
+        }
+        let vtable = optional_word(env, task, &mut missing, 0x01);
+        if vtable != WORLD_TASK_VTABLE {
+            return;
+        }
+        let flag5c = optional_byte(env, task.wrapping_add(0x5c), &mut missing, 0x02);
+        let flag5d = optional_byte(env, task.wrapping_add(0x5d), &mut missing, 0x04);
+        let progress = f32::from_bits(optional_word(
+            env,
+            task.wrapping_add(0x1c),
+            &mut missing,
+            0x08,
+        ));
+        let key = ((progress.to_bits() as u64) << 16)
+            ^ ((flag5c as u64) << 8)
+            ^ flag5d as u64;
+        let allowed = {
+            let trace = &mut env.framework_state.opengles.ds_splash_trace;
+            trace.renderer.allow(key, now)
+        };
+        if !allowed {
+            return;
+        }
+        echo!(
+            "[DSsplash] kind=world-renderer-entry frame={} site={:#x} phase=update-render-entry task={:#x} thread={} world_tid={} same_thread={} vtable={:#x} flag5c={} flag5d={} progress={:.6} elapsed_ms={} missing={:#04x} action=observe-replay-mov",
+            frame(),
+            site,
+            task,
+            current_thread,
+            world_tid,
+            current_thread == world_tid,
+            vtable,
+            flag5c,
+            flag5d,
+            progress,
+            started.map_or(0, |start| now.saturating_duration_since(start).as_millis()),
+            missing
+        );
+        return;
+    }
+
+    let (task, target, value, label, bit, worker_only) = match site {
         WORLD_RWR1_RETURN_SITE => (
-            0,
+            regs[4],
             0,
             env.mem.required_u32(regs[Cpu::SP].wrapping_add(0x58)),
             "runwithrenderer1-return",
             0x02,
+            true,
         ),
         WORLD_RWR2_RETURN_SITE => (
-            0,
+            regs[4],
             0,
             env.mem.required_u32(regs[Cpu::SP].wrapping_add(0x68)),
             "runwithrenderer2-return",
             0x04,
+            true,
         ),
         WORLD_LOADLEVEL_RETURN_SITE => {
             let task = regs[4];
@@ -1053,28 +1174,25 @@ fn handle_world_gate(env: &mut Environment, site: u32) {
                 env.mem.required_u8(task.wrapping_add(0x5c)) as u32,
                 "loadlevel-return",
                 0x08,
+                true,
             )
         }
-        WORLD_INIT_HUD_SITE => {
-            let task = regs[5];
-            (
-                task,
-                0,
-                1,
-                "init-hud-will-write",
-                0x10,
-            )
-        }
-        WORLD_UPDATE_RENDER_SITE => {
-            let task = regs[5];
-            (
-                task,
-                0,
-                1,
-                "update-render-success",
-                0x20,
-            )
-        }
+        WORLD_INIT_HUD_SITE => (
+            regs[5],
+            0,
+            1,
+            "hud-init-returned-prestore",
+            0x10,
+            false,
+        ),
+        WORLD_UPDATE_RENDER_SITE => (
+            regs[5],
+            0,
+            1,
+            "renderer-completion-prestore",
+            0x20,
+            false,
+        ),
         _ => return,
     };
 
@@ -1088,19 +1206,24 @@ fn handle_world_gate(env: &mut Environment, site: u32) {
         };
         (world_task, world_tid, trace.world_started)
     };
-    let subject = if task == 0 { world_task } else { task };
-    if subject != world_task {
+    if task != world_task {
         return;
     }
-    let flag5c = optional_byte(env, subject.wrapping_add(0x5c), &mut missing, 0x02);
-    let flag5d = optional_byte(env, subject.wrapping_add(0x5d), &mut missing, 0x04);
+    let vtable = optional_word(env, task, &mut missing, 0x01);
+    if vtable != WORLD_TASK_VTABLE {
+        return;
+    }
+    if worker_only && current_thread != world_tid {
+        return;
+    }
+    let flag5c = optional_byte(env, task.wrapping_add(0x5c), &mut missing, 0x02);
+    let flag5d = optional_byte(env, task.wrapping_add(0x5d), &mut missing, 0x04);
     let progress = f32::from_bits(optional_word(
         env,
-        subject.wrapping_add(0x1c),
+        task.wrapping_add(0x1c),
         &mut missing,
         0x08,
     ));
-    let vtable = optional_word(env, subject, &mut missing, 0x01);
     let first = {
         let trace = &mut env.framework_state.opengles.ds_splash_trace;
         let first = trace.world_seen & bit == 0;
@@ -1111,7 +1234,7 @@ fn handle_world_gate(env: &mut Environment, site: u32) {
         return;
     }
     echo!(
-        "[DSsplash] kind=world-phase frame={} site={:#x} phase={} task={:#x} thread={} world_tid={} same_thread={} vtable={:#x} vtable_ok={} flag5c={} flag5d={} progress={:.6} elapsed_ms={} missing={:#04x} action=observe-replay-ldr",
+        "[DSsplash] kind=world-phase frame={} site={:#x} phase={} task={:#x} thread={} world_tid={} same_thread={} vtable={:#x} vtable_ok={} flag5c={} flag5d={} progress={:.6} elapsed_ms={} missing={:#04x} action=observe-replay",
         frame(),
         site,
         label,
@@ -1272,12 +1395,14 @@ mod tests {
         assert_eq!(PHASE_CACHE_NODE_LAST_SITE, 0x000e_edeec);
         assert_eq!(PHASE_SET_PROGRESS_SITE, 0x000e_e900);
         assert_eq!(WORLD_RUN_ENTRY_SITE, 0x000d_3064);
+        assert_eq!(WORLD_DYNTEXT_BRANCH_SITE, 0x000d_30b8);
         assert_eq!(WORLD_RWR1_RETURN_SITE, 0x000d_311c);
         assert_eq!(WORLD_RWR2_RETURN_SITE, 0x000d_31ac);
         assert_eq!(WORLD_LOADLEVEL_RETURN_SITE, 0x000d_3250);
         assert_eq!(WORLD_INIT_HUD_SITE, 0x000d_3484);
+        assert_eq!(WORLD_UPDATE_RENDER_ENTRY_SITE, 0x000d_3b64);
         assert_eq!(WORLD_UPDATE_RENDER_SITE, 0x000d_3ba0);
-        assert_eq!(FINGERPRINTS.len(), 42);
+        assert_eq!(FINGERPRINTS.len(), 44);
         assert_eq!(WORLD_TASK_VTABLE, 0x00a7_c4e8);
         assert!(FINGERPRINTS
             .iter()
@@ -1305,10 +1430,12 @@ mod tests {
             PHASE_CACHE_NODE_LAST_SITE,
             PHASE_SET_PROGRESS_SITE,
             WORLD_RUN_ENTRY_SITE,
+            WORLD_DYNTEXT_BRANCH_SITE,
             WORLD_RWR1_RETURN_SITE,
             WORLD_RWR2_RETURN_SITE,
             WORLD_LOADLEVEL_RETURN_SITE,
             WORLD_INIT_HUD_SITE,
+            WORLD_UPDATE_RENDER_ENTRY_SITE,
             WORLD_UPDATE_RENDER_SITE,
         ] {
             assert!(PATCH_SITES.contains(&site));
