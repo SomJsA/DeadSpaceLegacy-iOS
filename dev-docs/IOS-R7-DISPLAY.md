@@ -121,7 +121,9 @@ guest 启动后不再周期迁移，b909 的 Play source/destination 合成保�
 
 Play 前的 SDL 独占 fullscreen 显示模式轴和 active UIWindowScene 对齐见
 `dev-docs/IOS-PLAY-FULLSCREEN-MODE.md`；第四段 SDL overlay 只由 R7 宿主调用
-setter，非 R7 不改变旧行为。
+setter，非 R7 不改变旧行为。Play 已锁 guest 后的运行期 UIDevice/UIApplication
+方向请求不得 churn 宿主 exclusive mode 的窄修见
+`dev-docs/IOS-RUNTIME-ROTATION-LOCK.md`。
 
 ## 构建
 

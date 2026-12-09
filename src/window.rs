@@ -4219,6 +4219,28 @@ impl Window {
             log!("Warning: rotate_device called off main stack, skipping");
             return;
         }
+        #[cfg(target_os = "ios")]
+        if crate::ios_display::active() {
+            // R7 has already locked the guest drawable/FBO/aspect/camera to
+            // the Play source. A runtime UIDevice/UIApplication orientation
+            // request must not churn the host's exclusive SDL display mode,
+            // nor update `device_orientation` (which would rotate
+            // `rotation_matrix` and can flip the guest view by 180 degrees).
+            // Keep guest-visible orientation, input and composition on the
+            // locked source orientation; log the request for diagnosis.
+            let source = crate::ios_display::source_geometry();
+            let destination = crate::ios_display::destination_geometry();
+            eprintln!(
+                "[IOSDisplay] runtime-rotate-locked requested={:?} current={:?} \
+                 source_orientation={:?} source={:?} destination={:?} action=keep-source-locked",
+                new_orientation,
+                self.device_orientation,
+                source.as_ref().map(|geometry| geometry.orientation),
+                source.as_ref().map(|geometry| geometry.summary()),
+                destination.as_ref().map(|geometry| geometry.summary()),
+            );
+            return;
+        }
         if new_orientation == self.device_orientation {
             return;
         }
