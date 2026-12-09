@@ -69,7 +69,7 @@ const PHASE_PARTICLE_LOAD: u32 = 0xe59d_1610;
 const PHASE_SET_PROGRESS_SITE: u32 = 0x000e_e900;
 const PHASE_SET_PROGRESS_LDRB: u32 = 0xe5da_0050;
 /// Return after the last of the twelve CachePreloadNode model loads.
-const PHASE_CACHE_NODE_LAST_SITE: u32 = 0x000e_edeec;
+const PHASE_CACHE_NODE_LAST_SITE: u32 = 0x000e_deec;
 const PHASE_CACHE_NODE_LAST_LOAD: u32 = 0xe59d_14d0;
 
 /// LoadTaskGameWorld::Run and its original HUD/renderer gate.
@@ -475,14 +475,22 @@ pub(crate) fn prime(env: &mut Environment) {
         echo!("[DSsplash] not the original R7 bundle; observer not armed");
         return;
     }
-    if !FINGERPRINTS
-        .iter()
-        .all(|&(site, expected, _)| word(env, site) == Some(expected))
-        || word(env, HEADPHONE_VTABLE) != Some(HEADPHONE_VTABLE_DTOR)
-        || word(env, HEADPHONE_UPDATE_SLOT) != Some(HEADPHONE_UPDATE_FN)
-    {
-        echo!("[DSsplash] unknown original instructions; observer not armed");
-        return;
+    let vtable_fingerprints = [
+        (HEADPHONE_VTABLE, HEADPHONE_VTABLE_DTOR, "headphone-vtable"),
+        (
+            HEADPHONE_UPDATE_SLOT,
+            HEADPHONE_UPDATE_FN,
+            "headphone-update-slot",
+        ),
+    ];
+    for &(site, expected, name) in FINGERPRINTS.iter().chain(&vtable_fingerprints) {
+        let actual = word(env, site);
+        if actual != Some(expected) {
+            echo!(
+                "[DSsplash] original fingerprint mismatch {name} at {site:#010x}: expected {expected:#010x}, actual {actual:#x?}; observer not armed"
+            );
+            return;
+        }
     }
     for &site in PATCH_SITES {
         env.mem
@@ -1392,7 +1400,7 @@ mod tests {
         assert_eq!(PHASE_CACHE_NODE_SITE, 0x000e_d5c0);
         assert_eq!(PHASE_CACHE_IMAGE_SITE, 0x000e_e05c);
         assert_eq!(PHASE_PARTICLE_SITE, 0x000e_e5f8);
-        assert_eq!(PHASE_CACHE_NODE_LAST_SITE, 0x000e_edeec);
+        assert_eq!(PHASE_CACHE_NODE_LAST_SITE, 0x000e_deec);
         assert_eq!(PHASE_SET_PROGRESS_SITE, 0x000e_e900);
         assert_eq!(WORLD_RUN_ENTRY_SITE, 0x000d_3064);
         assert_eq!(WORLD_DYNTEXT_BRANCH_SITE, 0x000d_30b8);
