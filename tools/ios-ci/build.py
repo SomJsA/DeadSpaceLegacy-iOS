@@ -39,10 +39,18 @@ def run(args, label, env=None, cwd=ROOT):
 
 def prepare_sdl_scenes():
     apply = ['git', '-c', 'core.autocrlf=false', 'apply', '--directory=' + SDL_SOURCE]
-    # Apply in order so an already scenes-patched vendor tree only receives the
-    # newer keyboard-teardown fix. Each patch is idempotent.
-    for name in ('sdl2-uikit-scenes.patch', 'sdl2-uikit-keyboard-teardown.patch'):
-        patch = Path(__file__).with_name(name)
+    patches = [Path(__file__).with_name(name) for name in (
+        'sdl2-uikit-scenes.patch',
+        'sdl2-uikit-keyboard-teardown.patch',
+        'sdl2-uikit-detached-controller.patch',
+    )]
+    # The newest patch depends on the earlier ones. If it is already applied,
+    # an older patch's reverse-check may fail because the newer patch changed
+    # its context; the whole chain is already complete in that case.
+    if subprocess.run([*apply, '--reverse', '--check', str(patches[-1])], cwd=ROOT,
+                      capture_output=True).returncode == 0:
+        return
+    for patch in patches:
         if subprocess.run([*apply, '--reverse', '--check', str(patch)], cwd=ROOT,
                           capture_output=True).returncode == 0:
             continue

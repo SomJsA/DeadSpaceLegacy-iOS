@@ -1,0 +1,418 @@
+diff --git a/src/video/uikit/SDL_uikitview.m b/src/video/uikit/SDL_uikitview.m
+index d719b03..63afdb0 100644
+--- a/src/video/uikit/SDL_uikitview.m
++++ b/src/video/uikit/SDL_uikitview.m
+@@ -105,6 +105,13 @@ extern int SDL_AppleTVRemoteOpenedAsJoystick;
+         SDL_uikitview *view = nil;
+         data = (__bridge SDL_WindowData *) sdlwindow->driverdata;
+ 
++        if (window == NULL) {
++            /* Window teardown calls this once per view. Make sure the
++             * controller is detached before UIKit runs the root-controller
++             * transition, even if the destruction path did not do it. */
++            [data.viewcontroller detachFromSDLWindow];
++        }
++
+         [data.views removeObject:self];
+ 
+         [self removeFromSuperview];
+@@ -150,6 +157,9 @@ extern int SDL_AppleTVRemoteOpenedAsJoystick;
+ 
+ #if !TARGET_OS_TV && defined(__IPHONE_13_4)
+ - (UIPointerRegion *)pointerInteraction:(UIPointerInteraction *)interaction regionForRequest:(UIPointerRegionRequest *)request defaultRegion:(UIPointerRegion *)defaultRegion API_AVAILABLE(ios(13.4)){
++    if (sdlwindow == NULL) {
++        return nil;
++    }
+     if (request != nil && !SDL_GCMouseRelativeMode()) {
+         CGPoint origin = self.bounds.origin;
+         CGPoint point = request.location;
+@@ -221,6 +231,9 @@ extern int SDL_AppleTVRemoteOpenedAsJoystick;
+ 
+ - (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event
+ {
++    if (sdlwindow == NULL) {
++        return;
++    }
+     for (UITouch *touch in touches) {
+         BOOL handled = NO;
+ 
+@@ -276,6 +289,9 @@ extern int SDL_AppleTVRemoteOpenedAsJoystick;
+ 
+ - (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event
+ {
++    if (sdlwindow == NULL) {
++        return;
++    }
+     for (UITouch *touch in touches) {
+         BOOL handled = NO;
+ 
+@@ -336,6 +352,9 @@ extern int SDL_AppleTVRemoteOpenedAsJoystick;
+ 
+ - (void)touchesMoved:(NSSet *)touches withEvent:(UIEvent *)event
+ {
++    if (sdlwindow == NULL) {
++        return;
++    }
+     for (UITouch *touch in touches) {
+         BOOL handled = NO;
+ 
+@@ -406,6 +425,9 @@ extern int SDL_AppleTVRemoteOpenedAsJoystick;
+ 
+ - (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event
+ {
++    if (sdlwindow == NULL) {
++        return;
++    }
+     if (!SDL_HasGCKeyboard()) {
+         for (UIPress *press in presses) {
+             SDL_Scancode scancode = [self scancodeFromPress:press];
+@@ -417,6 +439,9 @@ extern int SDL_AppleTVRemoteOpenedAsJoystick;
+ 
+ - (void)pressesEnded:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event
+ {
++    if (sdlwindow == NULL) {
++        return;
++    }
+     if (!SDL_HasGCKeyboard()) {
+         for (UIPress *press in presses) {
+             SDL_Scancode scancode = [self scancodeFromPress:press];
+@@ -428,6 +453,9 @@ extern int SDL_AppleTVRemoteOpenedAsJoystick;
+ 
+ - (void)pressesCancelled:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event
+ {
++    if (sdlwindow == NULL) {
++        return;
++    }
+     if (!SDL_HasGCKeyboard()) {
+         for (UIPress *press in presses) {
+             SDL_Scancode scancode = [self scancodeFromPress:press];
+@@ -439,6 +467,9 @@ extern int SDL_AppleTVRemoteOpenedAsJoystick;
+ 
+ - (void)pressesChanged:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event
+ {
++    if (sdlwindow == NULL) {
++        return;
++    }
+     /* This is only called when the force of a press changes. */
+     [super pressesChanged:presses withEvent:event];
+ }
+diff --git a/src/video/uikit/SDL_uikitviewcontroller.m b/src/video/uikit/SDL_uikitviewcontroller.m
+index 2a9072e..4779ab2 100644
+--- a/src/video/uikit/SDL_uikitviewcontroller.m
++++ b/src/video/uikit/SDL_uikitviewcontroller.m
+@@ -69,6 +69,7 @@ SDL_HideHomeIndicatorHintChanged(void *userdata, const char *name, const char *o
+     int animationInterval;
+     void (*animationCallback)(void*);
+     void *animationCallbackParam;
++    BOOL detachedFromWindow;
+ 
+ #if SDL_IPHONE_KEYBOARD
+     UITextField *textField;
+@@ -86,6 +87,7 @@ SDL_HideHomeIndicatorHintChanged(void *userdata, const char *name, const char *o
+ {
+     if (self = [super initWithNibName:nil bundle:nil]) {
+         self.window = _window;
++        detachedFromWindow = NO;
+ 
+ #if SDL_IPHONE_KEYBOARD
+         [self initKeyboard];
+@@ -112,19 +114,25 @@ SDL_HideHomeIndicatorHintChanged(void *userdata, const char *name, const char *o
+ - (void)dealloc
+ {
+ #if SDL_IPHONE_KEYBOARD
+-    [self deinitKeyboard];
++    if (!detachedFromWindow) {
++        [self deinitKeyboard];
++    }
+ #endif
+ 
+ #if TARGET_OS_TV
+-    SDL_DelHintCallback(SDL_HINT_APPLE_TV_CONTROLLER_UI_EVENTS,
+-                        SDL_AppleTVControllerUIHintChanged,
+-                        (__bridge void *) self);
++    if (!detachedFromWindow) {
++        SDL_DelHintCallback(SDL_HINT_APPLE_TV_CONTROLLER_UI_EVENTS,
++                            SDL_AppleTVControllerUIHintChanged,
++                            (__bridge void *) self);
++    }
+ #endif
+ 
+ #if !TARGET_OS_TV
+-    SDL_DelHintCallback(SDL_HINT_IOS_HIDE_HOME_INDICATOR,
+-                        SDL_HideHomeIndicatorHintChanged,
+-                        (__bridge void *) self);
++    if (!detachedFromWindow) {
++        SDL_DelHintCallback(SDL_HINT_IOS_HIDE_HOME_INDICATOR,
++                            SDL_HideHomeIndicatorHintChanged,
++                            (__bridge void *) self);
++    }
+ #endif
+ }
+ 
+@@ -145,6 +153,10 @@ SDL_HideHomeIndicatorHintChanged(void *userdata, const char *name, const char *o
+ 
+ - (void)startAnimation
+ {
++    if (detachedFromWindow || window == NULL) {
++        return;
++    }
++
+     displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(doLoop:)];
+ 
+ #ifdef __IPHONE_10_3
+@@ -173,6 +185,10 @@ SDL_HideHomeIndicatorHintChanged(void *userdata, const char *name, const char *o
+ 
+ - (void)doLoop:(CADisplayLink*)sender
+ {
++    if (detachedFromWindow || window == NULL) {
++        return;
++    }
++
+     /* Don't run the game loop while a messagebox is up */
+     if (!UIKit_ShowingMessageBox()) {
+         /* See the comment in the function definition. */
+@@ -191,6 +207,10 @@ SDL_HideHomeIndicatorHintChanged(void *userdata, const char *name, const char *o
+ 
+ - (void)viewDidLayoutSubviews
+ {
++    if (detachedFromWindow || window == NULL) {
++        return;
++    }
++
+     const CGSize size = self.view.bounds.size;
+     int w = (int) size.width;
+     int h = (int) size.height;
+@@ -201,17 +221,26 @@ SDL_HideHomeIndicatorHintChanged(void *userdata, const char *name, const char *o
+ #if !TARGET_OS_TV
+ - (NSUInteger)supportedInterfaceOrientations
+ {
++    if (detachedFromWindow || window == NULL) {
++        return UIInterfaceOrientationMaskAll;
++    }
+     return UIKit_GetSupportedOrientations(window);
+ }
+ 
+ - (BOOL)prefersStatusBarHidden
+ {
++    if (detachedFromWindow || window == NULL) {
++        return NO;
++    }
+     BOOL hidden = (window->flags & (SDL_WINDOW_FULLSCREEN|SDL_WINDOW_BORDERLESS)) != 0;
+     return hidden;
+ }
+ 
+ - (BOOL)prefersHomeIndicatorAutoHidden
+ {
++    if (detachedFromWindow) {
++        return NO;
++    }
+     BOOL hidden = NO;
+     if (self.homeIndicatorHidden == 1) {
+         hidden = YES;
+@@ -221,6 +250,9 @@ SDL_HideHomeIndicatorHintChanged(void *userdata, const char *name, const char *o
+ 
+ - (UIRectEdge)preferredScreenEdgesDeferringSystemGestures
+ {
++    if (detachedFromWindow || window == NULL) {
++        return UIRectEdgeNone;
++    }
+     if (self.homeIndicatorHidden >= 0) {
+         if (self.homeIndicatorHidden == 2) {
+             return UIRectEdgeAll;
+@@ -239,6 +271,9 @@ SDL_HideHomeIndicatorHintChanged(void *userdata, const char *name, const char *o
+ 
+ - (BOOL)prefersPointerLocked
+ {
++    if (detachedFromWindow) {
++        return NO;
++    }
+     return SDL_GCMouseRelativeMode() ? YES : NO;
+ }
+ 
+@@ -285,6 +320,9 @@ SDL_HideHomeIndicatorHintChanged(void *userdata, const char *name, const char *o
+ 
+ - (NSArray *)keyCommands
+ {
++    if (detachedFromWindow) {
++        return @[];
++    }
+     NSMutableArray *commands = [[NSMutableArray alloc] init];
+     [commands addObject:[UIKeyCommand keyCommandWithInput:UIKeyInputUpArrow modifierFlags:kNilOptions action:@selector(handleCommand:)]];
+     [commands addObject:[UIKeyCommand keyCommandWithInput:UIKeyInputDownArrow modifierFlags:kNilOptions action:@selector(handleCommand:)]];
+@@ -296,6 +334,9 @@ SDL_HideHomeIndicatorHintChanged(void *userdata, const char *name, const char *o
+ 
+ - (void)handleCommand:(UIKeyCommand *)keyCommand
+ {
++    if (detachedFromWindow || window == NULL) {
++        return;
++    }
+     SDL_Scancode scancode = SDL_SCANCODE_UNKNOWN;
+     NSString *input = keyCommand.input;
+ 
+@@ -320,6 +361,10 @@ SDL_HideHomeIndicatorHintChanged(void *userdata, const char *name, const char *o
+ {
+     [super setView:view];
+ 
++    if (detachedFromWindow) {
++        return;
++    }
++
+     [view addSubview:textField];
+ 
+     if (keyboardVisible) {
+@@ -330,6 +375,9 @@ SDL_HideHomeIndicatorHintChanged(void *userdata, const char *name, const char *o
+ - (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator
+ {
+     [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
++    if (detachedFromWindow) {
++        return;
++    }
+     rotatingOrientation = YES;
+     [coordinator animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext> context) {}
+                                  completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+@@ -349,6 +397,13 @@ SDL_HideHomeIndicatorHintChanged(void *userdata, const char *name, const char *o
+ 
+ - (void)detachFromSDLWindow
+ {
++    if (detachedFromWindow) {
++        return;
++    }
++    detachedFromWindow = YES;
++
++    [self stopAnimation];
++
+ #if SDL_IPHONE_KEYBOARD
+     /* UIKit can keep a view controller alive through a window transition
+      * after SDL has destroyed its window. Remove the keyboard observers and
+@@ -362,8 +417,19 @@ SDL_HideHomeIndicatorHintChanged(void *userdata, const char *name, const char *o
+     keyboardVisible = NO;
+     keyboardHeight = 0;
+ #endif
++
++#if TARGET_OS_TV
++    SDL_DelHintCallback(SDL_HINT_APPLE_TV_CONTROLLER_UI_EVENTS,
++                        SDL_AppleTVControllerUIHintChanged,
++                        (__bridge void *) self);
++#else
++    SDL_DelHintCallback(SDL_HINT_IOS_HIDE_HOME_INDICATOR,
++                        SDL_HideHomeIndicatorHintChanged,
++                        (__bridge void *) self);
++#endif
++
+     if (window) {
+-        NSLog(@"[SDL] keyboard detached from destroyed window %p", (void *)window);
++        NSLog(@"[SDL] controller detached from destroyed window %p", (void *)window);
+     }
+     self.window = NULL;
+ }
+@@ -371,6 +437,9 @@ SDL_HideHomeIndicatorHintChanged(void *userdata, const char *name, const char *o
+ /* reveal onscreen virtual keyboard */
+ - (void)showKeyboard
+ {
++    if (detachedFromWindow || textField == nil) {
++        return;
++    }
+     keyboardVisible = YES;
+     if (textField.window) {
+         showingKeyboard = YES;
+@@ -382,12 +451,18 @@ SDL_HideHomeIndicatorHintChanged(void *userdata, const char *name, const char *o
+ /* hide onscreen virtual keyboard */
+ - (void)hideKeyboard
+ {
++    if (detachedFromWindow || textField == nil) {
++        return;
++    }
+     keyboardVisible = NO;
+     [textField resignFirstResponder];
+ }
+ 
+ - (void)keyboardWillShow:(NSNotification *)notification
+ {
++    if (detachedFromWindow || window == NULL) {
++        return;
++    }
+ #if !TARGET_OS_TV
+     CGRect kbrect = [[notification userInfo][UIKeyboardFrameEndUserInfoKey] CGRectValue];
+ 
+@@ -401,6 +476,9 @@ SDL_HideHomeIndicatorHintChanged(void *userdata, const char *name, const char *o
+ 
+ - (void)keyboardWillHide:(NSNotification *)notification
+ {
++    if (detachedFromWindow || window == NULL) {
++        return;
++    }
+     if (!showingKeyboard && !rotatingOrientation) {
+         SDL_StopTextInput();
+     }
+@@ -409,6 +487,9 @@ SDL_HideHomeIndicatorHintChanged(void *userdata, const char *name, const char *o
+ 
+ - (void)textFieldTextDidChange:(NSNotification *)notification
+ {
++    if (detachedFromWindow || window == NULL) {
++        return;
++    }
+     if (textField.markedTextRange == nil) {
+         NSUInteger compareLength = SDL_min(textField.text.length, committedText.length);
+         NSUInteger matchLength;
+@@ -450,7 +531,7 @@ SDL_HideHomeIndicatorHintChanged(void *userdata, const char *name, const char *o
+     /* The keyboard can outlive the SDL window during a scene transition.
+      * Never dereference the SDL window or the view's window after the
+      * controller has been detached. */
+-    if (window == NULL || self.view == nil) {
++    if (detachedFromWindow || window == NULL || self.view == nil) {
+         return;
+     }
+ 
+@@ -486,6 +567,9 @@ SDL_HideHomeIndicatorHintChanged(void *userdata, const char *name, const char *o
+ 
+ - (void)setKeyboardHeight:(int)height
+ {
++    if (detachedFromWindow || window == NULL) {
++        return;
++    }
+     keyboardVisible = height > 0;
+     keyboardHeight = height;
+     [self updateKeyboard];
+@@ -494,6 +578,9 @@ SDL_HideHomeIndicatorHintChanged(void *userdata, const char *name, const char *o
+ /* UITextFieldDelegate method.  Invoked when user types something. */
+ - (BOOL)textField:(UITextField *)_textField shouldChangeCharactersInRange:(NSRange)range replacementString:(NSString *)string
+ {
++    if (detachedFromWindow || window == NULL) {
++        return NO;
++    }
+     if (textField.markedTextRange == nil) {
+         if (textField.text.length < 16) {
+             textField.text = obligateForBackspace;
+@@ -506,6 +593,9 @@ SDL_HideHomeIndicatorHintChanged(void *userdata, const char *name, const char *o
+ /* Terminates the editing session */
+ - (BOOL)textFieldShouldReturn:(UITextField*)_textField
+ {
++    if (detachedFromWindow || window == NULL) {
++        return NO;
++    }
+     SDL_SendKeyboardKeyAutoRelease(SDL_SCANCODE_RETURN);
+     if (keyboardVisible &&
+         SDL_GetHintBoolean(SDL_HINT_RETURN_KEY_HIDES_IME, SDL_FALSE)) {
+diff --git a/src/video/uikit/SDL_uikitwindow.m b/src/video/uikit/SDL_uikitwindow.m
+index f8827e5..046ec6b 100644
+--- a/src/video/uikit/SDL_uikitwindow.m
++++ b/src/video/uikit/SDL_uikitwindow.m
+@@ -478,10 +478,18 @@ UIKit_GetSupportedOrientations(SDL_Window * window)
+     NSUInteger validOrientations = UIInterfaceOrientationMaskAll;
+     NSUInteger orientationMask = 0;
+ 
++    if (window == NULL || window->driverdata == NULL) {
++        return UIInterfaceOrientationMaskAll;
++    }
++
+     @autoreleasepool {
+         SDL_WindowData *data = (__bridge SDL_WindowData *) window->driverdata;
+         UIApplication *app = [UIApplication sharedApplication];
+ 
++        if (data == nil || data.uiwindow == nil) {
++            return UIInterfaceOrientationMaskAll;
++        }
++
+         /* Get all possible valid orientations. If the app delegate doesn't tell
+          * us, we get the orientations from Info.plist via UIApplication. */
+         if ([app.delegate respondsToSelector:@selector(application:supportedInterfaceOrientationsForWindow:)]) {
