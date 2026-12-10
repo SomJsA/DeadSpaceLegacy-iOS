@@ -1444,11 +1444,24 @@ pub const CLASSES: ClassExports = objc_classes! {
             log_once!(
                 "[IOSDisplay] destination differs from the play source; using aspect-fit host presentation"
             );
-            unsafe {
-                present_renderbuffer(env, renderbuffer, this);
+            let swapped = unsafe { present_renderbuffer(env, renderbuffer, this) };
+            if swapped && original_game {
+                // The timer has no copy of this direct frame. Let EAGL own
+                // presentation while game frames are arriving.
+                crate::frameworks::core_animation::defer_timer_after_game_present(env);
+                if let (Some(window), Some(source)) =
+                    (env.window.as_ref(), crate::ios_display::source_geometry())
+                {
+                    window.observe_ios_gameplay_swap(
+                        _guest_frame,
+                        crate::ios_gameplay_swaps::PresentationPath::Direct,
+                        source.drawable_pixels,
+                        window.viewport(),
+                    );
+                }
             }
             finish_present_pacing(env, present_deadline);
-            return true;
+            return swapped;
         }
         // The context's retained renderbuffer-to-CAEAGLLayer association above
         // establishes the source. The compositor records it only after a swap.
@@ -2343,7 +2356,7 @@ unsafe fn ensure_present_objects(gles: &mut dyn GLES) -> PresentObjects {
 /// (binds renderbuffer 0) shortly before calling `presentRenderbuffer:` —
 /// Dead Space 1.3.34 does exactly that, so re-reading
 /// `GL_RENDERBUFFER_BINDING_OES` here would present the wrong (empty) buffer.
-unsafe fn present_renderbuffer(env: &mut Environment, renderbuffer: GLuint, this: id) {
+unsafe fn present_renderbuffer(env: &mut Environment, renderbuffer: GLuint, this: id) -> bool {
     // Capture this up front because the env borrow is moved into the GL
     // context machinery below.
     let trace_gl_errors = env.options.trace_gl_errors;
@@ -2414,7 +2427,7 @@ unsafe fn present_renderbuffer(env: &mut Environment, renderbuffer: GLuint, this
         if let Some(window) = env.window.as_ref() {
             window.swap_window();
         }
-        return;
+        return false;
     };
 
     let mut gles_boxed = gles_ctx.make_current(env.window.as_mut().unwrap());
@@ -2476,8 +2489,7 @@ unsafe fn present_renderbuffer(env: &mut Environment, renderbuffer: GLuint, this
     if gles.is_es2() {
         present_renderbuffer_es2(gles, viewport, rotation_matrix, virtual_cursor_visible_at);
         std::mem::drop(gles_boxed);
-        env.window.as_ref().unwrap().swap_window();
-        return;
+        return env.window.as_ref().unwrap().swap_window();
     }
 
     // We can't directly copy the content of the renderbuffer to the default
@@ -3541,7 +3553,7 @@ unsafe fn present_renderbuffer(env: &mut Environment, renderbuffer: GLuint, this
 
     // SDL2's documentation warns 0 should be bound to the draw framebuffer
     // when swapping the window, so this is the perfect moment.
-    env.window.as_ref().unwrap().swap_window();
+    let swapped = env.window.as_ref().unwrap().swap_window();
 
     let mut gles_boxed = gles_ctx.make_current(env.window.as_mut().unwrap());
     let gles = gles_boxed.as_mut();
@@ -3602,6 +3614,7 @@ unsafe fn present_renderbuffer(env: &mut Environment, renderbuffer: GLuint, this
     }
     std::mem::drop(gles_boxed);
     crate::frameworks::store_kit::maybe_unlock_mtx(env);
+    swapped
 }
 
 pub fn EAGLGetVersion(env: &mut Environment, major: MutPtr<u32>, minor: MutPtr<u32>) {

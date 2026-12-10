@@ -252,6 +252,14 @@ impl DisplayGeometry {
             )
     }
 
+    /// A phone can start the game once UIKit and the drawable agree on landscape.
+    pub(crate) fn is_landscape_play(&self) -> bool {
+        matches!(self.orientation, 3 | 4)
+            && self.window_points.0 > self.window_points.1
+            && self.drawable_pixels.0 > self.drawable_pixels.1
+            && self.is_usable_source()
+    }
+
     /// Exact pixel identity of the play-locked source and the current output.
     /// Orientation is not preserved by a fold, so an axis swap is deliberately
     /// not a direct-publication match.
@@ -740,6 +748,28 @@ mod tests {
         // direct-publication case.
         assert!(!phone.direct_destination_matches(phone.drawable_pixels, &phone));
         assert!(!phone.direct_destination_matches(phone.drawable_pixels, &landscape_output));
+    }
+
+    #[test]
+    fn physical_phone_play_waits_for_matching_landscape_orientation_and_pixels() {
+        let portrait = DisplayGeometry {
+            orientation: 1,
+            ..geometry((750, 1334), (750, 1334), (375, 667), SafeInsets::default())
+        };
+        let mut landscape = DisplayGeometry {
+            native_scale: 2.0,
+            content_scale: 2.0,
+            ..geometry((750, 1334), (1334, 750), (667, 375), SafeInsets::default())
+        };
+        assert!(!portrait.is_landscape_play());
+        assert!(!DisplayGeometry { orientation: 1, ..landscape }.is_landscape_play());
+        assert!(!DisplayGeometry { drawable_pixels: portrait.drawable_pixels, ..landscape }
+            .is_landscape_play());
+        assert!(landscape.is_landscape_play());
+        landscape.orientation = 4;
+        assert!(landscape.is_landscape_play());
+        assert_eq!(landscape.portrait_points(), (375, 667));
+        assert!(landscape.direct_destination_matches(landscape.drawable_pixels, &landscape));
     }
 
     #[test]

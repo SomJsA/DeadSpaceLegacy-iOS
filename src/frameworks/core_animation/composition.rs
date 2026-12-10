@@ -69,6 +69,12 @@ unsafe fn load_matrix(gles: &mut dyn GLES, matrix: Matrix<4>) {
     gles.LoadMatrixf(matrix.columns().as_ptr() as *const _);
 }
 
+#[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+pub(crate) fn defer_timer_after_game_present(env: &mut Environment) {
+    env.framework_state.core_animation.composition.recent_game_frame_until =
+        Instant::now().checked_add(Duration::from_millis(200));
+}
+
 /// For use by `NSRunLoop`: call this 60 times per second. Composites the app's
 /// visible layers (i.e. UI) and presents it to the screen. Does nothing if
 /// composition isn't in use or it's too soon (the latter check is skipped if
@@ -95,24 +101,23 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
 
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     {
-        static PRESENT_DRIVEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *PRESENT_DRIVEN.get_or_init(|| {
-            env.bundle.bundle_identifier() == "com.ea.deadspace.bv"
-                && env.bundle.bundle_version() == "1.3.34"
-                && std::env::var("TOUCHHLE_IOS_PRESENT_DRIVEN_COMPOSITE").as_deref() == Ok("1")
-        }) {
-            let now = Instant::now();
-            let state = &mut env.framework_state.core_animation.composition;
-            if force {
-                // EAGL submitted a new game frame. Defer redundant NSRunLoop
-                // redraws briefly and keep the normal timer for UIKit-only UI.
-                state.recent_game_frame_until = now.checked_add(Duration::from_millis(200));
+        if force {
+            static PRESENT_DRIVEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *PRESENT_DRIVEN.get_or_init(|| {
+                env.bundle.bundle_identifier() == "com.ea.deadspace.bv"
+                    && env.bundle.bundle_version() == "1.3.34"
+                    && std::env::var("TOUCHHLE_IOS_PRESENT_DRIVEN_COMPOSITE").as_deref() == Ok("1")
+            }) {
+                defer_timer_after_game_present(env);
                 log_once!(
                     "[IOSPerf] present-driven composition active (200 ms UIKit timer fallback)"
                 );
-            } else if let Some(due) = state.recent_game_frame_until.filter(|due| *due > now) {
-                return Some(due);
             }
+        } else if let Some(due) = env.framework_state.core_animation.composition
+            .recent_game_frame_until
+            .filter(|due| *due > Instant::now())
+        {
+            return Some(due);
         }
     }
 

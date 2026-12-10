@@ -424,6 +424,40 @@ UIWindow *touchhle_ios_window(SDL_Window *window) {
     return info.info.uikit.window;
 }
 
+bool touchhle_ios_landing_uses_phone_landscape(void) {
+#if TARGET_OS_SIMULATOR
+    return false;
+#else
+    return UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone;
+#endif
+}
+
+void touchhle_ios_landing_request_phone_landscape(SDL_Window *sdlWindow) {
+    UIWindow *window = touchhle_ios_window(sdlWindow);
+    UIWindowScene *scene = window.windowScene;
+    if (!scene) return;
+    if (@available(iOS 16.0, *)) {
+        [window.rootViewController setNeedsUpdateOfSupportedInterfaceOrientations];
+        UIWindowSceneGeometryPreferencesIOS *preferences =
+            [[UIWindowSceneGeometryPreferencesIOS alloc]
+                initWithInterfaceOrientations:UIInterfaceOrientationMaskLandscape];
+        [scene requestGeometryUpdateWithPreferences:preferences errorHandler:^(NSError *error) {
+            fprintf(stderr, "[IOSHost] phone-landscape request rejected: %s\n",
+                    error.localizedDescription.UTF8String);
+        }];
+        [preferences release];
+    } else {
+        [UIViewController attemptRotationToDeviceOrientation];
+    }
+}
+
+bool touchhle_ios_landing_capture_display(SDL_Window *sdlWindow, TouchHLEDisplaySnapshot *display) {
+    UIWindow *window = touchhle_ios_window(sdlWindow);
+    CGRect bounds = touchhle_ios_scene_bounds(window.windowScene);
+    if (!window || !CGSizeEqualToSize(window.bounds.size, bounds.size)) return false;
+    return touchhle_ios_display_capture_play(window, display) == 0;
+}
+
 // SDL owns the window and replaces its controller's root view when activating
 // other drawables. Keep one overlay alive for the lifetime of the native window.
 static TouchHLEHostOverlay *host_overlay(UIWindow *window) {

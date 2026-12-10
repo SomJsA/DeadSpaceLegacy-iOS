@@ -9,6 +9,7 @@ use std::ffi::{c_char, c_void, CStr, CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 extern "C" {
     fn touchhle_ios_text_is_chinese() -> bool;
@@ -36,6 +37,12 @@ extern "C" {
         phase: *const c_char,
     ) -> bool;
     fn touchhle_ios_landing_diagnose(window: *mut sdl2_sys::SDL_Window, phase: *const c_char);
+    fn touchhle_ios_landing_uses_phone_landscape() -> bool;
+    fn touchhle_ios_landing_request_phone_landscape(window: *mut sdl2_sys::SDL_Window);
+    fn touchhle_ios_landing_capture_display(
+        window: *mut sdl2_sys::SDL_Window,
+        display: *mut crate::ios_display::RawSnapshot,
+    ) -> bool;
     fn touchhle_ios_pump_runloop(seconds: f64);
     fn touchhle_ios_landing_tier() -> i32;
     fn touchhle_ios_landing_take_settings() -> bool;
@@ -78,6 +85,36 @@ pub(crate) fn pump_runloop(seconds: f64) {
     unsafe { touchhle_ios_pump_runloop(seconds) };
 }
 
+fn prepare_phone_landscape(window: &sdl2::video::Window) -> Option<crate::ios_display_policy::DisplayGeometry> {
+    const ORIENTATIONS: &str = "SDL_IOS_ORIENTATIONS";
+    let previous = sdl2::hint::get(ORIENTATIONS);
+    sdl2::hint::set(ORIENTATIONS, "LandscapeLeft LandscapeRight");
+    unsafe { touchhle_ios_landing_request_phone_landscape(window.raw()) };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        sync_launcher_window(window);
+        let mut display = crate::ios_display::RawSnapshot::default();
+        if unsafe { touchhle_ios_landing_capture_display(window.raw(), &mut display) } {
+            if let Some(geometry) = display.geometry().filter(|geometry| geometry.is_landscape_play()) {
+                eprintln!("[IOSHost] phone-landscape ready {}", geometry.summary());
+                return Some(geometry);
+            }
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        pump_runloop(0.025);
+    }
+
+    if let Some(previous) = previous {
+        sdl2::hint::set(ORIENTATIONS, &previous);
+    } else {
+        unsafe { sdl2_sys::SDL_ResetHint(c"SDL_IOS_ORIENTATIONS".as_ptr()) };
+    }
+    eprintln!("[IOSHost] phone-landscape deferred: landscape scene and window did not settle");
+    None
+}
+
 /// Align the guest output window before creating its EAGL view.
 pub(crate) fn sync_guest_window(window: &sdl2::video::Window) {
     unsafe { touchhle_ios_landing_sync_window(window.raw(), c"guest-initial".as_ptr()) };
@@ -96,7 +133,16 @@ pub struct PreparedLaunch {
 
 impl PreparedLaunch {
     pub fn configure_display(&self, args: &mut Vec<String>) {
-        crate::ios_display::configure(args, self.play_display);
+        if crate::ios_display::configure(args, self.play_display)
+            && unsafe { touchhle_ios_landing_uses_phone_landscape() }
+        {
+            // set_sdl2_orientation maps the guest direction to the opposite UIKit name.
+            let orientation = match self.play_display.map(|display| display.orientation) {
+                Some(3) => "--landscape-right",
+                _ => "--landscape-left",
+            };
+            args.push(orientation.to_owned());
+        }
     }
 }
 
@@ -421,29 +467,41 @@ pub fn show(documents: &Path) -> Result<Option<PreparedLaunch>, String> {
                 notice = localized("Importing game resources…", "正在导入游戏资源…").to_owned();
                 refresh(&window, resource.as_ref(), &notice, true, included.as_ref(), &state.assets)?;
             } else if unsafe { touchhle_ios_landing_take_play(window.raw(), &mut play_display) } {
-                let play_display = play_display.geometry().filter(
-                    crate::ios_display_policy::DisplayGeometry::is_usable_source,
-                );
-                if play_display.is_none()
-                    && std::env::var("TOUCHHLE_IOS_DISPLAY").as_deref() != Ok("0")
-                {
-                    eprintln!("[IOSHost] play-intent deferred: display layout unavailable");
-                    notice = localized(
-                        "The screen is changing. Tap Play again when it settles.",
-                        "屏幕正在切换，稳定后请再次点按开始游戏。",
-                    ).to_owned();
-                    refresh(&window, resource.as_ref(), &notice, false, included.as_ref(), &state.assets)?;
-                } else if let Some(game) = resource.as_ref() {
-                    eprintln!("[IOSHost] play-intent accepted resource={}", game.ipa.display());
+                if let Some(game) = resource.as_ref() {
                     match storage::inspect_ipa(&game.ipa) {
-                        Ok(()) => return Ok(resource.map(|resource| PreparedLaunch {
-                            resource, data_root: state.saves, play_display,
-                        })),
-                        Err(error) => {
-                            notice = error.to_string();
-                            refresh(&window, resource.as_ref(), &notice, false, included.as_ref(), &state.assets)?;
+                        Ok(()) => {
+                            let display_enabled = std::env::var("TOUCHHLE_IOS_DISPLAY").as_deref() != Ok("0");
+                            let phone_landscape = display_enabled
+                                && unsafe { touchhle_ios_landing_uses_phone_landscape() };
+                            let play_display = if phone_landscape {
+                                prepare_phone_landscape(&window)
+                            } else {
+                                play_display.geometry().filter(
+                                    crate::ios_display_policy::DisplayGeometry::is_usable_source,
+                                )
+                            };
+                            if !display_enabled || play_display.is_some() {
+                                eprintln!("[IOSHost] play-intent accepted resource={}", game.ipa.display());
+                                return Ok(resource.map(|resource| PreparedLaunch {
+                                    resource, data_root: state.saves, play_display,
+                                }));
+                            }
+                            eprintln!("[IOSHost] play-intent deferred: display layout unavailable");
+                            notice = if phone_landscape {
+                                localized(
+                                    "Rotate your phone to landscape, then tap Play again.",
+                                    "请将手机转到横屏，再点按启动游戏。",
+                                )
+                            } else {
+                                localized(
+                                    "The screen is changing. Tap Play again when it settles.",
+                                    "屏幕正在切换，稳定后请再次点按开始游戏。",
+                                )
+                            }.to_owned();
                         }
+                        Err(error) => notice = error.to_string(),
                     }
+                    refresh(&window, resource.as_ref(), &notice, false, included.as_ref(), &state.assets)?;
                 } else {
                     eprintln!("[IOSHost] play-intent ignored reason=no-resource");
                 }
