@@ -113,7 +113,7 @@ void touchhle_ios_display_activate_scene(void) {
         {
             orientation = active.interfaceOrientation;
         }
-        CGRect points = active.coordinateSpace.bounds;
+        CGRect points = touchhle_ios_scene_bounds(active);
         CGRect native = active.screen ? active.screen.nativeBounds : CGRectZero;
         fprintf(stderr,
                 "[IOSHost] play-source-scene scene=%p screen=%p main=%d state=%ld "
@@ -163,6 +163,17 @@ static UIWindow *touchhleResolveWindow(SDL_Window *sdl_window) {
     return nil;
 }
 
+CGRect touchhle_ios_scene_bounds(UIWindowScene *scene) {
+    if (!scene) return CGRectZero;
+#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 260000
+    if (@available(iOS 26.0, *)) {
+        CGRect bounds = scene.effectiveGeometry.coordinateSpace.bounds;
+        if (!CGRectIsEmpty(bounds)) return bounds;
+    }
+#endif
+    return scene.coordinateSpace.bounds;
+}
+
 static UIInterfaceOrientation touchhleResolveOrientation(UIWindow *window, UIWindowScene *active) {
     UIWindowScene *scene = window.windowScene ?: active;
     if (scene) {
@@ -197,9 +208,8 @@ static int display_snapshot(SDL_Window *sdl_window, UIWindow *play_window,
         CGRect native = screen.nativeBounds;
         // At Play the launcher SDL view may still have the previous layout.
         // Use the owning scene's full point extent and the same screen's scale.
-        CGRect bounds = play_window ? scene.coordinateSpace.bounds
-                                    : (window ? window.bounds
-                                              : (scene ? scene.coordinateSpace.bounds : screen.bounds));
+        CGRect bounds = window && !play_window ? window.bounds
+            : (scene ? touchhle_ios_scene_bounds(scene) : screen.bounds);
         UIEdgeInsets safe = window ? window.safeAreaInsets : UIEdgeInsetsZero;
         CGFloat native_scale = screen.nativeScale > 0.0 ? screen.nativeScale : 1.0;
         CGFloat content_scale = window && window.contentScaleFactor > 0.0

@@ -15,8 +15,7 @@
 #include <mach/mach.h>
 #include <stddef.h>
 
-// Deliver pending UIKit layout notifications while the guest output window
-// is being created. The Play source has already been captured by the button.
+// Deliver UIKit events and geometry updates while Rust owns the main loop.
 void touchhle_ios_pump_runloop(double seconds) {
     if (seconds <= 0.0) return;
     CFRunLoopRunInMode(kCFRunLoopDefaultMode, seconds, false);
@@ -431,6 +430,11 @@ static TouchHLEHostOverlay *host_overlay(UIWindow *window) {
     return objc_getAssociatedObject(window, &hostOverlayKey);
 }
 
+static CGRect landing_overlay_frame(UIView *drawable) {
+    CGRect frame = UIEdgeInsetsInsetRect(drawable.bounds, drawable.safeAreaInsets);
+    return CGRectIsEmpty(frame) ? drawable.bounds : frame;
+}
+
 static void attach_overlay(TouchHLEHostOverlay *overlay, UIView *drawable) {
     if (!overlay || !drawable) return;
     if (overlay.superview != drawable) {
@@ -447,12 +451,7 @@ static void attach_overlay(TouchHLEHostOverlay *overlay, UIView *drawable) {
         }
     }
     overlay.translatesAutoresizingMaskIntoConstraints = YES;
-    UIEdgeInsets insets = drawable.safeAreaInsets;
-    CGRect frame = UIEdgeInsetsInsetRect(drawable.bounds, insets);
-    if (frame.size.width <= 0.0 || frame.size.height <= 0.0) {
-        frame = drawable.bounds;
-    }
-    overlay.frame = frame;
+    overlay.frame = landing_overlay_frame(drawable);
     [overlay setNeedsLayout];
     [overlay layoutIfNeeded];
 }
@@ -484,13 +483,15 @@ static void landing_log_scenes(const char *phase) {
             UIWindowScene *scene = (UIWindowScene *)item;
             UIScreen *screen = scene.screen;
             CGRect native = screen ? screen.nativeBounds : CGRectZero;
-            CGRect points = scene.coordinateSpace.bounds;
+            CGRect points = touchhle_ios_scene_bounds(scene);
+            CGRect legacy = scene.coordinateSpace.bounds;
             fprintf(stderr,
                     "[IOSHost] launcher-scenes phase=%s scene=%p screen=%p state=%ld "
-                    "interface=%ld points=%.0fx%.0f native=%.0fx%.0f\n",
+                    "interface=%ld points=%.0fx%.0f legacy=%.0fx%.0f native=%.0fx%.0f\n",
                     phase, (__bridge void *)scene, (__bridge void *)screen,
                     (long)scene.activationState, (long)scene.interfaceOrientation,
                     points.size.width, points.size.height,
+                    legacy.size.width, legacy.size.height,
                     native.size.width, native.size.height);
         }
     }
@@ -572,38 +573,28 @@ bool touchhle_ios_landing_sync_window(SDL_Window *sdlWindow, const char *phase) 
             return false;
         }
 
-        BOOL changed = NO;
-        if (window.windowScene != active) {
-            window.windowScene = active;
-            changed = YES;
-        }
-        CGRect bounds = active.coordinateSpace.bounds;
-        if (!CGRectEqualToRect(window.frame, bounds)) {
-            window.frame = bounds;
-            changed = YES;
-        }
-        if (!changed) {
-            // A Duo cover-portrait launcher window can already match its scene
-            // size at creation, so `changed` stays false. The native overlay
-            // would then never get its first layout (overlayFrame and
-            // playFrame stay 0x0) and real taps fall through to the GL view.
-            TouchHLEHostOverlay *pending = host_overlay(window);
-            if (!pending || pending.frame.size.width <= 1.0 || pending.frame.size.height <= 1.0) {
-                changed = YES;
-            } else {
-                return false;
-            }
-        }
-
-        [window makeKeyAndVisible];
-        [window layoutIfNeeded];
-        UIView *root = window.rootViewController.view;
+        // A fold can resize the same foreground scene. Sample its current
+        // geometry even when the scene and UIWindow identities did not change.
+        CGRect bounds = touchhle_ios_scene_bounds(active);
+        if (CGRectIsEmpty(bounds)) return false;
+        BOOL sceneChanged = window.windowScene != active;
+        if (sceneChanged) window.windowScene = active;
+        BOOL frameChanged = !CGRectEqualToRect(window.frame, bounds);
+        if (frameChanged) window.frame = bounds;
         TouchHLEHostOverlay *overlay = host_overlay(window);
-        if (root && overlay) {
-            attach_overlay(overlay, root);
-            [overlay setNeedsLayout];
-            [overlay layoutIfNeeded];
+        if (sceneChanged || window.hidden || (!overlay && !window.isKeyWindow)) {
+            [window makeKeyAndVisible];
         }
+        if (sceneChanged || frameChanged) [window layoutIfNeeded];
+
+        UIView *root = window.rootViewController.view;
+        BOOL overlayChanged = root && overlay &&
+            (overlay.superview != root || !CGRectEqualToRect(overlay.frame, landing_overlay_frame(root)));
+        if (root && overlay && (sceneChanged || frameChanged || overlayChanged)) {
+            attach_overlay(overlay, root);
+        }
+        if (!sceneChanged && !frameChanged && !overlayChanged) return false;
+
         fprintf(stderr,
                 "[IOSHost] launcher-sync phase=%s window=%p scene=%p screen=%p bounds=%.0fx%.0f "
                 "overlay=%p play=%p\n",

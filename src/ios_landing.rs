@@ -502,6 +502,7 @@ pub fn show(documents: &Path) -> Result<Option<PreparedLaunch>, String> {
             crate::ios_sdl::swap_window(window.raw());
             dirty = false;
         }
-        std::thread::sleep(std::time::Duration::from_millis(16));
+        // UIKit can deliver scene changes and button actions without SDL events.
+        pump_runloop(0.016);
     }
 }

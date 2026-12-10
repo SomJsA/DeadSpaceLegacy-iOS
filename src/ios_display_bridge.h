@@ -1,9 +1,11 @@
 /* This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. */
 #pragma once
 
+#include <CoreGraphics/CGGeometry.h>
 #include <stdint.h>
 
 @class UIWindow;
+@class UIWindowScene;
 
 typedef struct {
     uint32_t version;
@@ -25,4 +27,5 @@ typedef struct {
     float safe_right;
 } TouchHLEDisplaySnapshot;
 
+CGRect touchhle_ios_scene_bounds(UIWindowScene *scene);
 int touchhle_ios_display_capture_play(UIWindow *window, TouchHLEDisplaySnapshot *out);
