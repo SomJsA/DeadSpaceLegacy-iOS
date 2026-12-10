@@ -16,6 +16,8 @@ extern "C" {
 }
 extern "C" {
     fn touchhle_ios_advanced_lighting_preference() -> bool;
+    fn touchhle_ios_msaa_samples() -> u32;
+    fn touchhle_ios_anisotropy() -> u32;
     fn SDL_UIKitRunApp(
         argc: i32,
         argv: *mut *mut c_char,
@@ -119,6 +121,14 @@ unsafe extern "C" fn run_core(_: i32, _: *mut *mut c_char) -> i32 {
         if std::env::var_os("TOUCHHLE_DS_NATIVE_EFFECTS").is_none() {
             let enabled = touchhle_ios_advanced_lighting_preference();
             std::env::set_var("TOUCHHLE_DS_NATIVE_EFFECTS", if enabled { "1" } else { "0" });
+        }
+        if std::env::var_os("TOUCHHLE_DS_MSAA").is_none() {
+            let samples = unsafe { touchhle_ios_msaa_samples() };
+            std::env::set_var("TOUCHHLE_DS_MSAA", samples.to_string());
+        }
+        if std::env::var_os("TOUCHHLE_DS_ANISO").is_none() {
+            let anisotropy = unsafe { touchhle_ios_anisotropy() };
+            std::env::set_var("TOUCHHLE_DS_ANISO", anisotropy.to_string());
         }
         args.push("--gles1=gles1_native".to_owned());
         #[cfg(feature = "ios-perf-3x")]

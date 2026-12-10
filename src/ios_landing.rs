@@ -280,7 +280,7 @@ fn refresh(
             "请导入原版 1.3.34 IPA 或 vandal.marker。").to_owned(),
     };
     let title = if cfg!(feature = "ios-perf-3x") {
-        localized("3× Internal Resolution", "3× 内部分辨率")
+        localized("Display settings apply when you tap Play.", "显示设置在下次启动游戏时生效。")
     } else if cfg!(feature = "ios-perf-capture") {
         localized("Performance Capture", "性能采集")
     } else {

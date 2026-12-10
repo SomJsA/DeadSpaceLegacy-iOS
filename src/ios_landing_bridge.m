@@ -54,6 +54,31 @@ static NSString *const textLayersKey = @"DSHostTextLayers";
 static NSString *const hdLanguageKey = @"DSHostHDTextLanguage";
 static NSString *const launcherLanguageKey = @"DSHostLauncherLanguage";
 static NSString *const showFPSKey = @"DSHostShowFPS";
+static NSString *const resolutionModeKey = @"DSHostResolutionMode";
+static NSString *const renderScaleKey = @"DSHostRenderScale";
+static NSString *const msaaKey = @"DSHostMSAASamples";
+static NSString *const anisoKey = @"DSHostAnisotropy";
+
+static NSNumber *numberPreference(NSString *key, NSArray<NSNumber *> *values, NSInteger preset) {
+    id stored = [[NSUserDefaults standardUserDefaults] objectForKey:key];
+    return [values containsObject:stored ?: NSNull.null] ? stored : @(preset);
+}
+
+uint32_t touchhle_ios_resolution_mode(void) {
+    return numberPreference(resolutionModeKey, @[@0, @1, @2], 0).unsignedIntValue;
+}
+
+uint32_t touchhle_ios_render_scale(void) {
+    return numberPreference(renderScaleKey, @[@1, @2, @3, @4], 2).unsignedIntValue;
+}
+
+uint32_t touchhle_ios_msaa_samples(void) {
+    return numberPreference(msaaKey, @[@1, @2, @4], 1).unsignedIntValue;
+}
+
+uint32_t touchhle_ios_anisotropy(void) {
+    return numberPreference(anisoKey, @[@1, @2, @4, @8, @16], 1).unsignedIntValue;
+}
 
 bool touchhle_ios_show_fps(void) {
     return [[NSUserDefaults standardUserDefaults] boolForKey:showFPSKey];
@@ -125,6 +150,10 @@ int32_t touchhle_ios_fps_limit_preference(void) {
 @property(nonatomic, retain) UISwitch *lighting;
 @property(nonatomic, retain) UISwitch *showFPS;
 @property(nonatomic, retain) UILabel *displayStatus;
+@property(nonatomic, retain) UIButton *resolutionMode;
+@property(nonatomic, retain) UIButton *renderScale;
+@property(nonatomic, retain) UIButton *msaa;
+@property(nonatomic, retain) UIButton *anisotropy;
 @property(nonatomic, retain) UIStackView *page;
 @property(nonatomic, retain) UIStackView *navigation;
 @property(nonatomic, copy) NSString *pickedPath;
@@ -156,6 +185,10 @@ typedef struct {
     uint32_t advanced_lighting;
     uint32_t hd_language;
     uint32_t show_fps;
+    uint32_t resolution_mode;
+    uint32_t render_scale;
+    uint32_t msaa_samples;
+    uint32_t anisotropy;
 } TouchHLEPortablePreferences;
 
 typedef bool (*TouchHLEFolderAccess)(const char *, void *);
@@ -182,7 +215,7 @@ static const unsigned int launcherText = 0xebf7f9;
 static UIMenu *numberMenu(NSString *title, NSString *key, NSArray<NSString *> *labels,
                           NSArray<NSNumber *> *values, NSInteger preset) {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    NSNumber *selected = [defaults objectForKey:key] ?: @(preset);
+    NSNumber *selected = numberPreference(key, values, preset);
     NSMutableArray<UIAction *> *choices = [NSMutableArray arrayWithCapacity:values.count];
     for (NSUInteger index = 0; index < values.count; index++) {
         NSNumber *value = values[index];
@@ -232,6 +265,29 @@ static UIButton *launcherButton(NSString *title, NSString *identifier, BOOL prim
     button.accessibilityIdentifier = identifier;
     [button.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
     return button;
+}
+
+static void setGraphicsMenu(UIButton *button, NSString *title, NSString *key,
+                            NSArray<NSString *> *labels, NSArray<NSNumber *> *values, NSInteger preset) {
+    NSNumber *value = numberPreference(key, values, preset);
+    UIButtonConfiguration *configuration = button.configuration;
+    configuration.title = [NSString stringWithFormat:@"%@ · %@", title, labels[[values indexOfObject:value]]];
+    button.configuration = configuration;
+    button.showsMenuAsPrimaryAction = YES;
+    button.menu = numberMenu(title, key, labels, values, preset);
+}
+
+static void refreshGraphicsMenus(TouchHLEHostOverlay *overlay) {
+    setGraphicsMenu(overlay.resolutionMode, localized(@"Resolution", @"分辨率"), resolutionModeKey,
+        @[localized(@"Smart (default)", @"智能（默认）"), localized(@"Original 3:2 at 1×", @"原味 3∶2 · 1×"),
+          localized(@"Custom scale", @"自定义倍数")], @[@0, @1, @2], 0);
+    setGraphicsMenu(overlay.renderScale, localized(@"Render Scale", @"渲染倍数"), renderScaleKey,
+        @[@"1×", @"2×", @"3×", @"4×"], @[@1, @2, @3, @4], 2);
+    overlay.renderScale.enabled = touchhle_ios_resolution_mode() == 2;
+    setGraphicsMenu(overlay.msaa, localized(@"Antialiasing (MSAA)", @"抗锯齿（MSAA）"), msaaKey,
+        @[localized(@"Off", @"关闭"), @"2×", @"4×"], @[@1, @2, @4], 1);
+    setGraphicsMenu(overlay.anisotropy, localized(@"Anisotropic Filtering", @"各向异性过滤"), anisoKey,
+        @[localized(@"Off", @"关闭"), @"2×", @"4×", @"8×", @"16×"], @[@1, @2, @4, @8, @16], 1);
 }
 
 static UILabel *launcherLabel(NSString *text, CGFloat size, unsigned int color, UIFontWeight weight) {
@@ -293,6 +349,10 @@ static UIButton *launcherSectionButton(NSString *title, UIScrollView *scroll, UI
     [_lighting release];
     [_showFPS release];
     [_displayStatus release];
+    [_resolutionMode release];
+    [_renderScale release];
+    [_msaa release];
+    [_anisotropy release];
     [_page release];
     [_navigation release];
     [_pickedPath release];
@@ -669,6 +729,7 @@ bool touchhle_ios_landing_set(SDL_Window *sdlWindow, const char *text, const cha
             overlay.showFPS.on = touchhle_ios_show_fps();
             overlay.displayStatus.text = [NSString stringWithUTF8String:subtitle];
             refreshHDLanguage(overlay.hdLanguage);
+            refreshGraphicsMenus(overlay);
             UIButton *button = settings_button(overlay);
             UIButtonConfiguration *configuration = button.configuration;
             configuration.subtitle = [NSString stringWithUTF8String:subtitle];
@@ -725,7 +786,13 @@ bool touchhle_ios_landing_set(SDL_Window *sdlWindow, const char *text, const cha
         overlay.showFPS.accessibilityIdentifier = @"launcher-show-fps";
         overlay.showFPS.on = touchhle_ios_show_fps();
         [overlay.showFPS addTarget:overlay action:@selector(showFPSChanged:) forControlEvents:UIControlEventValueChanged];
+        overlay.resolutionMode = launcherButton(@"", @"launcher-resolution-mode", NO);
+        overlay.renderScale = launcherButton(@"", @"launcher-render-scale", NO);
+        overlay.msaa = launcherButton(@"", @"launcher-msaa", NO);
+        overlay.anisotropy = launcherButton(@"", @"launcher-anisotropy", NO);
+        refreshGraphicsMenus(overlay);
         UIStackView *display = launcherSection(localized(@"Display and Lighting", @"显示与光影"), @[
+            overlay.resolutionMode, overlay.renderScale, overlay.msaa, overlay.anisotropy,
             launcherSwitchRow(localized(@"Advanced Lighting", @"高级光影"), overlay.lighting),
             launcherSwitchRow(localized(@"Show Actual FPS", @"显示实际 FPS"), overlay.showFPS), overlay.displayStatus]);
         UIStackView *data = launcherSection(localized(@"Saves and Files", @"存档与文件"), @[label]);
@@ -1171,6 +1238,10 @@ void touchhle_ios_get_portable_preferences(TouchHLEPortablePreferences *out) {
     out->advanced_lighting = touchhle_ios_advanced_lighting_preference() ? 1 : 0;
     out->hd_language = touchhle_ios_hd_language();
     out->show_fps = touchhle_ios_show_fps() ? 1 : 0;
+    out->resolution_mode = touchhle_ios_resolution_mode();
+    out->render_scale = touchhle_ios_render_scale();
+    out->msaa_samples = touchhle_ios_msaa_samples();
+    out->anisotropy = touchhle_ios_anisotropy();
 }
 
 bool touchhle_ios_set_portable_preferences(const TouchHLEPortablePreferences *values) {
@@ -1181,6 +1252,10 @@ bool touchhle_ios_set_portable_preferences(const TouchHLEPortablePreferences *va
     [defaults setInteger:values->advanced_lighting forKey:nativeEffectsKey];
     [defaults setInteger:values->hd_language forKey:hdLanguageKey];
     [defaults setBool:values->show_fps != 0 forKey:showFPSKey];
+    [defaults setInteger:values->resolution_mode forKey:resolutionModeKey];
+    [defaults setInteger:values->render_scale forKey:renderScaleKey];
+    [defaults setInteger:values->msaa_samples forKey:msaaKey];
+    [defaults setInteger:values->anisotropy forKey:anisoKey];
     // The pending portable preset is cleared from the generation only after
     // the launcher has written these values.
     return [defaults synchronize];

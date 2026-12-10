@@ -192,6 +192,7 @@ struct TraceSink {
 
 static TRACE: OnceLock<TraceSink> = OnceLock::new();
 
+static LAST_OUTPUT_WITH_GAMEPLAY: AtomicU64 = AtomicU64::new(0);
 static DRAW_CALLS: AtomicU64 = AtomicU64::new(0);
 static DRAW_ELEMENTS: AtomicU64 = AtomicU64::new(0);
 static CHAPTER: AtomicU64 = AtomicU64::new(0);
@@ -240,6 +241,7 @@ pub(crate) fn record(guest_frame: u64, path: PresentationPath) {
     let Some(sequence) = COUNTER.record(guest_frame) else {
         return;
     };
+    LAST_OUTPUT_WITH_GAMEPLAY.store(crate::ios_display::surface_generation(), Relaxed);
     let hud = trial_hud_enabled();
     let trace = TRACE.get();
     if !hud && trace.is_none() {
@@ -264,6 +266,11 @@ pub(crate) fn discard_through(guest_frame: u64) {
     if enabled() {
         COUNTER.discard_through(guest_frame);
     }
+}
+
+pub(crate) fn has_frame_on_current_output() -> bool {
+    let generation = LAST_OUTPUT_WITH_GAMEPLAY.load(Relaxed);
+    generation != 0 && generation == crate::ios_display::surface_generation()
 }
 
 pub(crate) fn sample() -> Option<u64> {

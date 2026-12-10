@@ -1548,6 +1548,8 @@ impl Environment {
     /// Only `main.rs` should call this.
     pub fn run(mut self) {
         crate::ds_game_clock::prime(&mut self);
+        #[cfg(target_os = "ios")]
+        crate::ds_loading_mask::prime(&mut self);
         #[cfg(all(target_os = "ios", target_abi = "sim", not(feature = "cpu-aot-strict")))]
         crate::ds_splash_trace::prime(&mut self);
         // Verify the untouched original projection function before patching it.
@@ -1858,6 +1860,7 @@ impl Environment {
         #[cfg(target_os = "ios")]
         if matches!(error, cpu::CpuError::Breakpoint)
             && (crate::ds_game_clock::handle_breakpoint(self)
+                || crate::ds_loading_mask::handle_breakpoint(self)
                 || crate::ds_camera_projection::handle_breakpoint(self)
                 || crate::ds_shader_projection::handle_breakpoint(self)
                 || crate::ds_chapter_overlay::handle_breakpoint(self)

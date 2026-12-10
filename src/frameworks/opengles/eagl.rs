@@ -541,10 +541,8 @@ pub const CLASSES: ClassExports = objc_classes! {
                 if let Some(target) =
                     crate::ios_display::fullscreen_renderbuffer_pixels(layer_points)
                 {
-                    // The R7 candidate follows the real full-screen drawable
-                    // instead of a fixed 320x480 * scale product. The guest's
-                    // logical points/camera aspect already come from the same
-                    // panel, so this is a pixel-extent change only.
+                    // Use the canvas locked by the selected resolution mode.
+                    // UIKit still presents to the live output drawable.
                     log!(
                         "[IOSDisplay] renderbuffer fullscreen layer={}x{} target={}x{} scale_hack={}",
                         layer_points.0,
@@ -1151,12 +1149,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 
     super::gles_guest::ds_trace_present_frame(env);
 
-    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
-    let preceding_opening_frame =
-        opening_black_probe && crate::ios_gameplay_swaps::sample().is_some_and(|swaps| swaps > 0);
-    #[cfg(not(all(target_os = "ios", feature = "ios-perf-3x")))]
-    let preceding_opening_frame = false;
-    let suppress_black_frame = if debug_black_probe || opening_black_probe {
+    let suppress_black_frame = if debug_black_probe {
         use std::sync::atomic::{AtomicU32, Ordering};
         static LAST_MAX: AtomicU32 = AtomicU32::new(0);
         static HELD: AtomicU32 = AtomicU32::new(0);
@@ -1202,8 +1195,7 @@ pub const CLASSES: ClassExports = objc_classes! {
                 }
             }
             let previous = LAST_MAX.swap(max_luma as u32, Ordering::Relaxed);
-            if max_luma <= 2 && (previous >= 16 || preceding_opening_frame)
-                && HELD.load(Ordering::Relaxed) < 120
+            if max_luma <= 2 && previous >= 16 && HELD.load(Ordering::Relaxed) < 120
             {
                 LAST_MAX.store(previous, Ordering::Relaxed);
                 HELD.fetch_add(1, Ordering::Relaxed);
@@ -1217,12 +1209,6 @@ pub const CLASSES: ClassExports = objc_classes! {
     } else {
         false
     };
-
-    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
-    if opening_black_probe && suppress_black_frame {
-        log_once!("[IOSDisplay] held the previous frame at the first chapter transition");
-        crate::frameworks::core_animation::defer_timer_after_game_present(env);
-    }
 
     // ★ Marked frames (M / F7) must be captured at EVERY resolution. The
     // clear-based dumper in `glClear` only runs on frames where the guest clears
@@ -1338,6 +1324,19 @@ pub const CLASSES: ClassExports = objc_classes! {
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
         crate::ios_surface_present::live_direct_before_change("present-no-drawable");
         return false;
+    };
+
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    let suppress_black_frame = {
+        let hold = opening_black_probe
+            && (fullscreen_layer == nil || fullscreen_layer == drawable)
+            && crate::ios_gameplay_swaps::has_frame_on_current_output()
+            && opening_drawable_is_black(env, this, renderbuffer);
+        if hold {
+            log_once!("[IOSDisplay] held the previous frame at the first chapter transition");
+            crate::frameworks::core_animation::defer_timer_after_game_present(env);
+        }
+        suppress_black_frame || hold
     };
 
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
@@ -1471,7 +1470,7 @@ pub const CLASSES: ClassExports = objc_classes! {
                 // presentation while game frames are arriving.
                 crate::frameworks::core_animation::defer_timer_after_game_present(env);
                 if let (Some(window), Some(source)) =
-                    (env.window.as_ref(), crate::ios_display::source_geometry())
+                    (env.window.as_ref(), crate::ios_display::render_source())
                 {
                     window.observe_ios_gameplay_swap(
                         _guest_frame,
@@ -1487,7 +1486,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         // The context's retained renderbuffer-to-CAEAGLLayer association above
         // establishes the source. The compositor records it only after a swap.
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
-        let gameplay_frame = if original_game && crate::ios_gameplay_swaps::enabled() {
+        let gameplay_frame = if original_game {
             _guest_frame
         } else {
             0
@@ -1735,6 +1734,68 @@ unsafe fn get_renderbuffer_size(gles: &mut dyn GLES, renderbuffer: GLuint) -> (G
         gles.BindRenderbufferOES(gles11::RENDERBUFFER_OES, old);
     }
     (width, height)
+}
+
+/// Only called in the bounded opening-transition windows. Read the resolved
+/// drawable color attachment, independently of the guest's current FBO.
+#[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+fn opening_drawable_is_black(env: &mut Environment, context: id, renderbuffer: GLuint) -> bool {
+    let host = env.objc.borrow::<EAGLContextHostObject>(context);
+    let Some(fbo) = host.drawable_fbo else { return false; };
+    let split = host.api == kEAGLRenderingAPIOpenGLES3 || host.msaa_samples > 1;
+    let Some(window) = env.window.as_mut() else { return false; };
+    let Some(mut gles) = super::sync_context(
+        &mut env.framework_state.opengles, &mut env.objc, window, env.current_thread,
+    ) else {
+        return false;
+    };
+
+    unsafe {
+        const READ_FRAMEBUFFER: GLenum = 0x8ca8;
+        const READ_FRAMEBUFFER_BINDING: GLenum = 0x8caa;
+        let (target, binding) = if split {
+            (READ_FRAMEBUFFER, READ_FRAMEBUFFER_BINDING)
+        } else {
+            (gles11::FRAMEBUFFER_OES, gles11::FRAMEBUFFER_BINDING_OES)
+        };
+        let old_fbo = get_int(gles.as_mut(), binding) as GLuint;
+        if old_fbo != fbo {
+            gles.BindFramebufferOES(target, fbo);
+        }
+        let mut attachment = 0;
+        let mut attachment_type = 0;
+        gles.GetFramebufferAttachmentParameterivOES(
+            target, gles11::COLOR_ATTACHMENT0_OES,
+            gles11::FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE_OES, &mut attachment_type,
+        );
+        if attachment_type as GLenum == gles11::RENDERBUFFER_OES {
+            gles.GetFramebufferAttachmentParameterivOES(
+                target, gles11::COLOR_ATTACHMENT0_OES,
+                gles11::FRAMEBUFFER_ATTACHMENT_OBJECT_NAME_OES, &mut attachment,
+            );
+        }
+        let black = attachment as GLuint == renderbuffer
+            && gles.CheckFramebufferStatusOES(target) == gles11::FRAMEBUFFER_COMPLETE_OES
+            && {
+                let (width, height) = get_renderbuffer_size(gles.as_mut(), renderbuffer);
+                width > 0 && height > 0 && (1..=3).all(|y| {
+                    (1..=3).all(|x| {
+                        // A failed read leaves the sentinel bright and fails
+                        // open. Short-circuit on the first nonblack sample.
+                        let mut rgba = [255u8; 4];
+                        gles.ReadPixels(
+                            width / 4 * x, height / 4 * y, 1, 1,
+                            gles11::RGBA, gles11::UNSIGNED_BYTE, rgba.as_mut_ptr().cast(),
+                        );
+                        rgba[..3].iter().all(|&channel| channel <= 2)
+                    })
+                })
+            };
+        if old_fbo != fbo {
+            gles.BindFramebufferOES(target, old_fbo);
+        }
+        black
+    }
 }
 
 /// Debug helper: write an RGBA8 buffer out as a binary PPM (P6), flipping the

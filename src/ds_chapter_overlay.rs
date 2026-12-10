@@ -25,15 +25,47 @@ pub(crate) struct State {
     serial: u32,
     last: Option<(u8, u32, bool)>,
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
-    opening_transition: Option<(std::time::Instant, u64)>,
+    opening_transition: Option<OpeningTransition>,
 }
 
 #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
-pub(crate) fn opening_transition_active(env: &Environment) -> bool {
-    env.framework_state.opengles.ds_chapter.opening_transition.is_some_and(|(since, frame)| {
-        crate::window::DS_FRAME_COUNTER.load(Ordering::Relaxed).saturating_sub(frame) < 30
-            && since.elapsed() < std::time::Duration::from_secs(1)
-    })
+#[derive(Clone, Copy)]
+struct OpeningTransition {
+    started: std::time::Instant,
+    probe_started: std::time::Instant,
+    hud: u32,
+    saw_cutscene: bool,
+    checked_handoff: bool,
+}
+
+#[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+pub(crate) fn opening_transition_active(env: &mut Environment) -> bool {
+    use std::time::{Duration, Instant};
+    let Some(mut opening) = env.framework_state.opengles.ds_chapter.opening_transition else {
+        return false;
+    };
+    let now = Instant::now();
+    if now.duration_since(opening.started) >= Duration::from_secs(120) {
+        env.framework_state.opengles.ds_chapter.opening_transition = None;
+        return false;
+    }
+    if !opening.checked_handoff {
+        // r0 at the verified chapter-title call is the same HUD returned by
+        // GetHUD. Track its existing modal and input flags without calling
+        // the guest, changing any state, or probing pixels during the CG.
+        let hud = opening.hud;
+        if let (Some(mode), Some(input)) = (word(env, hud + 0x234), word(env, hud + 0x240)) {
+            if mode != 0 || input != 0 {
+                opening.saw_cutscene = true;
+            } else if opening.saw_cutscene {
+                opening.checked_handoff = true;
+                opening.probe_started = now;
+                log!("[IOSDisplay] chapter 1 HUD returned to gameplay; probing the handoff");
+            }
+        }
+    }
+    env.framework_state.opengles.ds_chapter.opening_transition = Some(opening);
+    now.duration_since(opening.probe_started) < Duration::from_millis(1250)
 }
 
 #[cfg(feature = "cpu-aot-strict")]
@@ -222,13 +254,21 @@ pub(crate) fn handle_breakpoint(env: &mut Environment) -> bool {
     if let Some(chapter) = chapter {
         crate::ios_gameplay_swaps::chapter(chapter);
     }
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    let hud = env.cpu.regs()[0];
     let state = &mut env.framework_state.opengles.ds_chapter;
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
-    if chapter == Some(1) && crate::ios_display::active() {
-        state.opening_transition = Some((
-            std::time::Instant::now(),
-            crate::window::DS_FRAME_COUNTER.load(Ordering::Relaxed),
-        ));
+    if chapter == Some(1) && crate::ios_display::active() && (0x1000..=u32::MAX - 0x240).contains(&hud) {
+        let now = std::time::Instant::now();
+        state.opening_transition = Some(OpeningTransition {
+            started: now,
+            probe_started: now,
+            hud,
+            saw_cutscene: false,
+            checked_handoff: false,
+        });
+    } else {
+        state.opening_transition = None;
     }
     state.chapter = chapter;
     state.pending = true;

@@ -39,6 +39,8 @@ pub struct State {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     pub(crate) ds_chapter: crate::ds_chapter_overlay::State,
     pub(crate) ds_game_clock: crate::ds_game_clock::State,
+    #[cfg(target_os = "ios")]
+    pub(crate) ds_loading_mask: crate::ds_loading_mask::State,
     #[cfg(any(test, all(target_os = "ios", target_abi = "sim", not(feature = "cpu-aot-strict"))))]
     pub(crate) ds_splash_trace: crate::ds_splash_trace::State,
     #[cfg(target_os = "ios")]

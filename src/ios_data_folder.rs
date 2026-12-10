@@ -31,11 +31,15 @@ pub(crate) struct HostPreferences {
     pub advanced_lighting: u32,
     pub hd_language: u32,
     pub show_fps: u32,
+    pub resolution_mode: u32,
+    pub render_scale: u32,
+    pub msaa_samples: u32,
+    pub anisotropy: u32,
 }
 
 impl Default for HostPreferences {
     fn default() -> Self {
-        Self { fps: 0, tier: 0, text_layers: 7, advanced_lighting: 1, hd_language: 0, show_fps: 0 }
+        Self { fps: 0, tier: 0, text_layers: 7, advanced_lighting: 1, hd_language: 0, show_fps: 0, resolution_mode: 0, render_scale: 2, msaa_samples: 1, anisotropy: 1 }
     }
 }
 
@@ -48,6 +52,10 @@ impl HostPreferences {
             "advanced_lighting": self.advanced_lighting != 0,
             "hd_language": self.hd_language,
             "show_fps": self.show_fps != 0,
+            "resolution_mode": self.resolution_mode,
+            "render_scale": self.render_scale,
+            "msaa_samples": self.msaa_samples,
+            "anisotropy": self.anisotropy,
         })
     }
 
@@ -70,7 +78,20 @@ impl HostPreferences {
             Some(value) => u32::from(value.as_bool().ok_or("Invalid FPS display preference")?),
             None => 0,
         };
-        Ok(Self { fps, tier, text_layers, advanced_lighting, hd_language, show_fps })
+        let read_display_preference = |name: &str, default, allowed: &[u32]| {
+            match data.get(name) {
+                Some(value) => value.as_u64().and_then(|value| u32::try_from(value).ok())
+                    .filter(|value| allowed.contains(value))
+                    .ok_or_else(|| format!("Invalid launcher preference {name}")),
+                None => Ok(default),
+            }
+        };
+        let resolution_mode = read_display_preference("resolution_mode", 0, &[0, 1, 2])?;
+        let render_scale = read_display_preference("render_scale", 2, &[1, 2, 3, 4])?;
+        let msaa_samples = read_display_preference("msaa_samples", 1, &[1, 2, 4])?;
+        Ok(Self { fps, tier, text_layers, advanced_lighting, hd_language, show_fps,
+            resolution_mode, render_scale, msaa_samples,
+            anisotropy: read_display_preference("anisotropy", 1, &[1, 2, 4, 8, 16])? })
     }
 }
 

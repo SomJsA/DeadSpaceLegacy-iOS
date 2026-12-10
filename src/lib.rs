@@ -32,6 +32,8 @@ mod bundle;
 mod cpu;
 mod debug;
 mod ds_aspect_policy;
+#[cfg(target_os = "ios")]
+mod ds_loading_mask;
 mod ds_camera_projection;
 mod ios_display_policy;
 mod ds_savestate;

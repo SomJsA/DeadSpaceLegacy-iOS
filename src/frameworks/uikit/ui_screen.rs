@@ -17,7 +17,7 @@ pub struct State {
 fn screen_size_for_current_orientation(env: &mut crate::Environment) -> (u32, u32) {
     let family_size = env.window().device_family().portrait_size();
     #[cfg(target_os = "ios")]
-    let (portrait_width, portrait_height) = crate::ios_display::source_geometry()
+    let (portrait_width, portrait_height) = crate::ios_display::render_source()
         .map_or(family_size, |geometry| geometry.portrait_points());
     #[cfg(not(target_os = "ios"))]
     let (portrait_width, portrait_height) = family_size;

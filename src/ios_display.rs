@@ -17,8 +17,8 @@
 //! where that frame is presented. Cold start, exit and Play again create a new
 //! source lock from the then-current active screen.
 //!
-//! Normal game presentation keeps CPU readback disabled. This module never
-//! requests a readback.
+//! This module never requests a readback. The renderer's chapter-one probe
+//! is separate from display geometry and direct presentation.
 
 use crate::ios_display_policy::{diff, DisplayGeometry, SafeInsets};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -53,6 +53,8 @@ extern "C" {
         out: *mut RawSnapshot,
     ) -> i32;
     fn touchhle_ios_display_generation() -> u32;
+    fn touchhle_ios_resolution_mode() -> u32;
+    fn touchhle_ios_render_scale() -> u32;
     fn touchhle_ios_display_activate_scene();
     pub(crate) fn touchhle_ios_landing_request_phone_landscape(window: *mut sdl2_sys::SDL_Window);
 }
@@ -62,7 +64,9 @@ static PHONE_LANDSCAPE: AtomicBool = AtomicBool::new(false);
 static LAST_PHONE_LANDSCAPE_REQUEST: Mutex<Option<Instant>> = Mutex::new(None);
 /// Locked Play source. Never touched by `refresh`.
 static SOURCE: Mutex<Option<DisplayGeometry>> = Mutex::new(None);
-/// Live current output. Updated by `refresh` only.
+/// Locked guest canvas and drawable extent selected at Play.
+static RENDER_SOURCE: Mutex<Option<DisplayGeometry>> = Mutex::new(None);
+/// Live current output. Updated by refresh only.
 static DESTINATION: Mutex<Option<DisplayGeometry>> = Mutex::new(None);
 static SOURCE_CAMERA_ASPECT_BITS: AtomicU32 = AtomicU32::new(0);
 
@@ -121,14 +125,6 @@ pub(crate) fn capture_active_source() -> Option<DisplayGeometry> {
     }
 }
 
-fn install_source_atomics(geometry: &DisplayGeometry) {
-    let aspect = geometry.camera_aspect().unwrap_or(0.0);
-    SOURCE_CAMERA_ASPECT_BITS.store(aspect.to_bits(), Ordering::Relaxed);
-
-
-    install_destination_atomics(geometry);
-}
-
 fn install_destination_atomics(geometry: &DisplayGeometry) {
     DESTINATION_WIDTH.store(geometry.drawable_pixels.0, Ordering::Relaxed);
     DESTINATION_HEIGHT.store(geometry.drawable_pixels.1, Ordering::Relaxed);
@@ -159,10 +155,22 @@ pub(crate) fn configure(args: &mut Vec<String>, geometry: Option<DisplayGeometry
     // SDL opens an output window on the scene that is active now. The
     // captured Play geometry remains the guest source if the panel changed.
     unsafe { touchhle_ios_display_activate_scene() };
-    let points = geometry.portrait_points();
-    let scale = parse_scale(&geometry);
+    use crate::ios_display_policy::ResolutionMode;
+    let mode = unsafe {
+        ResolutionMode::from_preferences(touchhle_ios_resolution_mode(), touchhle_ios_render_scale())
+    };
+    let render = mode.render_geometry(geometry);
+    *RENDER_SOURCE.lock().unwrap() = Some(render);
+    let points = render.portrait_points();
+    let scale = match mode {
+        ResolutionMode::Smart => parse_scale(&geometry),
+        ResolutionMode::Original => 1,
+        ResolutionMode::Custom(scale) => scale,
+    };
+    let aspect = render.camera_aspect().unwrap_or(0.0);
+    SOURCE_CAMERA_ASPECT_BITS.store(aspect.to_bits(), Ordering::Relaxed);
+    install_destination_atomics(&geometry);
     ACTIVE.store(true, Ordering::Relaxed);
-    install_source_atomics(&geometry);
     SURFACE_GENERATION.store(1, Ordering::Relaxed);
     if let Ok(mut source) = SOURCE.lock() {
         *source = Some(geometry);
@@ -174,18 +182,20 @@ pub(crate) fn configure(args: &mut Vec<String>, geometry: Option<DisplayGeometry
         args.push(format!("--screen-size={}x{}", points.0, points.1));
     }
     // Must come after the performance pipeline's diagnostic `--scale-hack=3`
-    // so the physical panel scale wins for the normal R7 candidate.
+    // so the chosen resolution mode wins for the normal launch.
     args.push(format!("--scale-hack={scale}"));
     eprintln!(
-        "[IOSDisplay] source-locked {} guest_points={}x{} scale_hack={} camera={:.5} class={} cpu_readback=disabled",
+        "[IOSDisplay] source-locked {} guest_points={}x{} scale_hack={} camera={:.5} class={}",
         geometry.summary(),
         points.0,
         points.1,
         scale,
-        geometry.camera_aspect().unwrap_or(0.0),
-        geometry.camera_class(),
+        aspect,
+        render.camera_class(),
     );
-    log_composition(&geometry, &geometry);
+    eprintln!("[IOSDisplay] launcher resolution mode={mode:?} render={}x{}",
+        render.drawable_pixels.0, render.drawable_pixels.1);
+    log_composition(&render, &geometry);
     true
 }
 
@@ -232,6 +242,11 @@ pub fn source_geometry() -> Option<DisplayGeometry> {
     SOURCE.lock().ok().and_then(|source| *source)
 }
 
+/// Guest-only extent, which can differ from the physical Play snapshot.
+pub(crate) fn render_source() -> Option<DisplayGeometry> {
+    RENDER_SOURCE.lock().ok().and_then(|source| *source)
+}
+
 /// The live current output used only for presentation and touch composition.
 pub fn destination_geometry() -> Option<DisplayGeometry> {
     DESTINATION.lock().ok().and_then(|destination| *destination)
@@ -263,7 +278,7 @@ pub fn fullscreen_renderbuffer_pixels(layer_points: (u32, u32)) -> Option<(u32, 
     if !active() {
         return None;
     }
-    let source = source_geometry()?;
+    let source = render_source()?;
     let destination = destination_geometry();
     source.locked_fullscreen_renderbuffer_pixels(layer_points, destination.as_ref())
 }
@@ -272,7 +287,7 @@ pub fn fullscreen_renderbuffer_pixels(layer_points: (u32, u32)) -> Option<(u32, 
 /// and therefore needs the aspect-fit host presenter instead of the 1:1 direct
 /// publication path.
 pub fn destination_requires_composition() -> bool {
-    match (source_geometry(), destination_geometry()) {
+    match (render_source(), destination_geometry()) {
         (Some(source), Some(destination)) => {
             !source.destination_aspect_matches_source(&destination)
                 || !source.destination_matches_source(&destination)
@@ -289,7 +304,7 @@ pub fn presentation_matches(dimensions: (u32, u32)) -> bool {
     if !active() {
         return true;
     }
-    match (source_geometry(), destination_geometry()) {
+    match (render_source(), destination_geometry()) {
         (Some(source), Some(destination)) => {
             destination.presentation_matches(dimensions)
                 && source.destination_matches_source(&destination)
@@ -425,7 +440,7 @@ pub fn refresh(window: *mut sdl2_sys::SDL_Window) {
         },
         |previous| diff(&previous, &current),
     );
-    if let Some(source) = source_geometry() {
+    if let Some(source) = render_source() {
         log_composition(&source, &current);
     }
     eprintln!(

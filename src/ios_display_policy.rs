@@ -96,6 +96,49 @@ fn valid_extent(value: f32) -> Option<u32> {
     }
 }
 
+/// User-selected guest canvas. UIKit output always keeps the active panel size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResolutionMode {
+    Smart,
+    Original,
+    Custom(u32),
+}
+
+impl ResolutionMode {
+    pub(crate) fn from_preferences(mode: u32, scale: u32) -> Self {
+        match mode {
+            1 => Self::Original,
+            2 => Self::Custom(scale.clamp(1, 4)),
+            _ => Self::Smart,
+        }
+    }
+
+    pub(crate) fn render_geometry(self, screen: DisplayGeometry) -> DisplayGeometry {
+        let mut render = screen;
+        let (short, long) = match self {
+            Self::Smart => return screen,
+            Self::Original => (320, 480),
+            Self::Custom(scale) => {
+                let (short, long) = screen.portrait_points();
+                (short.saturating_mul(scale), long.saturating_mul(scale))
+            }
+        };
+        if self == Self::Original {
+            render.window_points = if screen.window_points.0 <= screen.window_points.1 {
+                (320, 480)
+            } else {
+                (480, 320)
+            };
+        }
+        render.drawable_pixels = if screen.drawable_pixels.0 <= screen.drawable_pixels.1 {
+            (short, long)
+        } else {
+            (long, short)
+        };
+        render
+    }
+}
+
 impl DisplayGeometry {
     /// Validate a raw snapshot. Returns `None` when even the drawable extent is
     /// unusable; the caller must then keep the previous/legacy path.
@@ -498,6 +541,36 @@ mod tests {
             safe,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn se3_smart_original_and_custom_have_distinct_guest_canvases() {
+        let screen = geometry((750, 1334), (1334, 750), (667, 375), SafeInsets::default());
+        assert_eq!(ResolutionMode::from_preferences(99, 0), ResolutionMode::Smart);
+        assert_eq!(ResolutionMode::Smart.render_geometry(screen), screen);
+        let original = ResolutionMode::Original.render_geometry(screen);
+        assert_eq!(original.portrait_points(), (320, 480));
+        assert_eq!(original.drawable_pixels, (480, 320));
+        assert_eq!(original.camera_aspect(), Some(1.5));
+        assert_eq!(DisplayGeometry::fit_rect(original.camera_aspect().unwrap(), screen.drawable_pixels), Some((104, 0, 1125, 750)));
+        let custom = ResolutionMode::from_preferences(2, 3).render_geometry(screen);
+        assert_eq!(custom.portrait_points(), (375, 667));
+        assert_eq!(custom.drawable_pixels, (2001, 1125));
+        assert_eq!(custom.camera_aspect(), screen.camera_aspect());
+        assert!(!custom.destination_matches_source(&screen));
+    }
+
+    #[test]
+    fn selected_resolution_keeps_play_axes_when_duo_changes_output() {
+        let outer = geometry((1398, 2034), (1398, 2034), (466, 678), SafeInsets::default());
+        let inner = geometry((2007, 2853), (2853, 2007), (951, 669), SafeInsets::default());
+        let custom = ResolutionMode::Custom(2).render_geometry(outer);
+        assert_eq!(custom.locked_fullscreen_renderbuffer_pixels((951, 669), Some(&inner)),
+            Some((932, 1356)));
+        let original = ResolutionMode::Original.render_geometry(inner);
+        assert_eq!(original.locked_fullscreen_renderbuffer_pixels((466, 678), Some(&outer)),
+            Some((480, 320)));
+        assert_eq!(original.locked_fullscreen_renderbuffer_pixels((320, 240), Some(&outer)), None);
     }
 
     #[test]
