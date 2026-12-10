@@ -1,13 +1,14 @@
 # Dead Space Mobile Compatibility Edition — iOS (AOT)
 
-死亡空间移动版 · 原版跨平台兼容版。iOS／iPadOS 0.85.1-R4 公开测试版将原版 1.3.34 的 ARMv7／Thumb 游戏代码静态转译到 ARM64。启动器可显示实际帧率，编辑剧情存档，并导出存档和设置。本次更新初步兼容 LiveContainer。
+死亡空间移动版 · 原版跨平台兼容版。iOS／iPadOS 0.89-F3-R7-60FPS 公开测试版提前合并 R7 的「万能分辨率」，并实验性支持 iPhone Duo 内外屏和翻盖切换。原版 1.3.34 使用静态 ARM64 转译，无需 JIT。
 
-- [0.85.1-R4 公开测试版 · DATA IPA](https://github.com/SomJsA/DeadSpaceLegacy-iOS/releases/tag/ios-v0.85.1-R4)
+- [0.89-F3-R7-60FPS 公开测试版 · DATA IPA](https://github.com/SomJsA/DeadSpaceLegacy-iOS/releases/tag/ios-v0.89-F3-R7-60FPS)
+- [0.85.1-R4 历史测试版 / 0.85.1-R4 archive](https://github.com/SomJsA/DeadSpaceLegacy-iOS/releases/tag/ios-v0.85.1-R4)
 - [提报问题 / Report an issue](https://github.com/SomJsA/DeadSpaceMobile-Community/issues/new/choose)
 - [AOT 构建工具 / AOT build tools](tools/ios-ci/guest_aot/README.md)
 - [0.4.2 历史实验版本 / 0.4.2 archive](https://github.com/SomJsA/DeadSpaceLegacy-iOS/releases/tag/ios-v0.4.2-experimental)
 
-The iOS/iPadOS 0.85.1-R4 public test uses static ARM64 translation for the original 1.3.34 game. The unsigned DATA package includes the game. This update adds preliminary LiveContainer compatibility. See the release notes for sideloading, save backup, and crash reports.
+The iOS/iPadOS 0.89-F3-R7-60FPS public test brings forward R7's adaptive resolution and experimental iPhone Duo support for the inner and outer displays and transitions between them. The unsigned DATA IPA includes the original 1.3.34 game. See the release notes for known issues, sideloading, and save backups.
 
 感谢为 iOS 开发捐赠 Mac 和 iPhone SE（第 3 代）的玩家。 Thank you to the donors who made iOS development and device testing possible.
 
@@ -66,9 +67,8 @@ It carries **Dead Space 1.3.34 compatibility work** on top of that base.
 - Both upstreams are **MPL-2.0**; see `LICENSE` and `NOTICE`.
 - A complete list of changes is in `CHANGES.md`.
 
-**No game data is included.** You need your own legally obtained copy of the
-application; this repository contains only emulator source code, patches and
-documentation.
+The Git source tree contains the emulator source code, patches and documentation.
+The DATA IPA is available separately from the releases linked above.
 
 ### Building
 

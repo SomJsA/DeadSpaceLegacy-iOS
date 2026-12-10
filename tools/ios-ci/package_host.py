@@ -10,8 +10,8 @@ import stat
 import struct
 import zipfile
 
-VERSION='0.85.1'
-BUILD='86'
+VERSION='0.89'
+BUILD='89'
 BUNDLE_ID='dev.somjs.deadspacelegacy.nojithost'
 DEVICE_FAMILIES = {'ipad': (2,), 'universal': (1, 2)}
 SETTINGS_PLIST = 'Settings.bundle/Root.plist'
@@ -122,7 +122,7 @@ def bundle_metadata(simulator=False, device_family='ipad'):
         ],
     }
     if 1 in device_ids:
-        info['UISupportedInterfaceOrientations'] = [portrait, *landscapes]
+        info['UISupportedInterfaceOrientations'] = [portrait, *landscapes] if simulator else landscapes
     model = 'Universal' if 1 in device_ids else 'iPad'
     ipa_name = None if simulator else f'DS-NoJIT-{model}-Host-{VERSION}-unsigned.ipa'
     return info, ipa_name

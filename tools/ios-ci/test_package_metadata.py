@@ -20,12 +20,11 @@ class PackageMetadataTest(unittest.TestCase):
         self.assertNotIn('UISupportedInterfaceOrientations', info)
         self.assertEqual(file_name, f'DS-NoJIT-iPad-Host-{VERSION}-unsigned.ipa')
 
-    def test_universal_metadata_preserves_ipad_orientations(self):
+    def test_universal_device_metadata_locks_iphone_to_landscape(self):
         info, file_name = bundle_metadata(device_family='universal')
         info = plistlib.loads(plistlib.dumps(info))
         self.assertEqual(info['UIDeviceFamily'], [1, 2])
         self.assertEqual(info['UISupportedInterfaceOrientations'], [
-            'UIInterfaceOrientationPortrait',
             'UIInterfaceOrientationLandscapeLeft',
             'UIInterfaceOrientationLandscapeRight',
         ])
@@ -39,6 +38,11 @@ class PackageMetadataTest(unittest.TestCase):
         info, file_name = bundle_metadata(simulator=True, device_family='universal')
         self.assertEqual(info['CFBundleSupportedPlatforms'], ['iPhoneSimulator'])
         self.assertEqual(info['UIDeviceFamily'], [1, 2])
+        self.assertEqual(info['UISupportedInterfaceOrientations'], [
+            'UIInterfaceOrientationPortrait',
+            'UIInterfaceOrientationLandscapeLeft',
+            'UIInterfaceOrientationLandscapeRight',
+        ])
         self.assertIsNone(file_name)
 
     def test_device_and_simulator_declare_the_linked_single_window_scene(self):
