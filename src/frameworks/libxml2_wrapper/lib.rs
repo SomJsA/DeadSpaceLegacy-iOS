@@ -275,9 +275,8 @@ extern "C" {
     pub fn xmlCheckVersion(version: c_int);
 
     // ------------------------ Memory ------------------------------------
-    pub fn xmlFree(ptr: *mut c_void);
+    // The C shim calls libxml2's allocator pointer using the real header.
     pub fn hxml_free(ptr: *mut c_void);
-    pub fn xmlMalloc(size: usize) -> *mut c_void;
     pub fn xmlMemoryDump() -> c_int;
     /// `xmlInitMemory(void)` — initialises libxml2's allocator override
     /// table. Deprecated upstream (the runtime now initialises lazily),

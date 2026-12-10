@@ -295,7 +295,7 @@ fn take_xml_chars(env: &mut Environment, host: *mut xml::xmlChar) -> u32 {
         return 0;
     }
     let bytes = unsafe { xml::read_xml_str(host) };
-    unsafe { xml::xmlFree(host as *mut c_void) };
+    unsafe { xml::hxml_free(host as *mut c_void) };
     write_to_guest(env, &bytes)
 }
 
@@ -1820,7 +1820,7 @@ fn xmlSaveFile(env: &mut Environment, filename: u32, doc: u32) -> i32 {
         return -1;
     }
     let bytes = unsafe { xml::read_xml_str(buf) };
-    unsafe { xml::xmlFree(buf as *mut c_void) };
+    unsafe { xml::hxml_free(buf as *mut c_void) };
     write_doc_dump_to_guest_file(env, &path, &bytes)
 }
 
@@ -1836,7 +1836,7 @@ fn xmlSaveFormatFile(env: &mut Environment, filename: u32, doc: u32, format: i32
         return -1;
     }
     let bytes = unsafe { xml::read_xml_str(buf) };
-    unsafe { xml::xmlFree(buf as *mut c_void) };
+    unsafe { xml::hxml_free(buf as *mut c_void) };
     write_doc_dump_to_guest_file(env, &path, &bytes)
 }
 
@@ -1858,7 +1858,7 @@ fn xmlSaveFileEnc(env: &mut Environment, filename: u32, doc: u32, encoding: u32)
         return -1;
     }
     let bytes = unsafe { xml::read_xml_str(buf) };
-    unsafe { xml::xmlFree(buf as *mut c_void) };
+    unsafe { xml::hxml_free(buf as *mut c_void) };
     write_doc_dump_to_guest_file(env, &path, &bytes)
 }
 
@@ -1887,7 +1887,7 @@ fn xmlSaveFormatFileEnc(
         return -1;
     }
     let bytes = unsafe { xml::read_xml_str(buf) };
-    unsafe { xml::xmlFree(buf as *mut c_void) };
+    unsafe { xml::hxml_free(buf as *mut c_void) };
     write_doc_dump_to_guest_file(env, &path, &bytes)
 }
 
@@ -1913,7 +1913,7 @@ fn write_buffer_to_guest(
         env.mem.write(pp, gp);
     }
     if !buf.is_null() {
-        unsafe { xml::xmlFree(buf as *mut c_void) };
+        unsafe { xml::hxml_free(buf as *mut c_void) };
     }
 }
 
@@ -2323,7 +2323,7 @@ fn htmlSaveFile(env: &mut Environment, filename: u32, doc: u32) -> i32 {
         return -1;
     }
     let bytes = unsafe { xml::read_xml_str(buf) };
-    unsafe { xml::xmlFree(buf as *mut c_void) };
+    unsafe { xml::hxml_free(buf as *mut c_void) };
     write_doc_dump_to_guest_file(env, &path, &bytes)
 }
 
