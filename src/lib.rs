@@ -434,6 +434,8 @@ pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
     if app_id == "com.ea.deadspace.bv" && bundle.bundle_version() == "1.3.34" {
         for (name, value) in [
             ("TOUCHHLE_DS_ES2_FOG_FIX", "1"),
+            // The verified opening recovery ramp is separate from the zero-range shader guard.
+            ("TOUCHHLE_DS_ES2_OPENING_FOG_FIX", "1"),
             ("TOUCHHLE_DS_PVRTC_AMBIENT_DIM", "0"),
         ] {
             if std::env::var_os(name).is_none() {
@@ -717,6 +719,7 @@ pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
         "TOUCHHLE_DS_NATIVE_EFFECTS",
         "TOUCHHLE_DS_ES2_PROJ_FIX",
         "TOUCHHLE_DS_ES2_FOG_FIX",
+        "TOUCHHLE_DS_ES2_OPENING_FOG_FIX",
         "TOUCHHLE_DS_ES2_STATION_PROBE",
         "TOUCHHLE_DS_NATIVE_DEPTH24",
         "TOUCHHLE_DS_DEPTH_LEQUAL_HASH",
