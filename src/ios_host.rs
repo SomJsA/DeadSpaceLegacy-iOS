@@ -108,6 +108,14 @@ unsafe extern "C" fn run_core(_: i32, _: *mut *mut c_char) -> i32 {
         let Some(game) = touchHLE::show_ios_launcher(&docs)? else {
             return Ok(());
         };
+        // The Duo launcher may have moved to another panel while the Play was
+        // pending. Let the main run loop deliver the screen/scene
+        // notifications before the guest creates its SDL window, otherwise
+        // the window and EAGL storage lock the pre-fold mixed size
+        // (1407x2007 instead of the inner 2853x2007).
+        for _ in 0..20 {
+            touchHLE::pump_runloop(0.05);
+        }
         std::env::set_var("TOUCHHLE_USER_DATA_DIR", &game.data_root);
         eprintln!("[IOSHost] attempting original guest {}", game.resource.ipa.display());
         let mut args = vec![

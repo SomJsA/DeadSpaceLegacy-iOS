@@ -31,8 +31,11 @@ extern "C" {
     fn touchhle_ios_landing_sync_window(
         window: *mut sdl2_sys::SDL_Window,
         phase: *const c_char,
+        expected_width: f64,
+        expected_height: f64,
     ) -> bool;
     fn touchhle_ios_landing_diagnose(window: *mut sdl2_sys::SDL_Window, phase: *const c_char);
+    fn touchhle_ios_pump_runloop(seconds: f64);
     fn touchhle_ios_landing_tier() -> i32;
     fn touchhle_ios_landing_take_settings() -> bool;
     fn touchhle_ios_landing_sources(included: bool, local: bool);
@@ -67,14 +70,29 @@ fn localized<'a>(english: &'a str, chinese: &'a str) -> &'a str {
 /// connect/activate a different scene when the launcher is opened directly on
 /// the inner panel or when the user folds after the launcher appears.
 pub(crate) fn sync_launcher_window(window: &sdl2::video::Window) -> bool {
-    unsafe { touchhle_ios_landing_sync_window(window.raw(), c"launcher".as_ptr()) }
+    unsafe { touchhle_ios_landing_sync_window(window.raw(), c"launcher".as_ptr(), 0.0, 0.0) }
+}
+
+pub fn pump_runloop(seconds: f64) {
+    unsafe { touchhle_ios_pump_runloop(seconds) };
 }
 
 /// The guest window is created after Play; align it once before its EAGL view
 /// exists. After the guest starts, fold handling belongs to the Play-locked
 /// source/destination path and this function is not called again.
-pub(crate) fn sync_guest_window(window: &sdl2::video::Window) {
-    unsafe { touchhle_ios_landing_sync_window(window.raw(), c"guest-initial".as_ptr()) };
+///
+/// A Duo scene can be left on the previous panel while the system's active
+/// display has already moved. The launcher's scene bounds are therefore only a
+/// fallback: when the host has a live `[IOSDisplay]` destination, its real
+/// window points are authoritative so Play locks the source to the panel that
+/// is actually visible now.
+pub(crate) fn sync_guest_window(window: &sdl2::video::Window, expected_points: Option<(u32, u32)>) {
+    let (width, height) = expected_points.map_or((0.0, 0.0), |(width, height)| {
+        (f64::from(width), f64::from(height))
+    });
+    unsafe {
+        touchhle_ios_landing_sync_window(window.raw(), c"guest-initial".as_ptr(), width, height)
+    };
 }
 
 fn diagnose_launcher(window: &sdl2::video::Window, phase: &std::ffi::CStr) {

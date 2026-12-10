@@ -115,6 +115,8 @@ pub use ios_text::preferred_languages_argument as ios_preferred_text_languages_a
 #[cfg(target_os = "ios")]
 pub use ios_landing::show as show_ios_launcher;
 #[cfg(target_os = "ios")]
+pub use ios_landing::pump_runloop;
+#[cfg(target_os = "ios")]
 pub use ios_settings::current_ios_fps_limit_argument;
 
 #[cfg(all(feature = "ios-perf-capture", feature = "cpu-interpreter"))]

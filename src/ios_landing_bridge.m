@@ -14,6 +14,16 @@
 #include <mach/mach.h>
 #include <stddef.h>
 
+// Let the main run loop deliver pending UIKit screen/scene notifications
+// before the Play source is locked. The Play wait samples the display policy,
+// whose destination is updated from those notifications on the main thread;
+// a blocking wait without pumping would never observe the panel that the Duo
+// fold just made active.
+void touchhle_ios_pump_runloop(double seconds) {
+    if (seconds <= 0.0) return;
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, seconds, false);
+}
+
 uintptr_t touchhle_ios_eagl_sharegroup(void) {
     return (uintptr_t)(__bridge void *)[EAGLContext currentContext].sharegroup;
 }
@@ -416,16 +426,29 @@ static TouchHLEHostOverlay *host_overlay(UIWindow *window) {
 }
 
 static void attach_overlay(TouchHLEHostOverlay *overlay, UIView *drawable) {
-    if (!overlay || !drawable || overlay.superview == drawable) return;
-    [overlay removeFromSuperview];
-    [drawable addSubview:overlay];
-    UILayoutGuide *safe = drawable.safeAreaLayoutGuide;
-    [NSLayoutConstraint activateConstraints:@[
-        [overlay.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
-        [overlay.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
-        [overlay.topAnchor constraintEqualToAnchor:safe.topAnchor],
-        [overlay.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],
-    ]];
+    if (!overlay || !drawable) return;
+    if (overlay.superview != drawable) {
+        [overlay removeFromSuperview];
+        [drawable addSubview:overlay];
+    }
+    // The overlay starts at a zero frame and its external Auto Layout
+    // constraints do not resolve when the launcher window already matches the
+    // active scene size (Duo cover portrait). Drop those outer constraints and
+    // set the safe-area frame directly so the native Play hit target exists.
+    for (NSLayoutConstraint *constraint in drawable.constraints) {
+        if (constraint.firstItem == overlay || constraint.secondItem == overlay) {
+            constraint.active = NO;
+        }
+    }
+    overlay.translatesAutoresizingMaskIntoConstraints = YES;
+    UIEdgeInsets insets = drawable.safeAreaInsets;
+    CGRect frame = UIEdgeInsetsInsetRect(drawable.bounds, insets);
+    if (frame.size.width <= 0.0 || frame.size.height <= 0.0) {
+        frame = drawable.bounds;
+    }
+    overlay.frame = frame;
+    [overlay setNeedsLayout];
+    [overlay layoutIfNeeded];
 }
 
 static TouchHLESettingsButton *settings_button(TouchHLEHostOverlay *overlay) {
@@ -526,7 +549,8 @@ static void landing_log_window(const char *phase, UIWindow *window, UIWindowScen
     }
 }
 
-bool touchhle_ios_landing_sync_window(SDL_Window *sdlWindow, const char *phase) {
+bool touchhle_ios_landing_sync_window(SDL_Window *sdlWindow, const char *phase,
+                                      double expected_width, double expected_height) {
     @autoreleasepool {
         UIWindow *window = touchhle_ios_window(sdlWindow);
         if (!window) {
@@ -549,12 +573,32 @@ bool touchhle_ios_landing_sync_window(SDL_Window *sdlWindow, const char *phase) 
             changed = YES;
         }
         CGRect bounds = active.coordinateSpace.bounds;
+        if (expected_width > 1.0 && expected_height > 1.0) {
+            // The live [IOSDisplay] destination is authoritative for the Play
+            // source. A Duo scene can still point at the previous panel after
+            // the hinge moved, so its coordinate space is not the answer here.
+            fprintf(stderr,
+                    "[IOSHost] launcher-sync phase=%s pin expected=%.0fx%.0f sceneBounds=%.0fx%.0f\n",
+                    phase, expected_width, expected_height,
+                    active.coordinateSpace.bounds.size.width,
+                    active.coordinateSpace.bounds.size.height);
+            bounds = CGRectMake(0.0, 0.0, expected_width, expected_height);
+        }
         if (!CGRectEqualToRect(window.frame, bounds)) {
             window.frame = bounds;
             changed = YES;
         }
         if (!changed) {
-            return false;
+            // A Duo cover-portrait launcher window can already match its scene
+            // size at creation, so `changed` stays false. The native overlay
+            // would then never get its first layout (overlayFrame and
+            // playFrame stay 0x0) and real taps fall through to the GL view.
+            TouchHLEHostOverlay *pending = host_overlay(window);
+            if (!pending || pending.frame.size.width <= 1.0 || pending.frame.size.height <= 1.0) {
+                changed = YES;
+            } else {
+                return false;
+            }
         }
 
         [window makeKeyAndVisible];

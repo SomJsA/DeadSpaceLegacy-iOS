@@ -1425,7 +1425,19 @@ impl Window {
         }
 
         #[cfg(target_os = "ios")]
-        crate::ios_landing::sync_guest_window(&window);
+        {
+            // The UIKit scene can be stale when the Duo hinge moved before
+            // Play (the guest then locked 1407x2007 instead of the inner
+            // 2853x2007). The scene only follows the newly active panel after
+            // the main run loop delivers the screen/scene notifications, so
+            // pump it briefly before locking the source. After the pump the
+            // scene reports the active panel (inner 951x669, outer landscape
+            // 678x466, outer portrait 466x678).
+            for _ in 0..20 {
+                crate::ios_landing::pump_runloop(0.05);
+            }
+            crate::ios_landing::sync_guest_window(&window, None);
+        }
 
         if env::consts::OS == "android" {
             // Sanity check
