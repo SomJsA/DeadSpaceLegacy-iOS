@@ -27,12 +27,13 @@ extern "C" {
         path: *mut c_char,
         capacity: usize,
     ) -> bool;
-    fn touchhle_ios_landing_take_play(window: *mut sdl2_sys::SDL_Window) -> bool;
+    fn touchhle_ios_landing_take_play(
+        window: *mut sdl2_sys::SDL_Window,
+        display: *mut crate::ios_display::RawSnapshot,
+    ) -> bool;
     fn touchhle_ios_landing_sync_window(
         window: *mut sdl2_sys::SDL_Window,
         phase: *const c_char,
-        expected_width: f64,
-        expected_height: f64,
     ) -> bool;
     fn touchhle_ios_landing_diagnose(window: *mut sdl2_sys::SDL_Window, phase: *const c_char);
     fn touchhle_ios_pump_runloop(seconds: f64);
@@ -70,29 +71,16 @@ fn localized<'a>(english: &'a str, chinese: &'a str) -> &'a str {
 /// connect/activate a different scene when the launcher is opened directly on
 /// the inner panel or when the user folds after the launcher appears.
 pub(crate) fn sync_launcher_window(window: &sdl2::video::Window) -> bool {
-    unsafe { touchhle_ios_landing_sync_window(window.raw(), c"launcher".as_ptr(), 0.0, 0.0) }
+    unsafe { touchhle_ios_landing_sync_window(window.raw(), c"launcher".as_ptr()) }
 }
 
-pub fn pump_runloop(seconds: f64) {
+pub(crate) fn pump_runloop(seconds: f64) {
     unsafe { touchhle_ios_pump_runloop(seconds) };
 }
 
-/// The guest window is created after Play; align it once before its EAGL view
-/// exists. After the guest starts, fold handling belongs to the Play-locked
-/// source/destination path and this function is not called again.
-///
-/// A Duo scene can be left on the previous panel while the system's active
-/// display has already moved. The launcher's scene bounds are therefore only a
-/// fallback: when the host has a live `[IOSDisplay]` destination, its real
-/// window points are authoritative so Play locks the source to the panel that
-/// is actually visible now.
-pub(crate) fn sync_guest_window(window: &sdl2::video::Window, expected_points: Option<(u32, u32)>) {
-    let (width, height) = expected_points.map_or((0.0, 0.0), |(width, height)| {
-        (f64::from(width), f64::from(height))
-    });
-    unsafe {
-        touchhle_ios_landing_sync_window(window.raw(), c"guest-initial".as_ptr(), width, height)
-    };
+/// Align the guest output window before creating its EAGL view.
+pub(crate) fn sync_guest_window(window: &sdl2::video::Window) {
+    unsafe { touchhle_ios_landing_sync_window(window.raw(), c"guest-initial".as_ptr()) };
 }
 
 fn diagnose_launcher(window: &sdl2::video::Window, phase: &std::ffi::CStr) {
@@ -103,6 +91,13 @@ type FolderJob = JoinHandle<Result<FolderOutcome, String>>;
 pub struct PreparedLaunch {
     pub resource: LaunchResource,
     pub data_root: PathBuf,
+    play_display: Option<crate::ios_display_policy::DisplayGeometry>,
+}
+
+impl PreparedLaunch {
+    pub fn configure_display(&self, args: &mut Vec<String>) {
+        crate::ios_display::configure(args, self.play_display);
+    }
 }
 
 enum FolderOutcome {
@@ -318,7 +313,11 @@ pub fn show(documents: &Path) -> Result<Option<PreparedLaunch>, String> {
     if std::env::var("TOUCHHLE_IOS_AUTO_LAUNCH").as_deref() == Ok("1") {
         if let Some(resource) = resource {
             storage::inspect_ipa(&resource.ipa).map_err(|e| e.to_string())?;
-            return Ok(Some(PreparedLaunch { resource, data_root: state.saves }));
+            return Ok(Some(PreparedLaunch {
+                resource,
+                data_root: state.saves,
+                play_display: crate::ios_display::capture_active_source(),
+            }));
         }
     }
 
@@ -403,6 +402,7 @@ pub fn show(documents: &Path) -> Result<Option<PreparedLaunch>, String> {
                 notice = message;
                 refresh(&window, resource.as_ref(), &notice, false, included.as_ref(), &state.assets)?;
             }
+            let mut play_display = crate::ios_display::RawSnapshot::default();
             if let Some(job) = begin_folder(documents, &state, resource.as_ref()) {
                 folder = Some(job);
                 notice = localized("Working with the Files folder…", "正在处理游戏资料夹…").to_owned();
@@ -420,11 +420,25 @@ pub fn show(documents: &Path) -> Result<Option<PreparedLaunch>, String> {
                 }));
                 notice = localized("Importing game resources…", "正在导入游戏资源…").to_owned();
                 refresh(&window, resource.as_ref(), &notice, true, included.as_ref(), &state.assets)?;
-            } else if unsafe { touchhle_ios_landing_take_play(window.raw()) } {
-                if let Some(game) = resource.as_ref() {
+            } else if unsafe { touchhle_ios_landing_take_play(window.raw(), &mut play_display) } {
+                let play_display = play_display.geometry().filter(
+                    crate::ios_display_policy::DisplayGeometry::is_usable_source,
+                );
+                if play_display.is_none()
+                    && std::env::var("TOUCHHLE_IOS_DISPLAY").as_deref() != Ok("0")
+                {
+                    eprintln!("[IOSHost] play-intent deferred: display layout unavailable");
+                    notice = localized(
+                        "The screen is changing. Tap Play again when it settles.",
+                        "屏幕正在切换，稳定后请再次点按开始游戏。",
+                    ).to_owned();
+                    refresh(&window, resource.as_ref(), &notice, false, included.as_ref(), &state.assets)?;
+                } else if let Some(game) = resource.as_ref() {
                     eprintln!("[IOSHost] play-intent accepted resource={}", game.ipa.display());
                     match storage::inspect_ipa(&game.ipa) {
-                        Ok(()) => return Ok(resource.map(|resource| PreparedLaunch { resource, data_root: state.saves })),
+                        Ok(()) => return Ok(resource.map(|resource| PreparedLaunch {
+                            resource, data_root: state.saves, play_display,
+                        })),
                         Err(error) => {
                             notice = error.to_string();
                             refresh(&window, resource.as_ref(), &notice, false, included.as_ref(), &state.assets)?;

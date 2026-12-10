@@ -108,23 +108,15 @@ unsafe extern "C" fn run_core(_: i32, _: *mut *mut c_char) -> i32 {
         let Some(game) = touchHLE::show_ios_launcher(&docs)? else {
             return Ok(());
         };
-        // The Duo launcher may have moved to another panel while the Play was
-        // pending. Let the main run loop deliver the screen/scene
-        // notifications before the guest creates its SDL window, otherwise
-        // the window and EAGL storage lock the pre-fold mixed size
-        // (1407x2007 instead of the inner 2853x2007).
-        for _ in 0..20 {
-            touchHLE::pump_runloop(0.05);
-        }
         std::env::set_var("TOUCHHLE_USER_DATA_DIR", &game.data_root);
         eprintln!("[IOSHost] attempting original guest {}", game.resource.ipa.display());
         let mut args = vec![
             "DSNoJITHost".to_owned(),
             game.resource.ipa.to_string_lossy().into_owned(),
         ];
-        if let Some(textures) = game.resource.textures {
+        if let Some(textures) = &game.resource.textures {
             eprintln!("[IOSHost] using {}x textures from {}", textures.tier, textures.path.display());
-            std::env::set_var("TOUCHHLE_DS_TEX_OVERRIDE", textures.path);
+            std::env::set_var("TOUCHHLE_DS_TEX_OVERRIDE", &textures.path);
             // The guest can re-enable mip filtering after the initial upload.
             // Supplying the full chain keeps the replacement texture complete.
             std::env::set_var("TOUCHHLE_DS_TEX_MIP", "1");
@@ -177,7 +169,7 @@ unsafe extern "C" fn run_core(_: i32, _: *mut *mut c_char) -> i32 {
         // Install the real UIWindowScene/drawable geometry before the guest
         // creates its EAGL view. This appends --screen-size and the physical
         // scale after the diagnostic performance defaults above.
-        touchHLE::configure_ios_display(&mut args);
+        game.configure_display(&mut args);
         touchHLE::main(args.into_iter())
     }));
     let code = match outcome {

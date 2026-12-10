@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct RawSnapshot {
+pub(crate) struct RawSnapshot {
     version: u32,
     scene_available: u32,
     orientation: u32,
@@ -75,26 +75,47 @@ const REFRESH_INTERVAL: Duration = Duration::from_millis(200);
 fn read_snapshot(window: *mut sdl2_sys::SDL_Window) -> Option<DisplayGeometry> {
     let mut raw = RawSnapshot::default();
     let status = unsafe { touchhle_ios_display_snapshot(window, &mut raw) };
-    if status != 0 || raw.version != 1 {
+    if status != 0 {
         return None;
     }
-    DisplayGeometry::new(
-        raw.scene_available != 0,
-        raw.orientation,
-        raw.generation,
-        raw.display_id,
-        (raw.panel_width as f32, raw.panel_height as f32),
-        (raw.drawable_width as f32, raw.drawable_height as f32),
-        (raw.point_width as f32, raw.point_height as f32),
-        raw.native_scale,
-        raw.content_scale,
-        SafeInsets {
-            top: raw.safe_top,
-            left: raw.safe_left,
-            bottom: raw.safe_bottom,
-            right: raw.safe_right,
-        },
-    )
+    raw.geometry()
+}
+
+impl RawSnapshot {
+    pub(crate) fn geometry(&self) -> Option<DisplayGeometry> {
+        if self.version != 1 {
+            return None;
+        }
+        DisplayGeometry::new(
+            self.scene_available != 0,
+            self.orientation,
+            self.generation,
+            self.display_id,
+            (self.panel_width as f32, self.panel_height as f32),
+            (self.drawable_width as f32, self.drawable_height as f32),
+            (self.point_width as f32, self.point_height as f32),
+            self.native_scale,
+            self.content_scale,
+            SafeInsets {
+                top: self.safe_top,
+                left: self.safe_left,
+                bottom: self.safe_bottom,
+                right: self.safe_right,
+            },
+        )
+    }
+}
+
+#[cfg(target_abi = "sim")]
+pub(crate) fn capture_active_source() -> Option<DisplayGeometry> {
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    loop {
+        let geometry = read_snapshot(std::ptr::null_mut()).filter(DisplayGeometry::is_usable_source);
+        if geometry.is_some() || Instant::now() >= deadline {
+            return geometry;
+        }
+        crate::ios_landing::pump_runloop(0.05);
+    }
 }
 
 fn install_source_atomics(geometry: &DisplayGeometry) {
@@ -123,33 +144,18 @@ fn parse_scale(geometry: &DisplayGeometry) -> u32 {
 /// Called once before the guest starts, i.e. at Play. The sampled active
 /// screen becomes the immutable source for this guest run. Returns whether the
 /// real display was installed; on failure the caller keeps the legacy path.
-pub fn configure(args: &mut Vec<String>) -> bool {
+pub(crate) fn configure(args: &mut Vec<String>, geometry: Option<DisplayGeometry>) -> bool {
     if std::env::var("TOUCHHLE_IOS_DISPLAY").as_deref() == Ok("0") {
         echo!("[IOSDisplay] disabled by TOUCHHLE_IOS_DISPLAY=0");
         return false;
     }
-    // Make the scene that owns this Play action authoritative inside SDL before
-    // the guest fullscreen window selects a display mode. This updates SDL's
-    // desktop/current mode axes as well as the scene used by UIKit mode checks.
-    unsafe { touchhle_ios_display_activate_scene() };
-    let deadline = Instant::now() + Duration::from_millis(1500);
-    let mut geometry = read_snapshot(std::ptr::null_mut());
-    while geometry
-        .as_ref()
-        .is_none_or(|geometry| !geometry.is_usable_source())
-        && Instant::now() < deadline
-    {
-        // The scene delegate schedules the host after the window is visible,
-        // but a slow first layout can still leave `UIWindow.bounds` empty or
-        // the scene not active for a moment. Never lock an angle or a
-        // device-model constant in that window.
-        std::thread::sleep(Duration::from_millis(50));
-        geometry = read_snapshot(std::ptr::null_mut());
-    }
     let Some(geometry) = geometry.filter(DisplayGeometry::is_usable_source) else {
-        echo!("[IOSDisplay] no usable UIWindowScene/drawable at Play; keeping the legacy screen path");
+        echo!("[IOSDisplay] no usable display at Play; keeping the legacy screen path");
         return false;
     };
+    // SDL opens an output window on the scene that is active now. The
+    // captured Play geometry remains the guest source if the panel changed.
+    unsafe { touchhle_ios_display_activate_scene() };
     let points = geometry.portrait_points();
     let scale = parse_scale(&geometry);
     ACTIVE.store(true, Ordering::Relaxed);

@@ -1426,17 +1426,12 @@ impl Window {
 
         #[cfg(target_os = "ios")]
         {
-            // The UIKit scene can be stale when the Duo hinge moved before
-            // Play (the guest then locked 1407x2007 instead of the inner
-            // 2853x2007). The scene only follows the newly active panel after
-            // the main run loop delivers the screen/scene notifications, so
-            // pump it briefly before locking the source. After the pump the
-            // scene reports the active panel (inner 951x669, outer landscape
-            // 678x466, outer portrait 466x678).
+            // Give UIKit time to settle the destination window, including
+            // hinge changes after Play. The source is already locked.
             for _ in 0..20 {
                 crate::ios_landing::pump_runloop(0.05);
             }
-            crate::ios_landing::sync_guest_window(&window, None);
+            crate::ios_landing::sync_guest_window(&window);
         }
 
         if env::consts::OS == "android" {
@@ -1612,6 +1607,14 @@ impl Window {
             } else {
                 window.viewport()
             };
+            transform_viewport_coords(window, (in_x, in_y), (vx, vy, vw, vh))
+        }
+
+        fn transform_viewport_coords(
+            window: &Window,
+            (in_x, in_y): (f32, f32),
+            (vx, vy, vw, vh): (u32, u32, u32, u32),
+        ) -> (f32, f32) {
             // Clamp into the viewport. On hosts (Android, large desktops) the
             // SDL drawable is bigger than the iPhone's virtual screen and is
             // letterboxed inside the viewport. Touches landing in the
@@ -1705,11 +1708,6 @@ impl Window {
                 _ => None,
             }
         }
-        fn finger_absolute_coords(window: &Window, (x, y): (f32, f32)) -> (f32, f32) {
-            let (screen_width, screen_height) = window.window.drawable_size();
-            (screen_width as f32 * x, screen_height as f32 * y)
-        }
-
         // TAS-lite: `TOUCHHLE_DS_SCRIPT=<file>` drives touch input from a script
         // so a session can reproduce a specific moment unattended. Lines are
         // "<frame> tap|down|move|up <x> <y>", sorted by frame, coordinates in
@@ -2999,13 +2997,27 @@ impl Window {
                     // A physical touch in the destination's black bars must not
                     // become an edge touch on the guest. FingerUp is still
                     // delivered (clamped) so a held finger cannot get stuck.
-                    let release_only = matches!(event, E::FingerUp { .. });
-                    let abs_coords = finger_absolute_coords(self, (x, y));
-                    if !release_only && !self.point_in_composition(abs_coords) {
+                    let (width, height) = self.window.drawable_size();
+                    let viewport = self.viewport_for_drawable(Some((width, height)));
+                    if viewport.2 == 0 || viewport.3 == 0 {
                         continue;
                     }
-                    let coords = transform_input_coords(self, abs_coords, false);
-                    log_dbg!("Finger event x {}, y {}, coords {:?}", x, y, coords);
+                    let map_finger = |window: &Self, x: f32, y: f32, release: bool| {
+                        let pixel = (x * width as f32, y * height as f32);
+                        if !release && !window.point_in_composition_viewport(viewport, pixel) {
+                            return None;
+                        }
+                        Some(transform_viewport_coords(window, pixel, viewport))
+                    };
+                    let release = matches!(event, E::FingerUp { .. });
+                    let coords = map_finger(self, x, y, release);
+                    #[cfg(target_os = "ios")]
+                    if matches!(event, E::FingerDown { .. })
+                        && std::env::var_os("TOUCHHLE_DS_TOUCH_LOG").is_some()
+                    {
+                        log!("[DStouch] source=SDL normalized=({x:.4},{y:.4}) drawable={width}x{height} viewport={viewport:?} guest={coords:?}");
+                    }
+                    let Some(coords) = coords else { continue; };
                     let mut map = HashMap::from([(FingerId::Touch(finger_id), coords)]);
                     while let Some(next) = self.event_pump.poll_event() {
                         match next {
@@ -3034,14 +3046,9 @@ impl Window {
                                 y,
                                 ..
                             } if timestamp == curr_timestamp && next.is_same_kind_as(&event) => {
-                                let abs_coords = finger_absolute_coords(self, (x, y));
-                                if !matches!(next, E::FingerUp { .. })
-                                    && !self.point_in_composition(abs_coords)
-                                {
-                                    continue;
+                                if let Some(coords) = map_finger(self, x, y, release) {
+                                    map.insert(FingerId::Touch(finger_id), coords);
                                 }
-                                let coords = transform_input_coords(self, abs_coords, false);
-                                map.insert(FingerId::Touch(finger_id), coords);
                             }
                             E::MultiGesture { timestamp, .. } if timestamp == curr_timestamp => {
                                 // TODO: handle gestures
@@ -4258,7 +4265,7 @@ impl Window {
             let destination = crate::ios_display::destination_geometry();
             let source_landscape = source
                 .as_ref()
-                .is_some_and(|geometry| matches!(geometry.orientation, 3 | 4));
+                .is_some_and(|geometry| geometry.drawable_pixels.0 > geometry.drawable_pixels.1);
             let current_landscape = matches!(
                 self.device_orientation,
                 DeviceOrientation::LandscapeLeft | DeviceOrientation::LandscapeRight
@@ -4409,9 +4416,14 @@ impl Window {
     /// The aspect ratio of this region always reflects the guest app's view of
     /// the world, but the scale and orientation might not.
     pub fn viewport(&self) -> (u32, u32, u32, u32) {
+        self.viewport_for_drawable(None)
+    }
+
+    fn viewport_for_drawable(&self, drawable: Option<(u32, u32)>) -> (u32, u32, u32, u32) {
+        let drawable = || drawable.unwrap_or_else(|| self.window.drawable_size());
         #[cfg(target_os = "ios")]
         if crate::ios_display::active() {
-            let (screen_width, screen_height) = self.window.drawable_size();
+            let (screen_width, screen_height) = drawable();
             if let Some(source_aspect) = crate::ios_display::camera_aspect() {
                 if let Some(rect) = crate::ios_display_policy::DisplayGeometry::fit_rect(
                     source_aspect,
@@ -4431,7 +4443,7 @@ impl Window {
             return (0, 0, app_width, app_height);
         }
 
-        let (screen_width, screen_height) = self.window.drawable_size();
+        let (screen_width, screen_height) = drawable();
 
         // Optional edge-to-edge presentation for phones whose physical screen
         // is much wider than the game's original 3:2 iPhone panel. Keeping the
@@ -4473,15 +4485,23 @@ impl Window {
     /// clamping behaviour.
     pub fn point_in_composition(&self, point: (f32, f32)) -> bool {
         #[cfg(target_os = "ios")]
-        {
-            if crate::ios_display::active() {
-                return crate::ios_display_policy::DisplayGeometry::point_in_rect(
-                    self.viewport(),
-                    point,
-                );
-            }
+        if crate::ios_display::active() {
+            return self.point_in_composition_viewport(self.viewport(), point);
         }
         let _ = point;
+        true
+    }
+
+    fn point_in_composition_viewport(
+        &self,
+        viewport: (u32, u32, u32, u32),
+        point: (f32, f32),
+    ) -> bool {
+        #[cfg(target_os = "ios")]
+        if crate::ios_display::active() {
+            return crate::ios_display_policy::DisplayGeometry::point_in_rect(viewport, point);
+        }
+        let _ = (viewport, point);
         true
     }
 

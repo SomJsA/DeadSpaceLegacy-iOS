@@ -93,8 +93,6 @@ mod window;
 #[cfg(target_os = "ios")]
 mod ios_display;
 #[cfg(target_os = "ios")]
-pub use ios_display::configure as configure_ios_display;
-#[cfg(target_os = "ios")]
 mod ios_sdl;
 #[cfg(target_os = "ios")]
 mod ios_landing;
@@ -114,8 +112,6 @@ pub use ios_text::configure as configure_ios_text;
 pub use ios_text::preferred_languages_argument as ios_preferred_text_languages_argument;
 #[cfg(target_os = "ios")]
 pub use ios_landing::show as show_ios_launcher;
-#[cfg(target_os = "ios")]
-pub use ios_landing::pump_runloop;
 #[cfg(target_os = "ios")]
 pub use ios_settings::current_ios_fps_limit_argument;
 

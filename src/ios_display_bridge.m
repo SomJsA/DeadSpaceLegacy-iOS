@@ -16,25 +16,7 @@
 #include <stdio.h>
 #include <string.h>
 
-typedef struct {
-    uint32_t version;
-    uint32_t scene_available;
-    uint32_t orientation;
-    uint32_t generation;
-    uint32_t display_id;
-    uint32_t panel_width;
-    uint32_t panel_height;
-    uint32_t drawable_width;
-    uint32_t drawable_height;
-    uint32_t point_width;
-    uint32_t point_height;
-    float native_scale;
-    float content_scale;
-    float safe_top;
-    float safe_left;
-    float safe_bottom;
-    float safe_right;
-} TouchHLEDisplaySnapshot;
+#include "ios_display_bridge.h"
 
 static _Atomic uint32_t touchhleDisplayGeneration = 1;
 
@@ -194,22 +176,30 @@ static UIInterfaceOrientation touchhleResolveOrientation(UIWindow *window, UIWin
     return UIApplication.sharedApplication.statusBarOrientation;
 }
 
-int touchhle_ios_display_snapshot(SDL_Window *sdl_window, TouchHLEDisplaySnapshot *out) {
+static int display_snapshot(SDL_Window *sdl_window, UIWindow *play_window,
+                            TouchHLEDisplaySnapshot *out) {
     if (!out) return -1;
     memset(out, 0, sizeof(*out));
     out->version = 1;
     out->generation = touchhle_ios_display_generation();
 
     @autoreleasepool {
-        UIWindow *window = touchhleResolveWindow(sdl_window);
+        UIWindow *window = play_window ?: touchhleResolveWindow(sdl_window);
         UIWindowScene *active = window ? nil : touchhleActiveWindowScene();
         UIWindowScene *scene = window.windowScene ?: active;
         UIScreen *screen = window.screen ?: scene.screen ?: UIScreen.mainScreen;
+        if (play_window && (!scene || scene.screen != screen ||
+                            scene.activationState != UISceneActivationStateForegroundActive)) {
+            return -1;
+        }
         if (!screen) return -1;
 
         CGRect native = screen.nativeBounds;
-        CGRect bounds = window ? window.bounds
-                              : (scene ? scene.coordinateSpace.bounds : screen.bounds);
+        // At Play the launcher SDL view may still have the previous layout.
+        // Use the owning scene's full point extent and the same screen's scale.
+        CGRect bounds = play_window ? scene.coordinateSpace.bounds
+                                    : (window ? window.bounds
+                                              : (scene ? scene.coordinateSpace.bounds : screen.bounds));
         UIEdgeInsets safe = window ? window.safeAreaInsets : UIEdgeInsetsZero;
         CGFloat native_scale = screen.nativeScale > 0.0 ? screen.nativeScale : 1.0;
         CGFloat content_scale = window && window.contentScaleFactor > 0.0
@@ -244,4 +234,13 @@ int touchhle_ios_display_snapshot(SDL_Window *sdl_window, TouchHLEDisplaySnapsho
         out->safe_right = (float)safe.right;
     }
     return 0;
+}
+
+int touchhle_ios_display_snapshot(SDL_Window *window, TouchHLEDisplaySnapshot *out) {
+    return display_snapshot(window, nil, out);
+}
+
+int touchhle_ios_display_capture_play(UIWindow *window, TouchHLEDisplaySnapshot *out) {
+    if (!window) return -1;
+    return display_snapshot(NULL, window, out);
 }

@@ -138,6 +138,7 @@ pub fn main() {
         rerun_if_changed(&package_root.join("src/ios_landing_bridge.m"));
         rerun_if_changed(&package_root.join("src/ios_text_bridge.m"));
         rerun_if_changed(&package_root.join("src/ios_display_bridge.m"));
+        rerun_if_changed(&package_root.join("src/ios_display_bridge.h"));
         if std::env::var_os("CARGO_FEATURE_IOS_PERF_3X").is_some() {
             println!("cargo:rustc-link-lib=framework=CoreVideo");
             let surface_bridge = "src/ios_surface_present.m";

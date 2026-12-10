@@ -6,6 +6,7 @@
 #import <objc/runtime.h>
 #include "SDL.h"
 #include "SDL_syswm.h"
+#include "ios_display_bridge.h"
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -14,11 +15,8 @@
 #include <mach/mach.h>
 #include <stddef.h>
 
-// Let the main run loop deliver pending UIKit screen/scene notifications
-// before the Play source is locked. The Play wait samples the display policy,
-// whose destination is updated from those notifications on the main thread;
-// a blocking wait without pumping would never observe the panel that the Duo
-// fold just made active.
+// Deliver pending UIKit layout notifications while the guest output window
+// is being created. The Play source has already been captured by the button.
 void touchhle_ios_pump_runloop(double seconds) {
     if (seconds <= 0.0) return;
     CFRunLoopRunInMode(kCFRunLoopDefaultMode, seconds, false);
@@ -132,6 +130,7 @@ int32_t touchhle_ios_fps_limit_preference(void) {
 @property(nonatomic, retain) UIStackView *navigation;
 @property(nonatomic, copy) NSString *pickedPath;
 @property(nonatomic) BOOL playRequested;
+@property(nonatomic) TouchHLEDisplaySnapshot playDisplay;
 @property(nonatomic) int32_t folderAction;
 - (void)chooseGame;
 - (void)startGame;
@@ -302,14 +301,21 @@ static UIButton *launcherSectionButton(NSString *title, UIScrollView *scroll, UI
 }
 
 - (void)startGame {
+    TouchHLEDisplaySnapshot display = {0};
+    int snapshot = touchhle_ios_display_capture_play(self.window, &display);
+    self.playDisplay = display;
     self.playRequested = YES;
     fprintf(stderr,
             "[IOSHost] launcher-play-callback overlay=%p window=%p bounds=%.0fx%.0f "
-            "playFrame=%.0fx%.0f enabled=%d\n",
+            "playFrame=%.0fx%.0f enabled=%d snapshot=%d display=%u "
+            "points=%ux%u drawable=%ux%u panel=%ux%u\n",
             (__bridge void *)self, (__bridge void *)self.window,
             self.bounds.size.width, self.bounds.size.height,
             self.play.frame.size.width, self.play.frame.size.height,
-            self.play.enabled ? 1 : 0);
+            self.play.enabled ? 1 : 0, snapshot, display.display_id,
+            display.point_width, display.point_height,
+            display.drawable_width, display.drawable_height,
+            display.panel_width, display.panel_height);
 }
 
 - (void)setHDTextEnabled:(UISwitch *)control {
@@ -549,8 +555,7 @@ static void landing_log_window(const char *phase, UIWindow *window, UIWindowScen
     }
 }
 
-bool touchhle_ios_landing_sync_window(SDL_Window *sdlWindow, const char *phase,
-                                      double expected_width, double expected_height) {
+bool touchhle_ios_landing_sync_window(SDL_Window *sdlWindow, const char *phase) {
     @autoreleasepool {
         UIWindow *window = touchhle_ios_window(sdlWindow);
         if (!window) {
@@ -573,17 +578,6 @@ bool touchhle_ios_landing_sync_window(SDL_Window *sdlWindow, const char *phase,
             changed = YES;
         }
         CGRect bounds = active.coordinateSpace.bounds;
-        if (expected_width > 1.0 && expected_height > 1.0) {
-            // The live [IOSDisplay] destination is authoritative for the Play
-            // source. A Duo scene can still point at the previous panel after
-            // the hinge moved, so its coordinate space is not the answer here.
-            fprintf(stderr,
-                    "[IOSHost] launcher-sync phase=%s pin expected=%.0fx%.0f sceneBounds=%.0fx%.0f\n",
-                    phase, expected_width, expected_height,
-                    active.coordinateSpace.bounds.size.width,
-                    active.coordinateSpace.bounds.size.height);
-            bounds = CGRectMake(0.0, 0.0, expected_width, expected_height);
-        }
         if (!CGRectEqualToRect(window.frame, bounds)) {
             window.frame = bounds;
             changed = YES;
@@ -894,11 +888,12 @@ bool touchhle_ios_landing_take_path(SDL_Window *window, char *path, size_t capac
     return true;
 }
 
-bool touchhle_ios_landing_take_play(SDL_Window *window) {
+bool touchhle_ios_landing_take_play(SDL_Window *window, TouchHLEDisplaySnapshot *display) {
     TouchHLEHostOverlay *overlay = host_overlay(touchhle_ios_window(window));
     BOOL requested = overlay.playRequested;
     overlay.playRequested = NO;
     if (requested) {
+        *display = overlay.playDisplay;
         fprintf(stderr,
                 "[IOSHost] launcher-play-intent window=%p overlay=%p overlayFrame=%.0fx%.0f "
                 "playFrame=%.0fx%.0f\n",

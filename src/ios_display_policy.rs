@@ -223,18 +223,33 @@ impl DisplayGeometry {
         a == b
     }
 
-    /// A source snapshot is usable only when the effective scene and the real
-    /// drawable agree on a non-empty screen. Orientation/model/angle are
-    /// deliberately not part of this test.
+    /// Accept full-screen Play geometry only when the scene points and pixels
+    /// describe the same axes and the panel agrees on the physical ratio.
     pub fn is_usable_source(&self) -> bool {
+        let (width, height) = self.drawable_pixels;
+        let (points_w, points_h) = self.window_points;
+        let (panel_w, panel_h) = self.panel_pixels;
+        let same_aspect = |(w, h): (u32, u32), (other_w, other_h): (u32, u32)| {
+            // Point bounds and drawable dimensions are independently rounded.
+            let w = u64::from(w);
+            let h = u64::from(h);
+            (w * u64::from(other_h)).abs_diff(h * u64::from(other_w)) <= 4 * w.max(h)
+        };
         self.scene_available
             && self.display_id != 0
-            && self.drawable_pixels.0 > 0
-            && self.drawable_pixels.1 > 0
-            && self.portrait_points().0 > 0
-            && self.portrait_points().1 > 0
+            && width > 0
+            && height > 0
+            && points_w > 0
+            && points_h > 0
+            && panel_w > 0
+            && panel_h > 0
             && self.native_scale.is_finite()
             && self.native_scale > 0.0
+            && same_aspect((points_w, points_h), (width, height))
+            && same_aspect(
+                (panel_w.min(panel_h), panel_w.max(panel_h)),
+                (width.min(height), width.max(height)),
+            )
     }
 
     /// Exact pixel identity of the play-locked source and the current output.
@@ -758,6 +773,28 @@ mod tests {
         assert!(!zero.is_usable_source());
         assert_eq!(source.drawable_pixels, (1398, 2034));
         assert_eq!(source.camera_aspect(), Some(2034.0 / 1398.0));
+    }
+
+    #[test]
+    fn play_rejects_mixed_panel_and_window_axes() {
+        let source = inner_destination();
+        assert!(source.is_usable_source());
+        let stale_axes = DisplayGeometry {
+            window_points: (669, 951),
+            ..source
+        };
+        assert!(!stale_axes.is_usable_source());
+        let stale_panel = DisplayGeometry {
+            panel_pixels: (1398, 2034),
+            ..source
+        };
+        assert!(!stale_panel.is_usable_source());
+        let thin_window = DisplayGeometry {
+            window_points: (26, 951),
+            drawable_pixels: (78, 2853),
+            ..source
+        };
+        assert!(!thin_window.is_usable_source());
     }
 
     #[test]
