@@ -3,19 +3,6 @@
 extern "C" {
     fn touchhle_ios_default_framebuffer(framebuffer: *mut u32) -> i32;
     fn touchhle_ios_swap_window(window: *mut sdl2_sys::SDL_Window) -> i32;
-    #[cfg(feature = "ios-perf-3x")]
-    fn touchhle_ios_rotation_present(window: *mut sdl2_sys::SDL_Window);
-    #[cfg(feature = "ios-perf-3x")]
-    fn touchhle_ios_screen_flipped() -> bool;
-}
-#[cfg(feature = "ios-perf-3x")]
-pub(crate) fn observe_rotation(window: *mut sdl2_sys::SDL_Window) {
-    unsafe { touchhle_ios_rotation_present(window) }
-}
-
-#[cfg(feature = "ios-perf-3x")]
-pub(crate) fn screen_flipped() -> bool {
-    unsafe { touchhle_ios_screen_flipped() }
 }
 
 pub(crate) fn default_framebuffer() -> u32 {

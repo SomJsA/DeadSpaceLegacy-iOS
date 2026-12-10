@@ -44,17 +44,17 @@ def prepare_sdl_scenes():
         'sdl2-uikit-keyboard-teardown.patch',
         'sdl2-uikit-detached-controller.patch',
         'sdl2-uikit-r7-active-scene.patch',
+        'sdl2-uikit-phone-game-landscape.patch',
     )]
-    # The newest patch depends on the earlier ones. If it is already applied,
-    # an older patch's reverse-check may fail because the newer patch changed
-    # its context; the whole chain is already complete in that case.
-    if subprocess.run([*apply, '--reverse', '--check', str(patches[-1])], cwd=ROOT,
-                      capture_output=True).returncode == 0:
-        return
-    for patch in patches:
-        if subprocess.run([*apply, '--reverse', '--check', str(patch)], cwd=ROOT,
+    # Find the newest applied patch first. Later patches can make an older
+    # reverse-check fail by changing its context.
+    applied = 0
+    for index in range(len(patches) - 1, -1, -1):
+        if subprocess.run([*apply, '--reverse', '--check', str(patches[index])], cwd=ROOT,
                           capture_output=True).returncode == 0:
-            continue
+            applied = index + 1
+            break
+    for patch in patches[applied:]:
         subprocess.run([*apply, '--check', str(patch)], cwd=ROOT, check=True)
         subprocess.run([*apply, str(patch)], cwd=ROOT, check=True)
 

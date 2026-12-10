@@ -455,8 +455,13 @@ fn rotation_matrix_for(orientation: DeviceOrientation) -> Matrix<2> {
         DeviceOrientation::LandscapeRight => Matrix::z_rotation(FRAC_PI_2),
     }
 }
-/// Tell SDL2 what orientation we want. Only useful on Android.
+/// Tell SDL2 what orientation the native window supports.
 fn set_sdl2_orientation(orientation: DeviceOrientation) {
+    #[cfg(target_os = "ios")]
+    if crate::ios_display::phone_landscape_active() {
+        sdl2::hint::set("SDL_IOS_ORIENTATIONS", "LandscapeLeft LandscapeRight");
+        return;
+    }
     // Despite the name, this hint works on Android too.
     sdl2::hint::set(
         "SDL_IOS_ORIENTATIONS",
@@ -4173,6 +4178,13 @@ impl Window {
     fn swap_gl_window(&self) -> bool {
         #[cfg(target_os = "ios")]
         {
+            if crate::ios_display::phone_landscape_active() {
+                let (width, height) = self.window.drawable_size();
+                if width <= height {
+                    // UIKit can report a transient drawable during a window handoff.
+                    return false;
+                }
+            }
             #[cfg(feature = "ios-perf-3x")]
             if !crate::ios_surface_present::gl_context_trusted() {
                 return false;
@@ -4229,7 +4241,6 @@ impl Window {
         source_size: (u32, u32),
         viewport: (u32, u32, u32, u32),
     ) {
-        crate::ios_sdl::observe_rotation(self.window.raw());
         crate::ios_gameplay_swaps::record(guest_frame, path);
         if crate::ios_gameplay_swaps::trial_hud_enabled() {
             crate::ios_gameplay_swaps::show_trial_hud(
@@ -4519,18 +4530,7 @@ impl Window {
     /// rotating texture co-ordinates to display the image in the window; when
     /// rotating input co-ordinates, invert the matrix.
     pub fn rotation_matrix(&self) -> Matrix<2> {
-        let orientation = self.device_orientation;
-        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
-        let orientation = if crate::ios_sdl::screen_flipped() {
-            match orientation {
-                DeviceOrientation::LandscapeLeft => DeviceOrientation::LandscapeRight,
-                DeviceOrientation::LandscapeRight => DeviceOrientation::LandscapeLeft,
-                _ => orientation,
-            }
-        } else {
-            orientation
-        };
-        rotation_matrix_for(orientation)
+        rotation_matrix_for(self.device_orientation)
     }
 
     pub fn is_screen_saver_enabled(&self) -> bool {

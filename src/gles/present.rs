@@ -12,6 +12,14 @@ use super::GLES;
 use crate::matrix::Matrix;
 use std::time::{Duration, Instant};
 
+/// Map the unit texture square through a rotation about its center.
+pub(crate) fn centered_texture_rotation(rotation: Matrix<2>) -> Matrix<4> {
+    let rotation = Matrix::<4>::from(&rotation);
+    let to_center = Matrix::<4>::translate_3d(-0.5, -0.5, 0.0);
+    let from_center = Matrix::<4>::translate_3d(0.5, 0.5, 0.0);
+    to_center.multiply(&rotation).multiply(&from_center)
+}
+
 pub struct FpsCounter {
     time: std::time::Instant,
     frames: u32,
@@ -831,26 +839,7 @@ pub unsafe fn present_frame(
     ];
     gles.EnableClientState(gles11::TEXTURE_COORD_ARRAY);
     gles.TexCoordPointer(2, gles11::FLOAT, 0, tex_coords.as_ptr() as *const GLvoid);
-    // Apply the device-rotation matrix to the TEXTURE matrix, but rotate
-    // around the centre of the tex coord square (0.5, 0.5) instead of the
-    // origin. The naive `LoadMatrixf(rotation_matrix)` rotates around (0, 0),
-    // which sends standard [0, 1]² UVs out of range — e.g. for a 90° rotation
-    // (v, -u) reaches v' = -u ∈ [-1, 0]. On lenient drivers (Mesa, Apple
-    // PowerVR) GL_REPEAT wrap quietly maps that back into [0, 1], but
-    // strict drivers (Qualcomm Adreno's native ES 1.1 path) treat the
-    // resulting sample of an NPOT texture (renderbuffer is typically
-    // 320x480) as undefined and produce a mangled / black presented
-    // frame. Pre- and post-translating by (0.5, 0.5) keeps tex coords in
-    // [0, 1]² for any 90°/180°/270°/identity device rotation while
-    // producing the same visual output as before on lenient drivers.
-    let r = Matrix::<4>::from(&rotation_matrix);
-    let to_center = Matrix::<4>::translate_3d(-0.5, -0.5, 0.0);
-    let from_center = Matrix::<4>::translate_3d(0.5, 0.5, 0.0);
-    // Note: Matrix::multiply(&other) computes `other · self` in
-    // linear-algebra terms (other is applied AFTER self), so to get
-    // `from_center · r · to_center` we chain in the order
-    // to_center.multiply(&r).multiply(&from_center).
-    let centered_rotation = to_center.multiply(&r).multiply(&from_center);
+    let centered_rotation = centered_texture_rotation(rotation_matrix);
     // Optional contrast-adaptive sharpening of the finished frame (see
     // `present_sharpen_amount`). Unlike the fixed-function path this samples
     // the frame texture directly, so the caller's `GL_TEXTURE_ENV` mode and

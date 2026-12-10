@@ -938,14 +938,22 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (bool)presentRenderbuffer:(NSUInteger)target {
+    let black_hold_setting = std::env::var_os("TOUCHHLE_DS_HOLD_LAST_ON_BLACK");
+    let debug_black_probe = black_hold_setting.as_deref().is_some_and(|value| value != "0");
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    let opening_black_probe = black_hold_setting.is_none()
+        && crate::ds_chapter_overlay::opening_transition_active(env);
+    #[cfg(not(all(target_os = "ios", feature = "ios-perf-3x")))]
+    let opening_black_probe = false;
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     let wait_for_live_publish = crate::ios_surface_present::live_direct_can_publish(this.to_bits())
         && target == gles11::RENDERBUFFER_OES
         && env.options.force_composition
         && !env.options.fast_present
         && env.objc.borrow::<EAGLContextHostObject>(this).msaa_samples <= 1
+        && !debug_black_probe
+        && !opening_black_probe
         && [
-            "TOUCHHLE_DS_HOLD_LAST_ON_BLACK",
             "TOUCHHLE_DUMP_FRAMES",
             "TOUCHHLE_DS_DUMP_FRAMES",
             "TOUCHHLE_DS_DUMP_FBO_DIR",
@@ -1143,7 +1151,12 @@ pub const CLASSES: ClassExports = objc_classes! {
 
     super::gles_guest::ds_trace_present_frame(env);
 
-    let suppress_black_frame = if std::env::var_os("TOUCHHLE_DS_HOLD_LAST_ON_BLACK").is_some() {
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    let preceding_opening_frame =
+        opening_black_probe && crate::ios_gameplay_swaps::sample().is_some_and(|swaps| swaps > 0);
+    #[cfg(not(all(target_os = "ios", feature = "ios-perf-3x")))]
+    let preceding_opening_frame = false;
+    let suppress_black_frame = if debug_black_probe || opening_black_probe {
         use std::sync::atomic::{AtomicU32, Ordering};
         static LAST_MAX: AtomicU32 = AtomicU32::new(0);
         static HELD: AtomicU32 = AtomicU32::new(0);
@@ -1189,7 +1202,9 @@ pub const CLASSES: ClassExports = objc_classes! {
                 }
             }
             let previous = LAST_MAX.swap(max_luma as u32, Ordering::Relaxed);
-            if max_luma <= 2 && previous >= 16 && HELD.load(Ordering::Relaxed) < 120 {
+            if max_luma <= 2 && (previous >= 16 || preceding_opening_frame)
+                && HELD.load(Ordering::Relaxed) < 120
+            {
                 LAST_MAX.store(previous, Ordering::Relaxed);
                 HELD.fetch_add(1, Ordering::Relaxed);
                 true
@@ -1202,6 +1217,12 @@ pub const CLASSES: ClassExports = objc_classes! {
     } else {
         false
     };
+
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    if opening_black_probe && suppress_black_frame {
+        log_once!("[IOSDisplay] held the previous frame at the first chapter transition");
+        crate::frameworks::core_animation::defer_timer_after_game_present(env);
+    }
 
     // ★ Marked frames (M / F7) must be captured at EVERY resolution. The
     // clear-based dumper in `glClear` only runs on frames where the guest clears
@@ -1995,7 +2016,8 @@ unsafe fn present_renderbuffer_es2(
 
     gles.UseProgram(program.program);
     gles.Uniform1i(program.u_tex, 0);
-    let m = crate::matrix::Matrix::<4>::from(&rotation_matrix);
+    // Clamp-to-edge would repeat the edge texels if a rotation sent UVs outside the unit square.
+    let m = crate::gles::present::centered_texture_rotation(rotation_matrix);
     let cols = m.columns();
     gles.UniformMatrix4fv(
         program.u_tex_mat,

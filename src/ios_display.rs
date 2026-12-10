@@ -54,9 +54,12 @@ extern "C" {
     ) -> i32;
     fn touchhle_ios_display_generation() -> u32;
     fn touchhle_ios_display_activate_scene();
+    pub(crate) fn touchhle_ios_landing_request_phone_landscape(window: *mut sdl2_sys::SDL_Window);
 }
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+static PHONE_LANDSCAPE: AtomicBool = AtomicBool::new(false);
+static LAST_PHONE_LANDSCAPE_REQUEST: Mutex<Option<Instant>> = Mutex::new(None);
 /// Locked Play source. Never touched by `refresh`.
 static SOURCE: Mutex<Option<DisplayGeometry>> = Mutex::new(None);
 /// Live current output. Updated by `refresh` only.
@@ -184,6 +187,31 @@ pub(crate) fn configure(args: &mut Vec<String>, geometry: Option<DisplayGeometry
     );
     log_composition(&geometry, &geometry);
     true
+}
+
+pub(crate) fn enable_phone_landscape() {
+    sdl2::hint::set("TOUCHHLE_IOS_PHONE_GAME_LANDSCAPE", "1");
+    PHONE_LANDSCAPE.store(true, Ordering::Relaxed);
+    eprintln!("[IOSDisplay] native phone gameplay orientation policy=landscape-both");
+}
+
+pub(crate) fn phone_landscape_active() -> bool {
+    PHONE_LANDSCAPE.load(Ordering::Relaxed)
+}
+
+fn recover_phone_landscape(window: *mut sdl2_sys::SDL_Window, current: &DisplayGeometry) {
+    {
+        let Ok(mut last) = LAST_PHONE_LANDSCAPE_REQUEST.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        if last.is_some_and(|last| now.duration_since(last) < Duration::from_secs(1)) {
+            return;
+        }
+        *last = Some(now);
+    }
+    eprintln!("[IOSDisplay] native phone ignored non-landscape output {}", current.summary());
+    unsafe { touchhle_ios_landing_request_phone_landscape(window) };
 }
 
 pub fn active() -> bool {
@@ -372,6 +400,12 @@ pub fn refresh(window: *mut sdl2_sys::SDL_Window) {
     let Some(current) = read_snapshot(window) else {
         return;
     };
+    if phone_landscape_active() && !current.is_landscape_play() {
+        if matches!(current.orientation, 1 | 2) {
+            recover_phone_landscape(window, &current);
+        }
+        return;
+    }
     let previous = {
         let Ok(mut destination) = DESTINATION.lock() else {
             return;

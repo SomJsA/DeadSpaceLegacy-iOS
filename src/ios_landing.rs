@@ -38,7 +38,6 @@ extern "C" {
     ) -> bool;
     fn touchhle_ios_landing_diagnose(window: *mut sdl2_sys::SDL_Window, phase: *const c_char);
     fn touchhle_ios_landing_uses_phone_landscape() -> bool;
-    fn touchhle_ios_landing_request_phone_landscape(window: *mut sdl2_sys::SDL_Window);
     fn touchhle_ios_landing_capture_display(
         window: *mut sdl2_sys::SDL_Window,
         display: *mut crate::ios_display::RawSnapshot,
@@ -89,7 +88,7 @@ fn prepare_phone_landscape(window: &sdl2::video::Window) -> Option<crate::ios_di
     const ORIENTATIONS: &str = "SDL_IOS_ORIENTATIONS";
     let previous = sdl2::hint::get(ORIENTATIONS);
     sdl2::hint::set(ORIENTATIONS, "LandscapeLeft LandscapeRight");
-    unsafe { touchhle_ios_landing_request_phone_landscape(window.raw()) };
+    unsafe { crate::ios_display::touchhle_ios_landing_request_phone_landscape(window.raw()) };
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         sync_launcher_window(window);
@@ -136,7 +135,9 @@ impl PreparedLaunch {
         if crate::ios_display::configure(args, self.play_display)
             && unsafe { touchhle_ios_landing_uses_phone_landscape() }
         {
-            // set_sdl2_orientation maps the guest direction to the opposite UIKit name.
+            crate::ios_display::enable_phone_landscape();
+            // The guest direction is fixed for this Play session. UIKit can
+            // rotate the physical display between its two landscape directions.
             let orientation = match self.play_display.map(|display| display.orientation) {
                 Some(3) => "--landscape-right",
                 _ => "--landscape-left",

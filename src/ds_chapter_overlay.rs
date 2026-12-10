@@ -24,6 +24,16 @@ pub(crate) struct State {
     played: bool,
     serial: u32,
     last: Option<(u8, u32, bool)>,
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    opening_transition: Option<(std::time::Instant, u64)>,
+}
+
+#[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+pub(crate) fn opening_transition_active(env: &Environment) -> bool {
+    env.framework_state.opengles.ds_chapter.opening_transition.is_some_and(|(since, frame)| {
+        crate::window::DS_FRAME_COUNTER.load(Ordering::Relaxed).saturating_sub(frame) < 30
+            && since.elapsed() < std::time::Duration::from_secs(1)
+    })
 }
 
 #[cfg(feature = "cpu-aot-strict")]
@@ -93,7 +103,14 @@ fn suppress(env: &mut Environment, desired: bool) -> bool {
 }
 
 pub(crate) fn observe(env: &mut Environment) {
-    if std::env::var_os("TOUCHHLE_DS_CHAPTER_OVERLAY").is_none() {
+    let overlay_enabled = std::env::var_os("TOUCHHLE_DS_CHAPTER_OVERLAY").is_some();
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    let observe_opening = crate::ios_display::active()
+        && env.bundle.bundle_identifier() == "com.ea.deadspace.bv"
+        && env.bundle.bundle_version() == "1.3.34";
+    #[cfg(not(all(target_os = "ios", feature = "ios-perf-3x")))]
+    let observe_opening = false;
+    if !overlay_enabled && !observe_opening {
         return;
     }
     if !env.framework_state.opengles.ds_chapter.checked {
@@ -121,7 +138,7 @@ pub(crate) fn observe(env: &mut Environment) {
             policy::call_target()
         );
     }
-    if !env.framework_state.opengles.ds_chapter.armed {
+    if !overlay_enabled || !env.framework_state.opengles.ds_chapter.armed {
         return;
     }
 
@@ -206,6 +223,13 @@ pub(crate) fn handle_breakpoint(env: &mut Environment) -> bool {
         crate::ios_gameplay_swaps::chapter(chapter);
     }
     let state = &mut env.framework_state.opengles.ds_chapter;
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    if chapter == Some(1) && crate::ios_display::active() {
+        state.opening_transition = Some((
+            std::time::Instant::now(),
+            crate::window::DS_FRAME_COUNTER.load(Ordering::Relaxed),
+        ));
+    }
     state.chapter = chapter;
     state.pending = true;
     state.played = false;

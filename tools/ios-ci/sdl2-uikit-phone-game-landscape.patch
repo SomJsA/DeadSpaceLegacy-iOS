@@ -1,0 +1,16 @@
+diff --git a/src/video/uikit/SDL_uikitappdelegate.m b/src/video/uikit/SDL_uikitappdelegate.m
+index 7b25ff1..c10eba0 100644
+--- a/src/video/uikit/SDL_uikitappdelegate.m
++++ b/src/video/uikit/SDL_uikitappdelegate.m
+@@ -395,2 +395,11 @@ UIInterfaceOrientation UIKit_GetInterfaceOrientation(void)
+ @implementation TouchHLEUIKitSceneDelegate
++
++- (UIInterfaceOrientationMask)supportedInterfaceOrientationsForWindowScene:(UIWindowScene *)windowScene
++{
++    if (SDL_GetHintBoolean("TOUCHHLE_IOS_PHONE_GAME_LANDSCAPE", SDL_FALSE)) {
++        return UIInterfaceOrientationMaskLandscape;
++    }
++    return [UIApplication.sharedApplication supportedInterfaceOrientationsForWindow:windowScene.windows.firstObject];
++}
++
+ - (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options
