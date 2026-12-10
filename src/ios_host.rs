@@ -57,13 +57,6 @@ fn initialize() -> Result<PathBuf, String> {
     std::env::set_var("TOUCHHLE_USER_DATA_DIR", &docs);
     #[cfg(not(feature = "cpu-aot-strict"))]
     std::env::set_var("TOUCHHLE_CPU_BACKEND", "interpreter");
-    // Dead Space's bundled default option selects the CA composition path.
-    // The direct IOSurface full-clear hold does not run on that path, so keep
-    // the last presented frame when the guest clears to black (chapter title,
-    // camera cut) instead of letting the compositor show a bare clear.
-    if std::env::var_os("TOUCHHLE_DS_HOLD_LAST_ON_BLACK").is_none() {
-        std::env::set_var("TOUCHHLE_DS_HOLD_LAST_ON_BLACK", "1");
-    }
     std::env::set_var("RUST_BACKTRACE", "1");
     let bundle = std::env::current_exe().map_err(|e| e.to_string())?;
     let base = bundle.parent().ok_or("Executable has no parent")?;
