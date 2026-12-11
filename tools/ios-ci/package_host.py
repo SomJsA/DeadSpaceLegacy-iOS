@@ -11,7 +11,7 @@ import struct
 import zipfile
 
 VERSION='0.89'
-BUILD='90'
+BUILD='91'
 BUNDLE_ID='dev.somjs.deadspacelegacy.nojithost'
 DEVICE_FAMILIES = {'ipad': (2,), 'universal': (1, 2)}
 SETTINGS_PLIST = 'Settings.bundle/Root.plist'

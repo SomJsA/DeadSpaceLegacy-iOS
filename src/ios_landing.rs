@@ -47,6 +47,7 @@ extern "C" {
     fn touchhle_ios_landing_take_settings() -> bool;
     fn touchhle_ios_landing_sources(included: bool, local: bool);
     fn touchhle_ios_landing_take_source() -> i32;
+    fn touchhle_ios_landing_take_test_saves(window: *mut sdl2_sys::SDL_Window) -> bool;
     fn touchhle_ios_landing_take_save_slot() -> i32;
     fn touchhle_ios_take_folder(action: *mut i32, handle: *mut *mut c_void) -> bool;
     fn touchhle_ios_coordinate_folder(
@@ -150,6 +151,7 @@ impl PreparedLaunch {
 enum FolderOutcome {
     Exported(PathBuf),
     Restored(ActiveData),
+    TestSaves(ActiveData, Option<PathBuf>),
 }
 
 struct FolderWork {
@@ -450,7 +452,21 @@ pub fn show(documents: &Path) -> Result<Option<PreparedLaunch>, String> {
                 refresh(&window, resource.as_ref(), &notice, false, included.as_ref(), &state.assets)?;
             }
             let mut play_display = crate::ios_display::RawSnapshot::default();
-            if let Some(job) = begin_folder(documents, &state, resource.as_ref()) {
+            if unsafe { touchhle_ios_landing_take_test_saves(window.raw()) } {
+                if included.is_some() {
+                    let root = documents.to_owned();
+                    let previous = state.clone();
+                    let mut preferences = HostPreferences::default();
+                    unsafe { touchhle_ios_get_portable_preferences(&mut preferences) };
+                    folder = Some(thread::spawn(move || {
+                        data::import_test_saves(&root, &previous, preferences)
+                            .map(|(next, backup)| FolderOutcome::TestSaves(next, backup))
+                            .map_err(|error| error.to_string())
+                    }));
+                    notice = localized("Importing completed test saves…", "正在导入通关测试存档…").to_owned();
+                    refresh(&window, resource.as_ref(), &notice, true, included.as_ref(), &state.assets)?;
+                }
+            } else if let Some(job) = begin_folder(documents, &state, resource.as_ref()) {
                 folder = Some(job);
                 notice = localized("Working with the Files folder…", "正在处理游戏资料夹…").to_owned();
                 refresh(&window, resource.as_ref(), &notice, true, included.as_ref(), &state.assets)?;
@@ -523,6 +539,19 @@ pub fn show(documents: &Path) -> Result<Option<PreparedLaunch>, String> {
         if folder.as_ref().is_some_and(JoinHandle::is_finished) {
             notice = match folder.take().unwrap().join() {
                 Ok(Ok(FolderOutcome::Exported(path))) => format!("{} {}", localized("Exported to", "已导出至"), path.display()),
+                Ok(Ok(FolderOutcome::TestSaves(next, backup))) => {
+                    state = next;
+                    eprintln!("[IOSHost] imported three completed test slots; backup={}", backup.is_some());
+                    if let Some(path) = backup {
+                        eprintln!("[IOSHost] original saves backup: {}", path.display());
+                        localized(
+                            "Three test slots are ready. Your previous saves are in Files → Test Save Backups.",
+                            "三档通关测试存档已就绪。原存档已转存到「文件」中的 Test Save Backups。",
+                        ).to_owned()
+                    } else {
+                        localized("Three completed test slots are ready.", "三档通关测试存档已就绪。").to_owned()
+                    }
+                }
                 Ok(Ok(FolderOutcome::Restored(next))) => {
                     state = next;
                     let status = apply_pending_preferences(documents, &mut state);

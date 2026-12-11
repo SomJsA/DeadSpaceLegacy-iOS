@@ -158,11 +158,13 @@ int32_t touchhle_ios_fps_limit_preference(void) {
 @property(nonatomic, retain) UIStackView *navigation;
 @property(nonatomic, copy) NSString *pickedPath;
 @property(nonatomic) BOOL playRequested;
+@property(nonatomic) BOOL testSavesRequested;
 @property(nonatomic) TouchHLEDisplaySnapshot playDisplay;
 @property(nonatomic) int32_t folderAction;
 - (void)chooseGame;
 - (void)startGame;
 - (void)chooseFolder:(int32_t)action;
+- (void)confirmTestSaveImport;
 @end
 
 static BOOL launcherSettingsDirty;
@@ -375,6 +377,25 @@ static UIButton *launcherSectionButton(NSString *title, UIScrollView *scroll, UI
             display.point_width, display.point_height,
             display.drawable_width, display.drawable_height,
             display.panel_width, display.panel_height);
+}
+
+- (void)confirmTestSaveImport {
+    UIViewController *root = self.window.rootViewController;
+    if (!includedGamePresent || !self.play.enabled || !root || root.presentedViewController) return;
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:localized(@"Import Test Saves", @"导入测试存档")
+        message:localized(
+            @"This switches all three story slots to completed test saves. Existing saves are copied to Test Save Backups in Files. Before continuing, back up your own saves independently, for example to iCloud Drive using Rescue Saves and Settings.",
+            @"这会将三个剧情档位切换为通关测试存档。已有存档会转存到「文件」的 Test Save Backups。继续前请自行备份现有存档，例如使用「抢救存档与设置」导出到 iCloud Drive。")
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:localized(@"Cancel", @"取消")
+        style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:localized(@"Import Three Test Slots", @"导入三档测试存档")
+        style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            (void)action;
+            self.testSavesRequested = YES;
+        }]];
+    [root presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)setHDTextEnabled:(UISwitch *)control {
@@ -918,6 +939,14 @@ bool touchhle_ios_landing_set(SDL_Window *sdlWindow, const char *text, const cha
                         handler:^(UIAction *action) { (void)action; gameSourceRequest = 2; }];
                     [items addObject:[UIMenu menuWithTitle:localized(@"Game Data", @"游戏资料") children:@[included, local]]];
                 }
+                if (includedGamePresent) {
+                    UIAction *testSaves = [UIAction actionWithTitle:localized(@"Import Test Saves", @"导入测试存档")
+                        image:nil identifier:@"launcher-import-test-saves" handler:^(UIAction *action) {
+                            (void)action;
+                            [owner confirmTestSaveImport];
+                        }];
+                    [items addObject:[UIMenu menuWithTitle:localized(@"Debug", @"调试") children:@[testSaves]]];
+                }
                 complete(items);
             }]
         ]];
@@ -1001,6 +1030,13 @@ bool touchhle_ios_landing_take_play(SDL_Window *window, TouchHLEDisplaySnapshot 
 void touchhle_ios_landing_sources(bool included, bool local) {
     includedGamePresent = included;
     localGamePresent = local;
+}
+
+bool touchhle_ios_landing_take_test_saves(SDL_Window *window) {
+    TouchHLEHostOverlay *overlay = host_overlay(touchhle_ios_window(window));
+    BOOL requested = overlay.testSavesRequested;
+    overlay.testSavesRequested = NO;
+    return requested;
 }
 
 int32_t touchhle_ios_landing_take_source(void) {

@@ -315,6 +315,18 @@ pub(crate) fn export(
     resource: Option<&LaunchResource>,
     include_textures: bool,
 ) -> Result<PathBuf> {
+    export_snapshot(state, destination, preferences, resource, include_textures, false)?
+        .ok_or_else(|| "No saved progress was found to rescue".into())
+}
+
+fn export_snapshot(
+    state: &ActiveData,
+    destination: &Path,
+    preferences: HostPreferences,
+    resource: Option<&LaunchResource>,
+    include_textures: bool,
+    allow_empty: bool,
+) -> Result<Option<PathBuf>> {
     let id = stamp()?;
     let output = destination.join(format!("Dead Space Mobile Data-{id}"));
     let temporary = destination.join(format!(".deadspace-data-{id}.partial"));
@@ -329,7 +341,11 @@ pub(crate) fn export(
         record_tree(&guest.join("Documents"), &temporary, "Progress/Documents", &mut entries)?;
         record_tree(&guest.join("Library"), &temporary, "Progress/Library", &mut entries)?;
         if resource.is_none() && entries.len() == 1 {
-            return Err("No saved progress was found to rescue".into());
+            return if allow_empty {
+                Ok(None)
+            } else {
+                Err("No saved progress was found to rescue".into())
+            };
         }
         let mut texture_tier = None;
         if let Some(source) = resource {
@@ -349,12 +365,82 @@ pub(crate) fn export(
             return Err("The portable data inventory is too large".into());
         }
         fs::rename(&temporary, &output)?;
-        Ok(output)
+        Ok(Some(output))
     })();
-    if result.is_err() {
+    if !matches!(&result, Ok(Some(_))) {
         let _ = fs::remove_dir_all(temporary);
     }
     result
+}
+
+/// Import a separate QA generation. The currently selected generation remains
+/// on disk and is also exported in the standard Files restore format.
+pub(crate) fn import_test_saves(
+    root: &Path,
+    previous: &ActiveData,
+    preferences: HostPreferences,
+) -> Result<(ActiveData, Option<PathBuf>)> {
+    let current = active(root)?;
+    if current.saves != previous.saves || current.assets != previous.assets
+        || current.pending_preferences != previous.pending_preferences
+    {
+        return Err("Active saved data changed; reopen the launcher and retry".into());
+    }
+    let backups = root.join("Test Save Backups");
+    fs::create_dir_all(&backups)?;
+    if !fs::symlink_metadata(&backups)?.is_dir() {
+        return Err("Invalid test save backup folder".into());
+    }
+    let backup = export_snapshot(previous, &backups, preferences, None, false, true)?;
+    let generations = root.join(GENERATIONS);
+    fs::create_dir_all(&generations)?;
+    if !fs::symlink_metadata(&generations)?.is_dir() {
+        return Err("Invalid data generations directory".into());
+    }
+    let id = stamp()?;
+    let stage = generations.join(format!(".{id}.pending"));
+    let imported = generations.join(id);
+    fs::create_dir(&stage)?;
+    let result = (|| {
+        let var = stage.join(SANDBOX).join("Documents/var");
+        fs::create_dir_all(&var)?;
+        let story: [(&str, &[u8]); 3] = [
+            ("CheckpointSave", include_bytes!("ios_test_saves/00_CheckpointSave.sb")),
+            ("LevelSave", include_bytes!("ios_test_saves/00_LevelSave.sb")),
+            ("SurvivalSave", include_bytes!("ios_test_saves/00_SurvivalSave.sb")),
+        ];
+        for slot in 0..3 {
+            for (name, contents) in story {
+                write_test_save(&var.join(format!("{slot:02}_{name}.sb")), contents)?;
+            }
+        }
+        let shared: [(&str, &[u8]); 3] = [
+            ("AchievementsSave.sb", include_bytes!("ios_test_saves/AchievementsSave.sb")),
+            ("Core.sb", include_bytes!("ios_test_saves/Core.sb")),
+            ("settings.sb", include_bytes!("ios_test_saves/settings.sb")),
+        ];
+        for (name, contents) in shared {
+            write_test_save(&var.join(name), contents)?;
+        }
+        fs::rename(&stage, &imported)?;
+        let next = ActiveData { saves: imported.clone(), ..previous.clone() };
+        if let Err(error) = publish(root, &next) {
+            let _ = fs::remove_dir_all(&imported);
+            return Err(error);
+        }
+        Ok((next, backup))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(stage);
+    }
+    result
+}
+
+fn write_test_save(path: &Path, contents: &[u8]) -> Result<()> {
+    let mut file = OpenOptions::new().create_new(true).write(true).open(path)?;
+    file.write_all(contents)?;
+    file.sync_all()?;
+    Ok(())
 }
 
 pub(crate) fn restore(root: &Path, backup: &Path, previous: &ActiveData) -> Result<ActiveData> {
@@ -449,4 +535,66 @@ pub(crate) fn restore(root: &Path, backup: &Path, previous: &ActiveData) -> Resu
         let _ = fs::remove_dir_all(stage);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestRoot(PathBuf);
+
+    impl TestRoot {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!("dead-space-test-saves-{}", stamp().unwrap()));
+            fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+    }
+
+    impl Drop for TestRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn completed_test_slots_switch_together_and_keep_a_restorable_backup() {
+        let root = TestRoot::new();
+        let guest = root.0.join(SANDBOX).join("Documents/var");
+        fs::create_dir_all(&guest).unwrap();
+        let original = guest.join("00_CheckpointSave.sb");
+        fs::write(&original, b"original progress").unwrap();
+        let previous = active(&root.0).unwrap();
+        let prefs = HostPreferences::default();
+        let (next, backup) = import_test_saves(&root.0, &previous, prefs).unwrap();
+        let backup = backup.unwrap();
+        assert_eq!(fs::read(backup.join("Progress/Documents/var/00_CheckpointSave.sb")).unwrap(),
+            b"original progress");
+        assert_eq!(fs::read(&original).unwrap(), b"original progress");
+        assert_eq!(next.assets, previous.assets);
+        assert_eq!(active(&root.0).unwrap().saves, next.saves);
+        let new_var = next.saves.join(SANDBOX).join("Documents/var");
+        for slot in 0..3 {
+            assert_eq!(fs::read(new_var.join(format!("{slot:02}_CheckpointSave.sb"))).unwrap(),
+                include_bytes!("ios_test_saves/00_CheckpointSave.sb"));
+            assert_eq!(fs::read(new_var.join(format!("{slot:02}_LevelSave.sb"))).unwrap(),
+                include_bytes!("ios_test_saves/00_LevelSave.sb"));
+        }
+        let restored = restore(&root.0, &backup, &next).unwrap();
+        assert_eq!(fs::read(restored.saves.join(SANDBOX).join("Documents/var/00_CheckpointSave.sb")).unwrap(),
+            b"original progress");
+    }
+
+    #[test]
+    fn unavailable_backup_preserves_the_active_save_root() {
+        let root = TestRoot::new();
+        let guest = root.0.join(SANDBOX).join("Documents/var");
+        fs::create_dir_all(&guest).unwrap();
+        fs::write(guest.join("00_CheckpointSave.sb"), b"preserve me").unwrap();
+        fs::write(root.0.join("Test Save Backups"), b"directory is unavailable").unwrap();
+        let previous = active(&root.0).unwrap();
+        assert!(import_test_saves(&root.0, &previous, HostPreferences::default()).is_err());
+        assert_eq!(active(&root.0).unwrap().saves, previous.saves);
+        assert_eq!(fs::read(guest.join("00_CheckpointSave.sb")).unwrap(), b"preserve me");
+    }
 }
