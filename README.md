@@ -4,7 +4,7 @@
 
 - [0.89-F3-R7-60FPS 公开测试版 · DATA IPA](https://github.com/SomJsA/DeadSpaceLegacy-iOS/releases/tag/ios-v0.89-F3-R7-60FPS)
 - [0.85.1-R4 历史测试版 / 0.85.1-R4 archive](https://github.com/SomJsA/DeadSpaceLegacy-iOS/releases/tag/ios-v0.85.1-R4)
-- [提报问题 / Report an issue](https://github.com/SomJsA/DeadSpaceMobile-Community/issues/new/choose)
+- [提报问题 / Report an issue](https://github.com/SomJsA/DeadSpaceMobile-Restored/issues/new/choose)
 - [AOT 构建工具 / AOT build tools](tools/ios-ci/guest_aot/README.md)
 - [0.4.2 历史实验版本 / 0.4.2 archive](https://github.com/SomJsA/DeadSpaceLegacy-iOS/releases/tag/ios-v0.4.2-experimental)
 
