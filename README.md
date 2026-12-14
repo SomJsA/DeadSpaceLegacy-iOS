@@ -1,14 +1,22 @@
-# Dead Space Mobile Compatibility Edition — iOS (AOT)
+# DeadSpaceMobile-Restored · iOS / iPadOS
 
-死亡空间移动版 · 原版跨平台兼容版。iOS／iPadOS 0.89-F3-R7-60FPS 公开测试版提前合并 R7 的「万能分辨率」，并实验性支持 iPhone Duo 内外屏和翻盖切换。原版 1.3.34 使用静态 ARM64 转译，无需 JIT。
+[下载最新版 / Latest release](https://github.com/SomJsA/DeadSpaceLegacy-iOS/releases/latest) · [全平台主页 / Project hub](https://github.com/SomJsA/DeadSpaceMobile-Restored) · [反馈问题 / Report an issue](https://github.com/SomJsA/DeadSpaceMobile-Restored/issues/new/choose)
 
-- [0.89-F3-R7-60FPS 公开测试版 · DATA IPA](https://github.com/SomJsA/DeadSpaceLegacy-iOS/releases/tag/ios-v0.89-F3-R7-60FPS)
-- [0.85.1-R4 历史测试版 / 0.85.1-R4 archive](https://github.com/SomJsA/DeadSpaceLegacy-iOS/releases/tag/ios-v0.85.1-R4)
-- [提报问题 / Report an issue](https://github.com/SomJsA/DeadSpaceMobile-Restored/issues/new/choose)
-- [AOT 构建工具 / AOT build tools](tools/ios-ci/guest_aot/README.md)
-- [0.4.2 历史实验版本 / 0.4.2 archive](https://github.com/SomJsA/DeadSpaceLegacy-iOS/releases/tag/ios-v0.4.2-experimental)
+**DATA IPA 已内置原版 1.3.34 游戏数据**，无需另外下载 [`vandal.marker`](https://github.com/SomJsA/DeadSpaceMobile-Restored/blob/main/%E5%A6%82%E4%BD%95%E8%8E%B7%E5%BE%97vandal.marker.md) 或原版 IPA。
 
-The iOS/iPadOS 0.89-F3-R7-60FPS public test brings forward R7's adaptive resolution and experimental iPhone Duo support for the inner and outer displays and transitions between them. The unsigned DATA IPA includes the original 1.3.34 game. See the release notes for known issues, sideloading, and save backups.
+**The DATA IPA includes the original 1.3.34 game data.** You don’t need to download [`vandal.marker`](https://github.com/SomJsA/DeadSpaceMobile-Restored/blob/main/%E5%A6%82%E4%BD%95%E8%8E%B7%E5%BE%97vandal.marker.md) or a separate copy of the original IPA.
+
+## 安装 / Installation
+
+1. 升级前请备份存档。从[发布页](https://github.com/SomJsA/DeadSpaceLegacy-iOS/releases/latest)下载文件名带有 `DATA` 的未签名 `.ipa`。
+2. 签名后侧载到 iPhone 或 iPad。游戏使用静态 ARM64 转译（AOT），无需开启 JIT。
+3. 如果使用 LiveContainer，请先按容器提示配置免 JIT 签名。R8 已在 iPhone SE（第 3 代）和 LiveContainer 3.8.15 上验证能进入游戏并听到声音。
+
+1. Back up your saves before updating. Download the unsigned `.ipa` with `DATA` in its name from the [release page](https://github.com/SomJsA/DeadSpaceLegacy-iOS/releases/latest).
+2. Sign and sideload it on your iPhone or iPad. The game uses ahead-of-time ARM64 translation (AOT) and runs without JIT.
+3. If you use LiveContainer, configure its JIT-Less signing first. We verified gameplay with audio in R8 on an iPhone SE (3rd generation) running LiveContainer 3.8.15.
+
+[历史版本 / Earlier releases](https://github.com/SomJsA/DeadSpaceLegacy-iOS/releases) · [AOT 构建工具 / AOT build tools](tools/ios-ci/guest_aot/README.md)
 
 感谢为 iOS 开发捐赠 Mac 和 iPhone SE（第 3 代）的玩家。 Thank you to the donors who made iOS development and device testing possible.
 
