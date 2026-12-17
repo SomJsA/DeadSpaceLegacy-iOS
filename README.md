@@ -9,6 +9,8 @@ I use AI to help develop this project and upscale some textures in the optional 
 
 **The DATA IPA includes the original 1.3.34 game data.** You don’t need to download [`vandal.marker`](https://github.com/SomJsA/DeadSpaceMobile-Restored/blob/main/%E5%A6%82%E4%BD%95%E8%8E%B7%E5%BE%97vandal.marker.md) or a separate copy of the original IPA.
 
+可选高清纹理 / Optional HD textures · [Google Drive · `vandal.marker`](https://drive.google.com/file/d/1Y3J_khnFwWAmIHUsF7dzpf3s2xiwsU7V/view?usp=sharing)
+
 ## 安装 / Installation
 
 **[English installation guide](INSTALL.md) · [中文安装教程](INSTALL.zh-CN.md)**
