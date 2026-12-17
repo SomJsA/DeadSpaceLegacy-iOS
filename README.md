@@ -2,6 +2,9 @@
 
 [下载最新版 / Latest release](https://github.com/SomJsA/DeadSpaceLegacy-iOS/releases/latest) · [全平台主页 / Project hub](https://github.com/SomJsA/DeadSpaceMobile-Restored) · [反馈问题 / Report an issue](https://github.com/SomJsA/DeadSpaceMobile-Restored/issues/new/choose)
 
+本项目使用 AI 辅助开发，部分可选高清纹理也使用了 AI 放大。[了解详情](#ai-use)  
+I use AI to help develop this project and upscale some textures in the optional HD packs. [How I use AI](#ai-use)
+
 **DATA IPA 已内置原版 1.3.34 游戏数据**，无需另外下载 [`vandal.marker`](https://github.com/SomJsA/DeadSpaceMobile-Restored/blob/main/%E5%A6%82%E4%BD%95%E8%8E%B7%E5%BE%97vandal.marker.md) 或原版 IPA。
 
 **The DATA IPA includes the original 1.3.34 game data.** You don’t need to download [`vandal.marker`](https://github.com/SomJsA/DeadSpaceMobile-Restored/blob/main/%E5%A6%82%E4%BD%95%E8%8E%B7%E5%BE%97vandal.marker.md) or a separate copy of the original IPA.
@@ -88,3 +91,27 @@ vendored `vendor/rust-sdl2` as a `[patch]` dependency (see `Cargo.toml`).
 The option `--force-composition` is enabled by default for
 `com.ea.deadspace.bv` (see `touchHLE_default_options.txt`), matching upstream
 touchHLE v0.3.0's own entry for this app.
+
+<a name="ai-use"></a>
+
+## AI 使用说明 / How I use AI
+
+**开发与文档**  
+我大量使用 AI 编程助手来编写和重构兼容层代码、分析崩溃日志、排查性能瓶颈和编写自动化测试。AI 也协助我起草文档和更新说明。
+
+**测试与发布**  
+我决定采用哪些改动、发布哪些版本。我会在真机上试玩，社区玩家也会提供存档、报告问题并复测修复。自动化测试和模拟器可以复现部分问题，但无法覆盖每款设备或每个关卡。各平台的公开源码快照可能晚于发布包。
+
+**原版游戏与高清纹理**  
+本项目基于 touchHLE 和 HyperHLE，运行原版 iOS 游戏的代码和数据。可选高清包中的部分贴图由原版纹理经 AI 模型离线放大制成。iOS 和 iPadOS 的 DATA 安装包自带原版纹理，高清纹理可另行导入。
+
+**Development and documentation**  
+I use AI coding assistants extensively to write and refactor compatibility code, analyze crash logs, investigate performance bottlenecks and write automated tests. AI also helps me draft documentation and release notes.
+
+**Testing and releases**  
+I decide which changes to keep and which builds to release. I playtest on real devices, and community players share saves, report bugs and try out fixes. Automated tests and simulators help reproduce specific issues, but they don’t cover every device or chapter. Public source snapshots may lag behind releases.
+
+**Original game and HD textures**  
+This project builds on touchHLE and HyperHLE to run the original iOS game code and data. I used AI models to upscale selected original textures offline for the optional HD packs. The iOS and iPadOS DATA IPA includes the original textures. You can import HD textures separately.
+
+[查看各档高清纹理使用的模型 / See which models were used for each HD texture tier](https://github.com/SomJsA/DeadSpaceMobile-Restored#ai-use)
