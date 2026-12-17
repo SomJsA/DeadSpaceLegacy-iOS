@@ -1,0 +1,92 @@
+name: iOS installation guides
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  link-guides:
+    if: github.repository == 'SomJsA/DeadSpaceLegacy-iOS'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Link both guides in published release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python3 {0}
+        run: |
+          import json
+          import os
+          import subprocess
+          from pathlib import Path
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          base = f"https://github.com/{repo}/blob/HEAD"
+          guides = [
+              ("English installation guide", f"{base}/INSTALL.md"),
+              ("中文安装教程", f"{base}/INSTALL.zh-CN.md"),
+          ]
+
+
+          def notes(body):
+              missing = [f"[{text}]({url})" for text, url in guides if url not in body]
+              if not missing:
+                  return body
+              nl = "\r\n" if "\r\n" in body else "\n"
+              banner = "**" + " · ".join(missing) + "**"
+              # Keep an existing GitHub alert (e.g. the b104 rollback warning) first.
+              pos = 0
+              if body.startswith("> [!"):
+                  for line in body.splitlines(keepends=True):
+                      if not line.startswith(">"):
+                          break
+                      pos += len(line)
+                  if body[pos:].startswith(nl):
+                      pos += len(nl)
+              prefix = body[:pos]
+              if prefix and not prefix.endswith(nl * 2):
+                  prefix += nl if prefix.endswith(nl) else nl * 2
+              return prefix + banner + (nl * 2 + body[pos:] if body[pos:] else "")
+
+
+          def api(path, *args, payload=None):
+              cmd = ["gh", "api", f"repos/{repo}/releases{path}", *args]
+              data = None
+              if payload is not None:
+                  cmd += ["--method", "PATCH", "--input", "-"]
+                  data = json.dumps(payload).encode()
+              return json.loads(subprocess.check_output(cmd, input=data))
+
+
+          def main():
+              if os.environ["GITHUB_EVENT_NAME"] == "release":
+                  event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
+                  ids = [int(event["release"]["id"])]
+              else:
+                  # Manual repair also covers tags created before this workflow existed.
+                  pages = api("?per_page=100", "--paginate", "--slurp")
+                  ids = [r["id"] for page in pages for r in page if not r["draft"]]
+              changed = 0
+              for release_id in ids:
+                  path = f"/{release_id}"
+                  release = api(path)
+                  if release["draft"]:
+                      continue
+                  body = release["body"] or ""
+                  updated = notes(body)
+                  if updated != body:
+                      if api(path)["body"] != release["body"]:
+                          raise RuntimeError(f"Notes changed during processing for {release_id}")
+                      result = api(path, payload={"body": updated})
+                      if result["body"] != updated:
+                          raise RuntimeError(f"Unexpected notes for {release_id}")
+                      changed += 1
+              print(f"Checked {len(ids)} releases. Updated {changed}.")
+
+
+          if __name__ == "__main__":
+              main()

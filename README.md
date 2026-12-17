@@ -11,6 +11,8 @@ I use AI to help develop this project and upscale some textures in the optional 
 
 ## 安装 / Installation
 
+**[English installation guide](INSTALL.md) · [中文安装教程](INSTALL.zh-CN.md)**
+
 1. 升级前请备份存档。从[发布页](https://github.com/SomJsA/DeadSpaceLegacy-iOS/releases/latest)下载文件名带有 `DATA` 的未签名 `.ipa`。
 2. 签名后侧载到 iPhone 或 iPad。游戏使用静态 ARM64 转译（AOT），无需开启 JIT。
 3. 如果使用 LiveContainer，请先按容器提示配置免 JIT 签名。R8 已在 iPhone SE（第 3 代）和 LiveContainer 3.8.15 上验证能进入游戏并听到声音。
