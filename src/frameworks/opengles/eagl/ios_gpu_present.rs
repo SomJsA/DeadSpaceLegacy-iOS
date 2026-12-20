@@ -62,12 +62,57 @@ pub(super) fn create_context(
     })
 }
 
+pub(super) fn can_resolve_to_layer(env: &Environment, context: id) -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    let host = env.objc.borrow::<EAGLContextHostObject>(context);
+    let permitted = *ENABLED.get_or_init(|| {
+        super::ios_msaa::permits_layer_resolve(
+            std::env::var("TOUCHHLE_IOS_MSAA_LAYER_RESOLVE").as_deref() == Ok("0"),
+            |key| std::env::var_os(key).is_some(),
+        )
+    });
+    let count = host.renderbuffer_drawable_bindings.borrow().len();
+    let compatible = host.api == super::kEAGLRenderingAPIOpenGLES2
+        || host.compositor_sharegroup.is_some();
+    let ready = permitted && compatible && !host.layer_resolve_failed
+        && !host.surface_present_failed && count == 1 && !async_producer_enabled();
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| log!(
+        "[DSmsaa] layer resolve eligible={} api={} bindings={} compatible={} permitted={} clear_depth={} async={}",
+        ready, host.api, count, compatible, permitted, super::ios_msaa::clear_requested(), async_producer_enabled()
+    ));
+    ready
+}
+
+pub(super) fn resolve_to_layer(
+    env: &mut Environment,
+    context: id,
+    drawable: id,
+    renderbuffer: GLuint,
+    frame: u64,
+    src: GLuint,
+) -> bool {
+    let es2 = env.objc.borrow::<EAGLContextHostObject>(context).api
+        == super::kEAGLRenderingAPIOpenGLES2;
+    let ok = if es2 {
+        copy_es2_surface_to_layer(env, context, drawable, renderbuffer, frame, Some(src))
+    } else {
+        copy_to_layer(env, context, drawable, renderbuffer, frame, Some(src))
+    };
+    if !ok {
+        env.objc.borrow_mut::<EAGLContextHostObject>(context).layer_resolve_failed = true;
+        log!("[DSmsaa] frame={} layer resolve failed, using ordinary resolve and copy", frame);
+    }
+    ok
+}
+
 pub(super) fn copy_to_layer(
     env: &mut Environment,
     context: id,
     drawable: id,
     renderbuffer: GLuint,
     gameplay_frame: u64,
+    resolve_from: Option<GLuint>,
 ) -> bool {
     let host = env.objc.borrow::<EAGLContextHostObject>(context);
     let Some(group) = host.compositor_sharegroup else {
@@ -109,6 +154,12 @@ pub(super) fn copy_to_layer(
             return false;
         };
         unsafe {
+            // Isolate a pre-existing error from a failed cross-context copy.
+            let pending = gles.GetError();
+            if pending != gl::NO_ERROR {
+                static WARN: std::sync::Once = std::sync::Once::new();
+                WARN.call_once(|| log!("[IOSPerf] ES1 pre-copy GL error 0x{:x}", pending));
+            }
             if gles.IsTexture(texture) == 0 {
                 log_once!("[IOSPerf] GPU layer present unavailable: compositor texture not shared");
                 return false;
@@ -116,34 +167,48 @@ pub(super) fn copy_to_layer(
             if fbo == 0 {
                 gles.GenFramebuffersOES(1, &mut fbo);
             }
-            let (mut previous_fbo, mut previous_unit, mut previous_texture) = (0, 0, 0);
-            gles.GetIntegerv(gl::FRAMEBUFFER_BINDING_OES, &mut previous_fbo);
-            gles.GetIntegerv(gl::ACTIVE_TEXTURE, &mut previous_unit);
-            gles.ActiveTexture(gl::TEXTURE0);
-            gles.GetIntegerv(gl::TEXTURE_BINDING_2D, &mut previous_texture);
-            gles.BindFramebufferOES(gl::FRAMEBUFFER_OES, fbo);
-            gles.FramebufferRenderbufferOES(
-                gl::FRAMEBUFFER_OES,
-                gl::COLOR_ATTACHMENT0_OES,
-                gl::RENDERBUFFER_OES,
-                renderbuffer,
-            );
-            let complete =
-                gles.CheckFramebufferStatusOES(gl::FRAMEBUFFER_OES) == gl::FRAMEBUFFER_COMPLETE_OES;
-            if complete {
-                gles.BindTexture(gl::TEXTURE_2D, texture);
-                gles.CopyTexSubImage2D(gl::TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
-                // The compositor consumes the texture from a different native context.
-                gles.Flush();
+            if let Some(src) = resolve_from {
+                let ok = super::ios_msaa::into_texture(
+                    gles.as_mut(), src, fbo, texture, super::ios_msaa::clear_requested(),
+                );
+                if ok {
+                    gles.Flush();
+                }
+                ok
+            } else {
+                let (mut previous_fbo, mut previous_unit, mut previous_texture) = (0, 0, 0);
+                gles.GetIntegerv(gl::FRAMEBUFFER_BINDING_OES, &mut previous_fbo);
+                gles.GetIntegerv(gl::ACTIVE_TEXTURE, &mut previous_unit);
+                gles.ActiveTexture(gl::TEXTURE0);
+                gles.GetIntegerv(gl::TEXTURE_BINDING_2D, &mut previous_texture);
+                gles.BindFramebufferOES(gl::FRAMEBUFFER_OES, fbo);
+                gles.FramebufferRenderbufferOES(
+                    gl::FRAMEBUFFER_OES,
+                    gl::COLOR_ATTACHMENT0_OES,
+                    gl::RENDERBUFFER_OES,
+                    renderbuffer,
+                );
+                let status = gles.CheckFramebufferStatusOES(gl::FRAMEBUFFER_OES);
+                let complete = status == gl::FRAMEBUFFER_COMPLETE_OES;
+                if complete {
+                    gles.BindTexture(gl::TEXTURE_2D, texture);
+                    gles.CopyTexSubImage2D(gl::TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
+                    // The compositor consumes the texture from a different native context.
+                    gles.Flush();
+                }
+                gles.BindFramebufferOES(gl::FRAMEBUFFER_OES, previous_fbo as _);
+                gles.BindTexture(gl::TEXTURE_2D, previous_texture as _);
+                gles.ActiveTexture(previous_unit as _);
+                let error = gles.GetError();
+                if !complete || error != gl::NO_ERROR {
+                    static WARN: std::sync::Once = std::sync::Once::new();
+                    WARN.call_once(|| log!(
+                        "[IOSPerf] ES1 GPU layer fallback: size={}x{} fbo=0x{:x} gl_error=0x{:x}",
+                        width, height, status, error
+                    ));
+                }
+                complete && error == gl::NO_ERROR
             }
-            gles.BindFramebufferOES(gl::FRAMEBUFFER_OES, previous_fbo as _);
-            gles.BindTexture(gl::TEXTURE_2D, previous_texture as _);
-            gles.ActiveTexture(previous_unit as _);
-            let error = gles.GetError();
-            if !complete || error != gl::NO_ERROR {
-                log_once!("[IOSPerf] GPU layer present fallback: complete={complete} gl_error=0x{error:x}");
-            }
-            complete && error == gl::NO_ERROR
         }
     };
     if fbo != 0 {
@@ -152,8 +217,9 @@ pub(super) fn copy_to_layer(
             .readback_fbo = Some(fbo);
     }
     if copied {
-        present_gpu_texture(env, drawable, dimensions, gameplay_frame);
-        log_once!("[IOSPerf] GPU layer present active: {width}x{height} shared RGB texture");
+        present_gpu_texture(env, drawable, dimensions, gameplay_frame, resolve_from.is_some());
+        static ACTIVE: std::sync::Once = std::sync::Once::new();
+        ACTIVE.call_once(|| log!("[IOSPerf] ES1 GPU layer active: {}x{} shared RGB texture", width, height));
     }
     copied
 }
@@ -261,6 +327,7 @@ pub(super) fn publish_live_sealed_surface(
                     texture,
                     trace: None,
                     guest_frame: 0,
+                    msaa_resolved: false,
                 },
             );
             true
@@ -283,6 +350,7 @@ pub(super) fn copy_es2_surface_to_layer(
     drawable: id,
     renderbuffer: GLuint,
     gameplay_frame: u64,
+    resolve_from: Option<GLuint>,
 ) -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     if !*ENABLED.get_or_init(|| std::env::var("TOUCHHLE_IOS_SURFACE_PRESENT").as_deref() == Ok("1"))
@@ -415,46 +483,55 @@ pub(super) fn copy_es2_surface_to_layer(
         }
         let mut fence = None;
         unsafe {
-            let (mut previous_fbo, mut previous_binding) = (0, 0);
-            gles.GetIntegerv(gl::FRAMEBUFFER_BINDING_OES, &mut previous_fbo);
-            gles.GetIntegerv(gl::TEXTURE_BINDING_2D, &mut previous_binding);
-            gles.BindFramebufferOES(gl::FRAMEBUFFER_OES, fbo);
-            gles.FramebufferRenderbufferOES(
-                gl::FRAMEBUFFER_OES,
-                gl::COLOR_ATTACHMENT0_OES,
-                gl::RENDERBUFFER_OES,
-                renderbuffer,
-            );
-            let status = gles.CheckFramebufferStatusOES(gl::FRAMEBUFFER_OES);
-            if status == gl::FRAMEBUFFER_COMPLETE_OES {
-                gles.BindTexture(gl::TEXTURE_2D, producer_texture.get());
-                // This is the wall time to return from the submission call.
-                // The driver can do part of the wait before this call returns.
-                timing.copy_submit = time_surface_operation(profile, || {
-                    gles.CopyTexSubImage2D(
-                        gl::TEXTURE_2D,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        dimensions.0 as _,
-                        dimensions.1 as _,
-                    );
-                });
-            }
-            gles.BindFramebufferOES(gl::FRAMEBUFFER_OES, previous_fbo as _);
-            gles.BindTexture(gl::TEXTURE_2D, previous_binding as _);
-            let error = gles.GetError();
-            if status != gl::FRAMEBUFFER_COMPLETE_OES || error != gl::NO_ERROR {
-                if async_copy && status == gl::FRAMEBUFFER_COMPLETE_OES {
-                    // A failed copy can still have queued work. Retire this
-                    // slot only after the GLES2 commands are complete.
-                    gles.Finish();
+            if let Some(src) = resolve_from {
+                let ok = super::ios_msaa::into_texture(
+                    gles.as_mut(), src, fbo, producer_texture.get(), super::ios_msaa::clear_requested(),
+                );
+                if !ok {
+                    return Err("MSAA resolve to IOSurface texture".to_owned());
                 }
-                return Err(format!(
-                    "source FBO 0x{status:x}, GPU copy error 0x{error:x}"
-                ));
+            } else {
+                let (mut previous_fbo, mut previous_binding) = (0, 0);
+                gles.GetIntegerv(gl::FRAMEBUFFER_BINDING_OES, &mut previous_fbo);
+                gles.GetIntegerv(gl::TEXTURE_BINDING_2D, &mut previous_binding);
+                gles.BindFramebufferOES(gl::FRAMEBUFFER_OES, fbo);
+                gles.FramebufferRenderbufferOES(
+                    gl::FRAMEBUFFER_OES,
+                    gl::COLOR_ATTACHMENT0_OES,
+                    gl::RENDERBUFFER_OES,
+                    renderbuffer,
+                );
+                let status = gles.CheckFramebufferStatusOES(gl::FRAMEBUFFER_OES);
+                if status == gl::FRAMEBUFFER_COMPLETE_OES {
+                    gles.BindTexture(gl::TEXTURE_2D, producer_texture.get());
+                    // This is the wall time to return from the submission call.
+                    // The driver can do part of the wait before this call returns.
+                    timing.copy_submit = time_surface_operation(profile, || {
+                        gles.CopyTexSubImage2D(
+                            gl::TEXTURE_2D,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            dimensions.0 as _,
+                            dimensions.1 as _,
+                        );
+                    });
+                }
+                gles.BindFramebufferOES(gl::FRAMEBUFFER_OES, previous_fbo as _);
+                gles.BindTexture(gl::TEXTURE_2D, previous_binding as _);
+                let error = gles.GetError();
+                if status != gl::FRAMEBUFFER_COMPLETE_OES || error != gl::NO_ERROR {
+                    if async_copy && status == gl::FRAMEBUFFER_COMPLETE_OES {
+                        // A failed copy can still have queued work. Retire this
+                        // slot only after the GLES2 commands are complete.
+                        gles.Finish();
+                    }
+                    return Err(format!(
+                        "source FBO 0x{status:x}, GPU copy error 0x{error:x}"
+                    ));
+                }
             }
             if async_copy {
                 fence = ProducerFence::create(&surface);
@@ -474,6 +551,7 @@ pub(super) fn copy_es2_surface_to_layer(
                 // A completed copy carries the same guest identity whether it
                 // publishes immediately or waits for an asynchronous fence.
                 guest_frame: gameplay_frame,
+                msaa_resolved: resolve_from.is_some(),
             },
             fence,
         ))
@@ -517,10 +595,10 @@ pub(super) fn copy_es2_surface_to_layer(
         Err(error) => {
             if async_copy {
                 env.framework_state.core_animation.async_surfaces.disable();
-            } else {
+            } else if resolve_from.is_none() {
                 host.surface_present_failed = true;
             }
-            log!("[IOSPerf] IOSurface compositor fallback: {error}");
+            log!("[IOSPerf] IOSurface compositor fallback: {}", error);
             false
         }
     }

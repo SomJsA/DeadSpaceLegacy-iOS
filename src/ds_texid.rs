@@ -104,3 +104,75 @@ pub fn parse_keys(spec: &str) -> Vec<u32> {
         })
         .collect()
 }
+
+/// The room overlay atlas is also used by opaque props and additive light
+/// shafts. Their 36-index batches must keep the guest's depth test and write
+/// mask; the historical cover/wall override otherwise draws them through the
+/// player. Match the desktop depth rule for these two atlases.
+pub fn overlay_effect_keeps_depth(
+    key: u32,
+    count: i32,
+    blend_enabled: bool,
+    blend_src: u32,
+    blend_dst: u32,
+) -> bool {
+    matches!(key, 0x56c6_2e8a | 0x7027_023c)
+        && count == 36
+        && (!blend_enabled || (blend_src == 0x0302 && blend_dst == 1))
+}
+
+#[cfg(test)]
+mod overlay_effect_depth_tests {
+    use super::overlay_effect_keeps_depth;
+
+    #[test]
+    fn captured_chapter_three_shafts_keep_depth_for_both_resource_variants() {
+        for key in [0x56c6_2e8a, 0x7027_023c] {
+            assert!(overlay_effect_keeps_depth(key, 36, true, 0x0302, 1));
+        }
+    }
+
+    #[test]
+    fn cover_and_cutout_passes_keep_their_existing_override_policy() {
+        assert!(!overlay_effect_keeps_depth(0x56c6_2e8a, 6, true, 0x0306, 0));
+        assert!(!overlay_effect_keeps_depth(
+            0x56c6_2e8a,
+            6,
+            true,
+            0x0302,
+            0x0303
+        ));
+        assert!(!overlay_effect_keeps_depth(
+            0x56c6_2e8a,
+            36,
+            true,
+            0x0302,
+            0x0303
+        ));
+        assert!(!overlay_effect_keeps_depth(
+            0x15f5_4e17,
+            36,
+            true,
+            0x0302,
+            1
+        ));
+    }
+
+    #[test]
+    fn captured_chapter_one_opaque_props_keep_depth_and_ignore_stale_blend_factors() {
+        for key in [0x56c6_2e8a, 0x7027_023c] {
+            for (src, dst) in [(0x0302, 0x0303), (0x0302, 1), (1, 0)] {
+                assert!(overlay_effect_keeps_depth(key, 36, false, src, dst));
+            }
+            assert!(!overlay_effect_keeps_depth(
+                key,
+                6,
+                false,
+                0x0302,
+                0x0303
+            ));
+            assert!(!overlay_effect_keeps_depth(key, 72, false, 1, 0));
+        }
+        assert!(!overlay_effect_keeps_depth(0xd98f_a9a2, 36, false, 1, 0));
+    }
+}

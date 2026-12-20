@@ -19,6 +19,51 @@ extern SDL_Window *SDL_GL_GetCurrentWindow(void);
 extern void *SDL_GL_GetCurrentContext(void);
 extern int SDL_GL_MakeCurrent(SDL_Window *, void *);
 
+
+// The diagnostics button captures only the live SDL drawable. Never read the
+// guest's offscreen FBO or a PBO, or keep an old drawable across scene changes.
+extern int touchhle_ios_default_framebuffer(unsigned int *framebuffer);
+extern int touchhle_ios_trial_color_size(SDL_Window *window, int *width, int *height);
+int touchhle_ios_frame_dump_read(SDL_Window *window, uint32_t x, uint32_t y,
+                                 uint32_t width, uint32_t height,
+                                 uint8_t *rgba, size_t length) {
+    if (!window || SDL_GL_GetCurrentWindow() != window || !SDL_GL_GetCurrentContext()
+        || !rgba || !width || !height || width > length / 4 / height
+        || (size_t)width * height * 4 != length) return -1;
+    int w = 0, h = 0;
+    unsigned int drawable = 0;
+    if (touchhle_ios_default_framebuffer(&drawable) != 0 || !drawable
+        || touchhle_ios_trial_color_size(window, &w, &h) != 0 || w <= 0 || h <= 0
+        || x >= (uint32_t)w || width > (uint32_t)w - x
+        || y >= (uint32_t)h || height > (uint32_t)h - y) return -2;
+    EAGLContext *context = [EAGLContext currentContext];
+    if (!context) return -3;
+    BOOL es3 = context.API == kEAGLRenderingAPIOpenGLES3;
+    if (es3) {
+        // Non-default pack parameters can redirect or overrun a tight buffer.
+        const GLenum names[] = {0x88ed, 0x0d02, 0x0d03, 0x0d04};
+        for (size_t i = 0; i < sizeof(names)/sizeof(names[0]); i++) {
+            GLint value = -1;
+            glGetIntegerv(names[i], &value);
+            if (value != 0) return -4;
+        }
+    }
+    const char *extensions = es3 ? NULL : (const char *)glGetString(GL_EXTENSIONS);
+    BOOL split = es3 || (extensions && strstr(extensions, "GL_APPLE_framebuffer_multisample"));
+    GLint bound = 0;
+    glGetIntegerv(split ? GL_READ_FRAMEBUFFER_BINDING_APPLE : GL_FRAMEBUFFER_BINDING, &bound);
+    if ((GLuint)bound != drawable) return -5;
+    GLint alignment = 0;
+    glGetIntegerv(GL_PACK_ALIGNMENT, &alignment);
+    if (alignment != 1 && alignment != 2 && alignment != 4 && alignment != 8) return -6;
+    if (alignment != 4) glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glReadPixels((GLint)x, (GLint)y, (GLsizei)width, (GLsizei)height,
+                 GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    if (alignment != 4) glPixelStorei(GL_PACK_ALIGNMENT, alignment);
+    GLenum error = glGetError();
+    return error == GL_NO_ERROR ? 0 : (int)error;
+}
+
 typedef struct ProtectedTexture {
     EAGLSharegroup *group;
     GLuint name;

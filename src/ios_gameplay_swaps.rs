@@ -37,6 +37,7 @@ pub(crate) enum PresentationPath {
     Direct = 1,
     GpuCopy = 2,
     CpuReadback = 3,
+    MsaaResolve = 5,
 }
 
 /// Completion timestamps for distinct frames submitted by the compositor.

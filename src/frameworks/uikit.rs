@@ -1012,9 +1012,10 @@ pub fn handle_events(env: &mut Environment) -> Option<Instant> {
                 echo!("User requested quit, exiting.");
                 ui_application::exit(env);
             }
-            Event::TouchesDown(..) | Event::TouchesMove(..) | Event::TouchesUp(..) => {
-                ui_touch::handle_event(env, event)
-            }
+            Event::TouchesDown(..)
+            | Event::TouchesMove(..)
+            | Event::TouchesUp(..)
+            | Event::TouchesCancelled(..) => ui_touch::handle_event(env, event),
             Event::AppWillResignActive => {
                 log!("Handling app-will-resign-active event in-process.");
                 #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]

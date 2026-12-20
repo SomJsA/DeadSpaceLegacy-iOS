@@ -36,35 +36,12 @@ fn mount_enabled(bundle: &mut FsNode, bundle_id: &str, enabled: bool) -> bool {
         log!("[DSresource-overlay] native text patch disabled; using selected bundle unchanged");
         return false;
     }
-    let mut node = bundle;
-    for part in MEMBER.split('/') {
-        let FsNode::Directory { children, .. } = node else {
-            return false;
-        };
-        let Some(child) = children.get_mut(part) else {
-            return false;
-        };
-        node = child;
-    }
-    let FsNode::File {
-        location,
-        writeable: false,
-    } = node
-    else {
+    let Some(location) = readonly_member(bundle, MEMBER) else {
         return false;
     };
     // Only inspect the one existing Chinese member. Other files, languages and
     // the user's sandbox keep their original nodes and access rules.
-    let source = match location {
-        FileLocation::Path(path) => std::fs::read(path),
-        FileLocation::IpaFileRef(file) => {
-            let mut bytes = Vec::new();
-            file.open().read_to_end(&mut bytes).map(|_| bytes)
-        }
-        FileLocation::EmbeddedFile(file) => Ok(file.0.to_vec()),
-        FileLocation::ResourceFilePath(_) => return false,
-    };
-    let source = match source {
+    let source = match read_member(location) {
         Ok(bytes) => bytes,
         Err(error) => {
             log!("[DSresource-overlay] cannot read {MEMBER}: {error}; keeping original node");
@@ -82,9 +59,34 @@ fn mount_enabled(bundle: &mut FsNode, bundle_id: &str, enabled: bool) -> bool {
         log!("[DSresource-overlay] unsupported source_sha256={source_hash}; keeping original {MEMBER}");
         return false;
     }
-    *location = FileLocation::EmbeddedFile(EmbeddedFile(PATCH));
+    *location = FileLocation::EmbeddedFile(EmbeddedFile::Static(PATCH));
     log!("[DSresource-overlay] mounted {MEMBER} bytes={} source_sha256={source_hash} patch_sha256={patch_hash}; selected IPA unchanged", PATCH.len());
     true
+}
+
+pub(super) fn readonly_member<'a>(mut node: &'a mut FsNode, member: &str) -> Option<&'a mut FileLocation> {
+    for part in member.split('/') {
+        let FsNode::Directory { children, .. } = node else {
+            return None;
+        };
+        node = children.get_mut(part)?;
+    }
+    match node {
+        FsNode::File { location, writeable: false } => Some(location),
+        _ => None,
+    }
+}
+
+pub(super) fn read_member(location: &FileLocation) -> std::io::Result<Vec<u8>> {
+    match location {
+        FileLocation::Path(path) => std::fs::read(path),
+        FileLocation::IpaFileRef(file) => {
+            let mut bytes = Vec::new();
+            file.open().read_to_end(&mut bytes).map(|_| bytes)
+        }
+        FileLocation::EmbeddedFile(file) => Ok(file.as_ref().to_vec()),
+        FileLocation::ResourceFilePath(_) => Err(std::io::ErrorKind::Unsupported.into()),
+    }
 }
 
 #[cfg(test)]
@@ -105,7 +107,7 @@ mod tests {
                             FsNode::dir().with_child(
                                 "deadspace_iphone.bin",
                                 FsNode::File {
-                                    location: FileLocation::EmbeddedFile(EmbeddedFile(bytes)),
+                                    location: FileLocation::EmbeddedFile(EmbeddedFile::Static(bytes)),
                                     writeable: false,
                                 },
                             ),
@@ -115,7 +117,7 @@ mod tests {
                             FsNode::dir().with_child(
                                 "deadspace_iphone.bin",
                                 FsNode::File {
-                                    location: FileLocation::EmbeddedFile(EmbeddedFile(
+                                    location: FileLocation::EmbeddedFile(EmbeddedFile::Static(
                                         b"other language",
                                     )),
                                     writeable: false,
@@ -127,7 +129,7 @@ mod tests {
             .with_child(
                 "untouched",
                 FsNode::File {
-                    location: FileLocation::EmbeddedFile(EmbeddedFile(b"untouched")),
+                    location: FileLocation::EmbeddedFile(EmbeddedFile::Static(b"untouched")),
                     writeable: false,
                 },
             )

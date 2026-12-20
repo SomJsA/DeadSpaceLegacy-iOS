@@ -46,6 +46,7 @@ fn main() {
         Profile::Core,
         Fallbacks::None,
         [
+            "GL_APPLE_framebuffer_multisample",
             "GL_OES_framebuffer_object",
             "GL_OES_rgb8_rgba8",
             "GL_EXT_texture_filter_anisotropic",

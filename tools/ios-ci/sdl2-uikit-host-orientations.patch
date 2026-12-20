@@ -1,0 +1,99 @@
+diff --git a/src/video/uikit/SDL_uikitappdelegate.m b/src/video/uikit/SDL_uikitappdelegate.m
+--- a/src/video/uikit/SDL_uikitappdelegate.m
++++ b/src/video/uikit/SDL_uikitappdelegate.m
+@@ -392,12 +392,17 @@
+ @interface TouchHLEUIKitSceneDelegate : UIResponder <UIWindowSceneDelegate>
+ @end
+
++extern NSUInteger touchhle_ios_host_orientation_mask(UIWindowScene *scene) __attribute__((weak_import));
++
+ @implementation TouchHLEUIKitSceneDelegate
+
+ - (UIInterfaceOrientationMask)supportedInterfaceOrientationsForWindowScene:(UIWindowScene *)windowScene
+ {
+-    if (SDL_GetHintBoolean("TOUCHHLE_IOS_PHONE_GAME_LANDSCAPE", SDL_FALSE)) {
+-        return UIInterfaceOrientationMaskLandscape;
++    if (touchhle_ios_host_orientation_mask) {
++        NSUInteger mask = touchhle_ios_host_orientation_mask(windowScene);
++        if (mask) {
++            return mask;
++        }
+     }
+     return [UIApplication.sharedApplication supportedInterfaceOrientationsForWindow:windowScene.windows.firstObject];
+ }
+@@ -525,6 +530,17 @@
+ }
+
+ #if !TARGET_OS_TV
++- (UIInterfaceOrientationMask)application:(UIApplication *)application supportedInterfaceOrientationsForWindow:(UIWindow *)window
++{
++    if (touchhle_ios_host_orientation_mask) {
++        NSUInteger mask = touchhle_ios_host_orientation_mask(window.windowScene ?: UIKit_GetWindowScene());
++        if (mask) {
++            return mask;
++        }
++    }
++    return [application supportedInterfaceOrientationsForWindow:window];
++}
++
+ - (UISceneConfiguration *)application:(UIApplication *)application configurationForConnectingSceneSession:(UISceneSession *)session
+                                options:(UISceneConnectionOptions *)options
+ {
+diff --git a/src/video/uikit/SDL_uikitwindow.m b/src/video/uikit/SDL_uikitwindow.m
+--- a/src/video/uikit/SDL_uikitwindow.m
++++ b/src/video/uikit/SDL_uikitwindow.m
+@@ -84,6 +84,10 @@
+ @end
+
+
++#if !TARGET_OS_TV
++extern NSUInteger touchhle_ios_host_orientation_mask(UIWindowScene *scene) __attribute__((weak_import));
++#endif
++
+ static int
+ SetupWindowData(_THIS, SDL_Window *window, UIWindow *uiwindow, SDL_bool created)
+ {
+@@ -91,7 +95,8 @@
+     SDL_DisplayData *displaydata = (__bridge SDL_DisplayData *) display->driverdata;
+     SDL_uikitview *view;
+
+-    CGRect frame = UIKit_ComputeViewFrame(window, displaydata.uiscreen);
++    CGRect frame = uiwindow.windowScene ? uiwindow.bounds :
++        UIKit_ComputeViewFrame(window, displaydata.uiscreen);
+     int width  = (int) frame.size.width;
+     int height = (int) frame.size.height;
+
+@@ -217,9 +222,18 @@
+         UIWindow *uiwindow = nil;
+ #if !TARGET_OS_TV
+         UIWindowScene *scene = UIKit_GetWindowScene();
+-        if (scene && data.uiscreen == scene.screen) {
++        BOOL sceneHosting = scene && touchhle_ios_host_orientation_mask &&
++            touchhle_ios_host_orientation_mask(scene) != 0;
++        if (scene && (sceneHosting || data.uiscreen == scene.screen)) {
+             uiwindow = [[SDL_uikitwindow alloc] initWithWindowScene:scene];
+-            uiwindow.frame = scene.coordinateSpace.bounds;
++#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 260000
++            if (@available(iOS 26.0, *)) {
++                uiwindow.frame = scene.effectiveGeometry.coordinateSpace.bounds;
++            } else
++#endif
++            {
++                uiwindow.frame = scene.coordinateSpace.bounds;
++            }
+         }
+ #endif
+         if (!uiwindow) {
+@@ -489,6 +503,12 @@
+         if (data == nil || data.uiwindow == nil) {
+             return UIInterfaceOrientationMaskAll;
+         }
++        if (touchhle_ios_host_orientation_mask) {
++            NSUInteger mask = touchhle_ios_host_orientation_mask(data.uiwindow.windowScene ?: UIKit_GetWindowScene());
++            if (mask) {
++                return mask;
++            }
++        }
+
+         /* Get all possible valid orientations. If the app delegate doesn't tell
+          * us, we get the orientations from Info.plist via UIApplication. */

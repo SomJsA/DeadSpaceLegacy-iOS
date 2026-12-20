@@ -12,7 +12,7 @@
             <key>Key</key>
             <string>DSHostFrameRateLimit</string>
             <key>DefaultValue</key>
-            <integer>-1</integer>
+            <integer>60</integer>
             <key>Titles</key>
             <array>
                 <string>No Software Limit</string>
@@ -20,6 +20,8 @@
                 <string>30 FPS</string>
                 <string>60 FPS</string>
                 <string>70 FPS</string>
+                <string>90 FPS</string>
+                <string>120 FPS</string>
             </array>
             <key>Values</key>
             <array>
@@ -28,6 +30,8 @@
                 <integer>30</integer>
                 <integer>60</integer>
                 <integer>70</integer>
+                <integer>90</integer>
+                <integer>120</integer>
             </array>
         </dict>
     </array>

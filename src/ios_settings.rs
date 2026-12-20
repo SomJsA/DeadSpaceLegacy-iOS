@@ -12,6 +12,8 @@ fn fps_limit_setting(preference: i32) -> FrameRateSetting {
         30 => (Some("--fps-limit=30"), "30 FPS on next launch"),
         60 => (Some("--fps-limit=60"), "60 FPS on next launch"),
         70 => (Some("--fps-limit=70"), "70 FPS on next launch"),
+        90 => (Some("--fps-limit=90"), "90 FPS on next launch"),
+        120 => (Some("--fps-limit=120"), "120 FPS on next launch"),
         -1 => (Some("--fps-limit=off"), "No Software Limit on next launch"),
         // Omit the override so the existing per-game and Documents options apply.
         _ => (None, "Use Game Options on next launch"),
@@ -44,6 +46,8 @@ mod tests {
             (30, "--fps-limit=30", "30 FPS on next launch"),
             (60, "--fps-limit=60", "60 FPS on next launch"),
             (70, "--fps-limit=70", "70 FPS on next launch"),
+            (90, "--fps-limit=90", "90 FPS on next launch"),
+            (120, "--fps-limit=120", "120 FPS on next launch"),
             (-1, "--fps-limit=off", "No Software Limit on next launch"),
         ] {
             assert_eq!(
@@ -57,7 +61,7 @@ mod tests {
     }
 
     #[test]
-    fn default_and_unknown_preferences_describe_the_existing_game_options() {
+    fn game_options_and_unknown_preferences_describe_the_existing_game_options() {
         for preference in [0, 1, 29, 71, -2, i32::MIN, i32::MAX] {
             assert_eq!(
                 fps_limit_setting(preference),

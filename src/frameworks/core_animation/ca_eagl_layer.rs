@@ -431,6 +431,12 @@ pub(crate) fn gpu_texture_for_present(
     let mut gl = env.window.as_mut()?.make_internal_gl_ctx_current();
     let mut texture = host.gles_texture.unwrap_or(0);
     unsafe {
+        // A pending compositor error says nothing about this allocation.
+        let pending = gl.GetError();
+        if pending != gl::NO_ERROR {
+            static WARN: std::sync::Once = std::sync::Once::new();
+            WARN.call_once(|| log!("[DSGpuPresent] pre-allocation GL error 0x{:x}", pending));
+        }
         if texture == 0 {
             gl.GenTextures(1, &mut texture);
             if texture == 0 {
@@ -463,7 +469,9 @@ pub(crate) fn gpu_texture_for_present(
         gl.Flush();
         let error = gl.GetError();
         if error != gl::NO_ERROR {
-            log_once!("[DSGpuPresent] compositor texture allocation failed: 0x{error:x}");
+            static WARN: std::sync::Once = std::sync::Once::new();
+            WARN.call_once(|| log!("[DSGpuPresent] compositor texture {}x{} allocation failed: 0x{:x}",
+                                   dimensions.0, dimensions.1, error));
             return None;
         }
         gl.Flush();
@@ -477,6 +485,7 @@ pub(crate) fn present_gpu_texture(
     layer: id,
     dimensions: (u32, u32),
     guest_frame: u64,
+    msaa_resolved: bool,
 ) {
     clear_async_surface(env, layer);
     let host = env.objc.borrow_mut::<CALayerHostObject>(layer);
@@ -484,6 +493,7 @@ pub(crate) fn present_gpu_texture(
     host.surface_frame = None;
     host.presented_gpu_size = Some(dimensions);
     host.presented_legacy_guest_frame = guest_frame;
+    host.presented_msaa_resolved = msaa_resolved;
     host.gles_texture_is_up_to_date = true;
 }
 

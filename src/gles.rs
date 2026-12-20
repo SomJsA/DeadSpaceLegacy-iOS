@@ -129,6 +129,8 @@ use gles2_native::GLES2NativeContext;
 use gles2_on_gl3::GLES2OnGL3Context;
 use gles3_native::GLES3NativeContext;
 use gles3_on_gl3::GLES3OnGL3Context;
+#[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+pub use gles_generic::GuestGles;
 pub use gles_generic::GLESContext;
 pub use gles_generic::GLES;
 

@@ -494,6 +494,15 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
     if swap_content.live_draw.is_some() {
         crate::ios_surface_present::live_direct_compositor_swap_started();
     }
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    let _swap_returned = {
+        let mut frame = swap_content.guest_frame;
+        if crate::ios_frame_dump::remaining() > 0 && swap_content.live_source_size.is_some() {
+            frame = frame.max(crate::ios_surface_present::pending_compositor_frame().unwrap_or(0));
+        }
+        window.swap_window_for_frame(Some(frame))
+    };
+    #[cfg(not(all(target_os = "ios", feature = "ios-perf-3x")))]
     let _swap_returned = window.swap_window();
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     if _swap_returned {
@@ -910,11 +919,13 @@ unsafe fn composite_layer_recursive(
                         swap_content.live_source_size = Some(frame.dimensions);
                     }
                 }
-                (frame.guest_frame, PresentationPath::GpuCopy, Some(frame.dimensions))
+                let path = if frame.msaa_resolved { PresentationPath::MsaaResolve } else { PresentationPath::GpuCopy };
+                (frame.guest_frame, path, Some(frame.dimensions))
             } else if let Some((_, width, height)) = host_obj.presented_pixels.as_ref() {
                 (host_obj.presented_legacy_guest_frame, PresentationPath::CpuReadback, Some((*width, *height)))
             } else if let Some(size) = host_obj.presented_gpu_size {
-                (host_obj.presented_legacy_guest_frame, PresentationPath::GpuCopy, Some(size))
+                let path = if host_obj.presented_msaa_resolved { PresentationPath::MsaaResolve } else { PresentationPath::GpuCopy };
+                (host_obj.presented_legacy_guest_frame, path, Some(size))
             } else {
                 (0, PresentationPath::Unknown, None)
             };

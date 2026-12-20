@@ -1330,12 +1330,17 @@ fn CGContextShowGlyphsAtPoint(
     } else {
         (x, y)
     };
+    let atlas_scale = crate::font::ds_atlas::scale(
+        env.bundle.bundle_identifier(),
+        std::env::var("TOUCHHLE_DS_CG_GLYPH_SCALE").ok().as_deref(),
+    );
     rusttype_font.draw_glyphs(
         font_size,
         glyph_ids,
         (draw_x, draw_y),
         text_transform,
         glyph_fix,
+        atlas_scale,
         |raster_glyph| {
             uikit::ui_font::draw_font_glyph(
                 &mut drawer,

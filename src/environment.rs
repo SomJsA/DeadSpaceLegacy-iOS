@@ -10,6 +10,8 @@
 
 pub mod app_picker;
 mod ds_carrie_patch;
+#[cfg(all(target_os = "ios", feature = "ios-perf-3x", feature = "cpu-aot-strict"))]
+mod ios_stall;
 mod mutex;
 mod nullable_box;
 
@@ -473,7 +475,7 @@ impl Environment {
                 None
             };
             let window_title = if bundle.bundle_identifier() == "com.ea.deadspace.bv" {
-                "DeadSpace IOS移植".to_string()
+                "DeadSpaceMobile-Restored".to_string()
             } else {
                 format!(
                     "{} (touchHLE {}{}{})",
@@ -1550,6 +1552,12 @@ impl Environment {
         crate::ds_game_clock::prime(&mut self);
         #[cfg(target_os = "ios")]
         crate::ds_loading_mask::prime(&mut self);
+        #[cfg(target_os = "ios")]
+        crate::ds_native_dialogue::prime(&mut self);
+        #[cfg(target_os = "ios")]
+        crate::ds_portrait_orientation::prime(&mut self);
+        #[cfg(target_os = "ios")]
+        crate::fs::ds_portrait_menu::prime(&mut self);
         #[cfg(all(target_os = "ios", target_abi = "sim", not(feature = "cpu-aot-strict")))]
         crate::ds_splash_trace::prime(&mut self);
         // Verify the untouched original projection function before patching it.
@@ -1859,8 +1867,12 @@ impl Environment {
 
         #[cfg(target_os = "ios")]
         if matches!(error, cpu::CpuError::Breakpoint)
-            && (crate::ds_game_clock::handle_breakpoint(self)
+            && (crate::ds_ios_menu::breakpoint(self)
+                || crate::ds_game_clock::handle_breakpoint(self)
                 || crate::ds_loading_mask::handle_breakpoint(self)
+                || crate::ds_portrait_orientation::handle_breakpoint(self)
+                || crate::ds_native_dialogue::handle_breakpoint(self)
+                || crate::ds_chapter_paging::handle_breakpoint(self)
                 || crate::ds_camera_projection::handle_breakpoint(self)
                 || crate::ds_shader_projection::handle_breakpoint(self)
                 || crate::ds_chapter_overlay::handle_breakpoint(self)
@@ -2550,7 +2562,7 @@ impl Environment {
                                 host_sem.value
                             );
                             host_sem.value -= 1;
-                            host_sem.waiting.remove(&self.current_thread);
+                            host_sem.waiting.remove(&thread_id);
                             self.threads[thread_id].blocked_by = ThreadBlock::NotBlocked;
                             return thread_id;
                         }

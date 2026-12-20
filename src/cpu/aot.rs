@@ -339,6 +339,17 @@ pub(super) struct AotCpu {
     hotspots: Option<Hotspots>,
     direct_reads: bool,
     cache_boundaries: bool,
+    short_copies: bool,
+}
+
+// Read once per CPU. Keep the old dispatcher and memcpy independently
+// selectable for paired runs, without checking the environment per block.
+fn strict_fast_path(name: &str) -> bool {
+    match std::env::var(name).as_deref() {
+        Ok("1") => true,
+        Err(std::env::VarError::NotPresent) => cfg!(all(target_os = "ios", feature = "ios-perf-3x")),
+        _ => false,
+    }
 }
 
 impl AotCpu {
@@ -356,6 +367,14 @@ impl AotCpu {
                 sample_pages
             );
         }
+        let cache_boundaries = strict_fast_path("TOUCHHLE_DS_AOT_BOUNDARY_CACHE");
+        let short_copies = strict_fast_path("TOUCHHLE_DS_AOT_SHORT_COPY");
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        log!(
+            "[DSAOT] cache_boundaries={} short_copies={}",
+            cache_boundaries,
+            short_copies && !count_memory,
+        );
         Self {
             context: AotContext::new(),
             abi_version: linked_abi_version(),
@@ -372,8 +391,8 @@ impl AotCpu {
                     ..AotProfile::default()
                 })
             }),
-            cache_boundaries: std::env::var("TOUCHHLE_DS_AOT_BOUNDARY_CACHE").as_deref()
-                == Ok("1"),
+            cache_boundaries,
+            short_copies,
         }
     }
 
@@ -488,13 +507,17 @@ impl AotCpu {
             memory: std::ptr::null_mut(),
             read: if COUNT {
                 read_memory_counted
+            } else if self.short_copies {
+                read_memory::<true>
             } else {
-                read_memory
+                read_memory::<false>
             },
             write: if COUNT {
                 write_memory_counted
+            } else if self.short_copies {
+                write_memory::<true>
             } else {
-                write_memory
+                write_memory::<false>
             },
             ticks_left: budget,
             svc_number: 0,
@@ -634,6 +657,10 @@ impl AotCpu {
             }
             match status {
                 CONTINUE if frame.ticks_left < before => {
+                    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+                    if key == 0x0016_d42c {
+                        log_once!("[DSAOT] dispatched Chapter 3 ARM case 0x0016d42c");
+                    }
                     if !self.reported_translation {
                         self.reported_translation = true;
                         log!("[DSAOT] first statically translated instructions completed: pc={pc:#010x} thumb={thumb}");
@@ -855,7 +882,7 @@ unsafe extern "C" fn read_memory_counted(
         return u32::from(size == 0);
     };
     let result = unsafe {
-        read_memory(
+        read_memory::<false>(
             std::ptr::from_mut(&mut memory.base).cast(),
             address,
             dst,
@@ -876,7 +903,7 @@ unsafe extern "C" fn write_memory_counted(
         return u32::from(size == 0);
     };
     let result = unsafe {
-        write_memory(
+        write_memory::<false>(
             std::ptr::from_mut(&mut memory.base).cast(),
             address,
             src,
@@ -937,7 +964,28 @@ pub unsafe extern "C" fn ds_aot_exclusive_validate_arm(
 }
 
 // The generator supplies local native buffers, never pointers into guest memory.
-unsafe extern "C" fn read_memory(
+// AOT loads/stores usually cross the C callback ABI one word at a time.
+// Use byte pointers even for constant sizes: neither end has to be aligned.
+// Both callbacks first validate the entire transfer, including the null stub.
+#[inline(always)]
+unsafe fn copy_transfer<const SHORT: bool>(src: *const u8, dst: *mut u8, len: usize) {
+    use std::ptr::copy_nonoverlapping as copy;
+    unsafe {
+        if SHORT {
+            match len {
+                4 => return copy(src, dst, 4),
+                1 => return copy(src, dst, 1),
+                2 => return copy(src, dst, 2),
+                8 => return copy(src, dst, 8),
+                16 => return copy(src, dst, 16),
+                _ => {}
+            }
+        }
+        copy(src, dst, len);
+    }
+}
+
+unsafe extern "C" fn read_memory<const SHORT: bool>(
     memory: *mut c_void,
     address: u32,
     dst: *mut u8,
@@ -957,11 +1005,11 @@ unsafe extern "C" fn read_memory(
     if bytes.len() != size as usize {
         return 0;
     }
-    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
+    unsafe { copy_transfer::<SHORT>(bytes.as_ptr(), dst, bytes.len()) };
     1
 }
 
-unsafe extern "C" fn write_memory(
+unsafe extern "C" fn write_memory<const SHORT: bool>(
     memory: *mut c_void,
     address: u32,
     src: *const u8,
@@ -991,7 +1039,7 @@ unsafe extern "C" fn write_memory(
     if dst.len() != size as usize {
         return 0;
     }
-    unsafe { std::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), dst.len()) };
+    unsafe { copy_transfer::<SHORT>(src, dst.as_mut_ptr(), dst.len()) };
     1
 }
 
@@ -1070,10 +1118,10 @@ mod tests {
             assert_eq!(base.add(0x1001).cast::<[u8; 2]>().read(), [0x31, 0x72]);
             assert_eq!(*base.add(u32::MAX as usize), 0xc3);
             let mut bytes = [0xff; 4];
-            assert_eq!(read_memory(pointer, 3, bytes.as_mut_ptr(), 4), 1);
+            assert_eq!(read_memory::<false>(pointer, 3, bytes.as_mut_ptr(), 4), 1);
             assert_eq!(bytes, [0; 4]);
-            assert_eq!(read_memory(pointer, 0x0fff, bytes.as_mut_ptr(), 4), 0);
-            assert_eq!(read_memory(pointer, u32::MAX, bytes.as_mut_ptr(), 2), 0);
+            assert_eq!(read_memory::<false>(pointer, 0x0fff, bytes.as_mut_ptr(), 4), 0);
+            assert_eq!(read_memory::<false>(pointer, u32::MAX, bytes.as_mut_ptr(), 2), 0);
         }
         memory.direct_reads = false;
         let mut counters = AotCounters::default();
@@ -1198,18 +1246,18 @@ mod tests {
         let payload = [0xc0, 0xde, 0x12, 0x34];
         let mut out = [0xff_u8; 4];
         unsafe {
-            assert_eq!(write_memory(pointer, 3, payload.as_ptr(), 4), 1);
-            assert_eq!(read_memory(pointer, 3, out.as_mut_ptr(), 4), 1);
+            assert_eq!(write_memory::<false>(pointer, 3, payload.as_ptr(), 4), 1);
+            assert_eq!(read_memory::<false>(pointer, 3, out.as_mut_ptr(), 4), 1);
             assert_eq!(
                 out, [0; 4],
                 "NULL-region writes must not alter the read stub"
             );
             ds_aot_exclusive_set(pointer, 0x0fff, 4);
             assert_eq!(ds_aot_exclusive_test_clear(pointer, 0x0fff, 4), 1);
-            assert_eq!(write_memory(pointer, 0x0fff, payload.as_ptr(), 4), 0);
+            assert_eq!(write_memory::<false>(pointer, 0x0fff, payload.as_ptr(), 4), 0);
             assert_eq!(ds_aot_exclusive_test_clear(pointer, 0x0fff, 4), 0);
             out.fill(0xa5);
-            assert_eq!(read_memory(pointer, 0x0fff, out.as_mut_ptr(), 4), 0);
+            assert_eq!(read_memory::<false>(pointer, 0x0fff, out.as_mut_ptr(), 4), 0);
             assert_eq!(out, [0xa5; 4]);
         }
     }
@@ -1635,6 +1683,7 @@ mod tests {
     fn block_return_to_earlier_pc_reenters_validated_dispatch() {
         use std::cell::Cell;
         let mut cpu = AotCpu::new(false);
+        cpu.cache_boundaries = false;
         cpu.abi_version = BLOCK_ABI_VERSION;
         let mut mem = Mem::new();
         cpu.context.regs[Cpu::PC] = 0x1000;
@@ -1725,6 +1774,90 @@ mod tests {
             CpuState::Svc(17)
         );
         assert_eq!((cpu.context.regs[Cpu::PC], ticks), (0x1004, 1));
+    }
+
+    #[test]
+    fn short_transfers_match_generic_for_unaligned_and_guarded_memory() {
+        let mut mem = Mem::new();
+        mem.set_null_segment_size(0x1000);
+        let mut reserve = Some((0x2000, 4));
+        let mut bridge = MemoryBridge {
+            mem: &mut mem,
+            reservation: &mut reserve,
+            direct_reads: false,
+        };
+        let pointer = std::ptr::from_mut(&mut bridge).cast();
+        let payload = std::array::from_fn::<_, 68, _>(|i| (i * 17) as u8);
+        for size in [0, 1, 2, 3, 4, 5, 8, 12, 16, 31, 32, 64] {
+            for addr in [3, 0xfff, 0x1001, 0x1ffe, u32::MAX - 3, u32::MAX] {
+                let valid = size == 0
+                    || if addr < 0x1000 {
+                        size <= 0x1000 - addr
+                    } else {
+                        addr.checked_add(size - 1).is_some()
+                    };
+                let mut reference = [0xa5; 68];
+                let mut short = reference;
+                unsafe {
+                    let source = payload.as_ptr().add(1);
+                    let zero = [0; 68];
+                    assert_eq!(
+                        write_memory::<false>(pointer, addr, source, size),
+                        valid as u32
+                    );
+                    assert_eq!(
+                        read_memory::<false>(pointer, addr, reference.as_mut_ptr().add(1), size),
+                        valid as u32
+                    );
+                    assert_eq!(
+                        write_memory::<false>(pointer, addr, zero.as_ptr(), size),
+                        valid as u32
+                    );
+                    assert_eq!(
+                        write_memory::<true>(pointer, addr, source, size),
+                        valid as u32
+                    );
+                    assert_eq!(
+                        read_memory::<true>(pointer, addr, short.as_mut_ptr().add(1), size),
+                        valid as u32
+                    );
+                }
+                assert_eq!(short, reference, "addr={addr:#x} size={size}");
+                assert_eq!(short[0], 0xa5);
+                assert_eq!(
+                    &short[size as usize + 1..],
+                    &[0xa5; 68][size as usize + 1..]
+                );
+            }
+        }
+        assert_eq!(reserve, Some((0x2000, 4)));
+    }
+
+    #[test]
+    fn cached_range_stops_before_a_corrupt_thunk() {
+        let mut cpu = AotCpu::new(false);
+        cpu.abi_version = BLOCK_ABI_VERSION;
+        cpu.cache_boundaries = true;
+        let mut mem = Mem::new();
+        cpu.context.regs[Cpu::PC] = 0x1000;
+        let mut ticks = 6;
+        let result = cpu.run_with::<false, false, false>(
+            &mut mem,
+            Some(&mut ticks),
+            |_, key| (key == 0x1008).then_some(HostThunk::Corrupt(Some(0xdeadbeef))),
+            |pc| (pc < 0x1008).then_some(0x1008),
+            block_fixture,
+        );
+        assert!(matches!(
+            result,
+            CpuState::Error(CpuError::AotStrictFault {
+                pc: 0x1008,
+                encoding: Some(0xdeadbeef),
+                reason: "registered linker thunk differs",
+                ..
+            })
+        ));
+        assert_eq!(ticks, 4);
     }
 
     #[test]

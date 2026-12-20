@@ -4,6 +4,7 @@ use crate::gles::gles11_raw as gl;
 use crate::ios_launcher_storage::{self as storage, LaunchResource};
 use crate::ios_data_folder::{self as data, ActiveData, HostPreferences};
 use crate::ios_save_editor;
+use crate::ios_display_policy::{DisplayGeometry, PlayOrientation};
 use crate::ios_settings::current_fps_limit_setting;
 use std::ffi::{c_char, c_void, CStr, CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
@@ -28,16 +29,14 @@ extern "C" {
         path: *mut c_char,
         capacity: usize,
     ) -> bool;
-    fn touchhle_ios_landing_take_play(
-        window: *mut sdl2_sys::SDL_Window,
-        display: *mut crate::ios_display::RawSnapshot,
-    ) -> bool;
+    fn touchhle_ios_landing_take_play(window: *mut sdl2_sys::SDL_Window) -> bool;
     fn touchhle_ios_landing_sync_window(
         window: *mut sdl2_sys::SDL_Window,
         phase: *const c_char,
     ) -> bool;
     fn touchhle_ios_landing_diagnose(window: *mut sdl2_sys::SDL_Window, phase: *const c_char);
-    fn touchhle_ios_landing_uses_phone_landscape() -> bool;
+    fn touchhle_ios_landing_required_axis(window: *mut sdl2_sys::SDL_Window) -> u32;
+    fn touchhle_ios_landing_request_orientation(window: *mut sdl2_sys::SDL_Window);
     fn touchhle_ios_landing_capture_display(
         window: *mut sdl2_sys::SDL_Window,
         display: *mut crate::ios_display::RawSnapshot,
@@ -46,6 +45,7 @@ extern "C" {
     fn touchhle_ios_landing_tier() -> i32;
     fn touchhle_ios_landing_take_settings() -> bool;
     fn touchhle_ios_landing_sources(included: bool, local: bool);
+    fn touchhle_ios_marker_menu(window: *mut sdl2_sys::SDL_Window, mask: i32, selected: i32, busy: bool);
     fn touchhle_ios_landing_take_source() -> i32;
     fn touchhle_ios_landing_take_test_saves(window: *mut sdl2_sys::SDL_Window) -> bool;
     fn touchhle_ios_landing_take_save_slot() -> i32;
@@ -68,6 +68,13 @@ extern "C" {
     ) -> bool;
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn touchhle_graphics_guide(length: *mut usize) -> *const u8 {
+    let html = include_bytes!("graphics-guide.html");
+    unsafe { *length = html.len(); }
+    html.as_ptr()
+}
+
 type ImportJob = JoinHandle<Result<LaunchResource, String>>;
 
 fn localized<'a>(english: &'a str, chinese: &'a str) -> &'a str {
@@ -85,34 +92,41 @@ pub(crate) fn pump_runloop(seconds: f64) {
     unsafe { touchhle_ios_pump_runloop(seconds) };
 }
 
-fn prepare_phone_landscape(window: &sdl2::video::Window) -> Option<crate::ios_display_policy::DisplayGeometry> {
-    const ORIENTATIONS: &str = "SDL_IOS_ORIENTATIONS";
-    let previous = sdl2::hint::get(ORIENTATIONS);
-    sdl2::hint::set(ORIENTATIONS, "LandscapeLeft LandscapeRight");
-    unsafe { crate::ios_display::touchhle_ios_landing_request_phone_landscape(window.raw()) };
+fn prepare_play_display(
+    window: &sdl2::video::Window,
+) -> Option<(DisplayGeometry, Option<PlayOrientation>)> {
+    sync_launcher_window(window);
+    let mut last_required = required_axis(window.raw());
+    request_orientation(window.raw());
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         sync_launcher_window(window);
+        let required = required_axis(window.raw());
+        if required != last_required {
+            last_required = required;
+            request_orientation(window.raw());
+        }
         let mut display = crate::ios_display::RawSnapshot::default();
         if unsafe { touchhle_ios_landing_capture_display(window.raw(), &mut display) } {
-            if let Some(geometry) = display.geometry().filter(|geometry| geometry.is_landscape_play()) {
-                eprintln!("[IOSHost] phone-landscape ready {}", geometry.summary());
-                return Some(geometry);
+            if let Some(geometry) = display.geometry().filter(|g| PlayOrientation::accepts(required, g)) {
+                eprintln!("[IOSHost] play-display ready required={required:?} {}", geometry.summary());
+                return Some((geometry, required));
             }
         }
         if Instant::now() >= deadline {
-            break;
+            eprintln!("[IOSHost] play-display unsettled required={required:?}");
+            return None;
         }
         pump_runloop(0.025);
     }
+}
 
-    if let Some(previous) = previous {
-        sdl2::hint::set(ORIENTATIONS, &previous);
-    } else {
-        unsafe { sdl2_sys::SDL_ResetHint(c"SDL_IOS_ORIENTATIONS".as_ptr()) };
-    }
-    eprintln!("[IOSHost] phone-landscape deferred: landscape scene and window did not settle");
-    None
+pub(crate) fn required_axis(window: *mut sdl2_sys::SDL_Window) -> Option<PlayOrientation> {
+    PlayOrientation::required(unsafe { touchhle_ios_landing_required_axis(window) })
+}
+
+pub(crate) fn request_orientation(window: *mut sdl2_sys::SDL_Window) {
+    unsafe { touchhle_ios_landing_request_orientation(window) };
 }
 
 /// Align the guest output window before creating its EAGL view.
@@ -128,21 +142,21 @@ type FolderJob = JoinHandle<Result<FolderOutcome, String>>;
 pub struct PreparedLaunch {
     pub resource: LaunchResource,
     pub data_root: PathBuf,
-    play_display: Option<crate::ios_display_policy::DisplayGeometry>,
+    play_display: Option<(DisplayGeometry, Option<PlayOrientation>)>,
 }
 
 impl PreparedLaunch {
     pub fn configure_display(&self, args: &mut Vec<String>) {
-        if crate::ios_display::configure(args, self.play_display)
-            && unsafe { touchhle_ios_landing_uses_phone_landscape() }
-        {
-            crate::ios_display::enable_phone_landscape();
-            // The guest direction is fixed for this Play session. UIKit can
-            // rotate the physical display between its two landscape directions.
-            let orientation = match self.play_display.map(|display| display.orientation) {
-                Some(3) => "--landscape-right",
-                _ => "--landscape-left",
-            };
+        let (display, required) = self.play_display.unzip();
+        if !crate::ios_display::configure(args, display, required.flatten()) {
+            return;
+        }
+        // Bind the guest's initial coordinate space to the Play snapshot.
+        // Native scene rotation and fold transitions are independent of it.
+        args.retain(|arg| {
+            !matches!(arg.as_str(), "--landscape-left" | "--landscape-right" | "--upside-down")
+        });
+        if let Some(orientation) = display.and_then(|display| display.guest_orientation_argument()) {
             args.push(orientation.to_owned());
         }
     }
@@ -247,6 +261,10 @@ fn save_event(window: &sdl2::video::Window, documents: &Path, saves: &Path) -> O
         return None;
     }
     match ios_save_editor::read(&root, slot as u8) {
+        Ok(fields) if slot == 3 && fields.is_empty() => Some(localized(
+            "No settings.sb yet. Start the game and save once, then reopen the editor.",
+            "还没有 settings.sb。请先进游戏保存一次，再打开共享设置。",
+        ).to_owned()),
         Ok(fields) if fields.is_empty() => Some(localized("No editable fields are present in this save.", "此存档没有已写入的可编辑字段。").to_owned()),
         Ok(fields) => {
             if let Ok(json) = serde_json::to_vec(&fields).map_err(std::io::Error::other)
@@ -300,6 +318,8 @@ fn refresh(
             Some("--fps-limit=30") => "下次启动使用 30 FPS",
             Some("--fps-limit=60") => "下次启动使用 60 FPS",
             Some("--fps-limit=70") => "下次启动使用 70 FPS",
+            Some("--fps-limit=90") => "下次启动使用 90 FPS",
+            Some("--fps-limit=120") => "下次启动使用 120 FPS",
             Some("--fps-limit=off") => "下次启动使用无上限",
             _ => "下次启动沿用游戏设置",
         }
@@ -312,6 +332,8 @@ fn refresh(
             return Err("Could not attach the mobile launcher".into());
         }
         touchhle_ios_landing_controls(window.raw(), resource.is_some(), importing);
+        let active = resource.and_then(|r| r.textures.as_ref()).and_then(|t| t.tier.parse().ok()).unwrap_or(0);
+        touchhle_ios_marker_menu(window.raw(), if included.is_some() { storage::marker_levels(asset_root) } else { -1 }, active, importing);
         touchhle_ios_landing_sources(
             included.is_some(),
             storage::selected(asset_root).is_ok_and(|resource| resource.is_some()),
@@ -331,6 +353,11 @@ fn picked_path(window: &sdl2::video::Window) -> Option<PathBuf> {
 }
 
 pub fn show(documents: &Path) -> Result<Option<PreparedLaunch>, String> {
+    #[cfg(feature = "ios-perf-3x")]
+    {
+        extern "C" { fn touchhle_ios_allow_frame_dump_control(); }
+        unsafe { touchhle_ios_allow_frame_dump_control() };
+    }
     let (mut state, mut notice) = match data::active(documents) {
         Ok(state) => (state, String::new()),
         Err(error) => (
@@ -357,32 +384,41 @@ pub fn show(documents: &Path) -> Result<Option<PreparedLaunch>, String> {
             included.clone()
         }
     };
-    // The controlled simulator game workflow has no human to press Play.
-    #[cfg(target_abi = "sim")]
-    if std::env::var("TOUCHHLE_IOS_AUTO_LAUNCH").as_deref() == Ok("1") {
-        if let Some(resource) = resource {
-            storage::inspect_ipa(&resource.ipa).map_err(|e| e.to_string())?;
-            return Ok(Some(PreparedLaunch {
-                resource,
-                data_root: state.saves,
-                play_display: crate::ios_display::capture_active_source(),
-            }));
-        }
-    }
-
     let sdl = sdl2::init()?;
     let video = sdl.video()?;
     video.gl_attr().set_context_profile(sdl2::video::GLProfile::GLES);
     video.gl_attr().set_context_version(1, 1);
     sdl2::hint::set("SDL_TOUCH_MOUSE_EVENTS", "0");
     sdl2::hint::set("SDL_MOUSE_TOUCH_EVENTS", "0");
-    let window = video
-        .window("Dead Space No-JIT", 768, 1024)
-        .fullscreen()
+    let display_enabled = crate::ios_display::enabled();
+    let mut builder = video.window("Dead Space No-JIT", 768, 1024);
+    if display_enabled {
+        crate::ios_display::activate_scene();
+        builder.fullscreen_desktop().allow_highdpi();
+    } else {
+        builder.fullscreen();
+    }
+    let window = builder
         .opengl()
         .build()
         .map_err(|e| e.to_string())?;
     let _ = sync_launcher_window(&window);
+    // The simulator automation uses the same settled Play geometry as the
+    // interactive path and can still opt out of the R7 display explicitly.
+    #[cfg(target_abi = "sim")]
+    if std::env::var("TOUCHHLE_IOS_AUTO_LAUNCH").as_deref() == Ok("1") {
+        if let Some(resource) = resource {
+            storage::inspect_ipa(&resource.ipa).map_err(|e| e.to_string())?;
+            let play_display = if display_enabled {
+                Some(prepare_play_display(&window).ok_or("Simulator launch display did not settle")?)
+            } else {
+                None
+            };
+            #[cfg(feature = "ios-perf-3x")]
+            crate::ios_frame_dump::configure(documents);
+            return Ok(Some(PreparedLaunch {resource, data_root: state.saves, play_display}));
+        }
+    }
     let context = window.gl_create_context()?;
     window.gl_make_current(&context)?;
     gl::load_with(|name| video.gl_get_proc_address(name).cast());
@@ -438,7 +474,14 @@ pub fn show(documents: &Path) -> Result<Option<PreparedLaunch>, String> {
         if import.is_none() && folder.is_none() {
             let source = unsafe { touchhle_ios_landing_take_source() };
             if source != 0 {
-                notice = match storage::choose_source(&state.assets, included.as_ref(), source == 1) {
+                let choice = if source >= 10 {
+                    let tier = match source { 12 => "2", 14 => "4", _ => "original" };
+                    included.as_ref().ok_or_else(|| Box::<dyn std::error::Error>::from("No bundled IPA"))
+                        .and_then(|base| storage::choose_mobile_tier(&state.assets, base, tier))
+                } else {
+                    storage::choose_source(&state.assets, included.as_ref(), source == 1)
+                };
+                notice = match choice {
                     Ok(chosen) => {
                         resource = Some(chosen);
                         String::new()
@@ -451,8 +494,7 @@ pub fn show(documents: &Path) -> Result<Option<PreparedLaunch>, String> {
                 notice = message;
                 refresh(&window, resource.as_ref(), &notice, false, included.as_ref(), &state.assets)?;
             }
-            let mut play_display = crate::ios_display::RawSnapshot::default();
-            if unsafe { touchhle_ios_landing_take_test_saves(window.raw()) } {
+                if unsafe { touchhle_ios_landing_take_test_saves(window.raw()) } {
                 if included.is_some() {
                     let root = documents.to_owned();
                     let previous = state.clone();
@@ -475,46 +517,44 @@ pub fn show(documents: &Path) -> Result<Option<PreparedLaunch>, String> {
                 let tier = match unsafe { touchhle_ios_landing_tier() } {
                     0 => "original",
                     4 => "4",
-                    6 => "6",
                     _ => "2",
                 };
+                let bundled = included.clone();
+                let failed = localized("Import failed. Check the original vandal.marker and free space.",
+                    "导入失败，请检查原版 vandal.marker 和可用空间。");
                 import = Some(thread::spawn(move || {
+                    if let Some(game) = bundled.filter(|_| path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("marker"))) {
+                        return storage::import_mobile_marker(&path, &root, &game, tier).map_err(|e| {
+                            eprintln!("[DSmarker] {e}");
+                            failed.to_owned()
+                        });
+                    }
                     storage::import_selected(&path, &root, tier).map_err(|e| e.to_string())
                 }));
                 notice = localized("Importing game resources…", "正在导入游戏资源…").to_owned();
                 refresh(&window, resource.as_ref(), &notice, true, included.as_ref(), &state.assets)?;
-            } else if unsafe { touchhle_ios_landing_take_play(window.raw(), &mut play_display) } {
+            } else if unsafe { touchhle_ios_landing_take_play(window.raw()) } {
                 if let Some(game) = resource.as_ref() {
                     match storage::inspect_ipa(&game.ipa) {
                         Ok(()) => {
-                            let display_enabled = std::env::var("TOUCHHLE_IOS_DISPLAY").as_deref() != Ok("0");
-                            let phone_landscape = display_enabled
-                                && unsafe { touchhle_ios_landing_uses_phone_landscape() };
-                            let play_display = if phone_landscape {
-                                prepare_phone_landscape(&window)
+                            let play_display = if display_enabled {
+                                prepare_play_display(&window)
                             } else {
-                                play_display.geometry().filter(
-                                    crate::ios_display_policy::DisplayGeometry::is_usable_source,
-                                )
+                                None
                             };
                             if !display_enabled || play_display.is_some() {
+                                #[cfg(feature = "ios-perf-3x")]
+                                crate::ios_frame_dump::configure(documents);
                                 eprintln!("[IOSHost] play-intent accepted resource={}", game.ipa.display());
                                 return Ok(resource.map(|resource| PreparedLaunch {
                                     resource, data_root: state.saves, play_display,
                                 }));
                             }
                             eprintln!("[IOSHost] play-intent deferred: display layout unavailable");
-                            notice = if phone_landscape {
-                                localized(
-                                    "Rotate your phone to landscape, then tap Play again.",
-                                    "请将手机转到横屏，再点按启动游戏。",
-                                )
-                            } else {
-                                localized(
-                                    "The screen is changing. Tap Play again when it settles.",
-                                    "屏幕正在切换，稳定后请再次点按开始游戏。",
-                                )
-                            }.to_owned();
+                            notice = localized(
+                                "Wait for the screen to settle in the selected orientation, then tap Play again.",
+                                "请等屏幕稳定在所选方向，再次点按启动游戏。",
+                            ).to_owned();
                         }
                         Err(error) => notice = error.to_string(),
                     }

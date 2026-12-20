@@ -15,7 +15,10 @@ extern "C" {
     fn objc_msgSend();
 }
 extern "C" {
+    fn touchhle_ios_audio_begin();
+    fn touchhle_ios_audio_end();
     fn touchhle_ios_advanced_lighting_preference() -> bool;
+    fn touchhle_ios_supersample() -> u32;
     fn touchhle_ios_msaa_samples() -> u32;
     fn touchhle_ios_anisotropy() -> u32;
     fn SDL_UIKitRunApp(
@@ -92,9 +95,55 @@ fn initialize() -> Result<PathBuf, String> {
     Ok(docs)
 }
 
+// The simulator's software renderer may unwind twice. Record the first
+// panic before delegating to stderr/backtrace, without calling UIKit, GL,
+// the shared logger or the allocator on the failure path.
+#[cfg(target_abi = "sim")]
+fn install_first_panic_probe(docs: &std::path::Path) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    if std::env::var("TOUCHHLE_DS_SIM_FIRST_PANIC").as_deref() != Ok("1") {
+        return;
+    }
+    let pid = std::process::id();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let path = docs.join(format!("sim-first-panic-{pid}-{stamp}.txt"));
+    let Ok(file) = std::fs::OpenOptions::new().create_new(true).write(true).open(path) else {
+        eprintln!("[DSsim] first-panic file unavailable pid={pid}");
+        return;
+    };
+    let previous = std::panic::take_hook();
+    let seen = AtomicBool::new(false);
+    std::panic::set_hook(Box::new(move |info| {
+        if !seen.swap(true, Ordering::Relaxed) {
+            let mut bytes = [0u8; 4096];
+            let mut dst = &mut bytes[..];
+            let _ = writeln!(dst, "pid={pid}");
+            if let Some(loc) = info.location() {
+                let _ = writeln!(dst, "at {}:{}:{}", loc.file(), loc.line(), loc.column());
+            }
+            let msg = info.payload().downcast_ref::<&str>().copied()
+                .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("(non-string payload)");
+            let _ = dst.write_all(b"message=");
+            let _ = dst.write_all(msg.as_bytes());
+            let _ = dst.write_all(b"\n");
+            let used = 4096 - dst.len();
+            let _ = (&file).write_all(&bytes[..used]);
+            let _ = file.sync_data();
+        }
+        previous(info);
+    }));
+    eprintln!("[DSsim] first-panic probe armed pid={pid}");
+}
+
 unsafe extern "C" fn run_core(_: i32, _: *mut *mut c_char) -> i32 {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let docs = documents()?;
+        #[cfg(target_abi = "sim")]
+        install_first_panic_probe(&docs);
         // SDLUIKitDelegate resets cwd after initialize(), before this callback.
         let resources = std::env::var_os("TOUCHHLE_IOS_RESOURCES_DIR")
             .ok_or("iOS host resource directory is missing after SDL launch")?;
@@ -122,6 +171,8 @@ unsafe extern "C" fn run_core(_: i32, _: *mut *mut c_char) -> i32 {
             let enabled = touchhle_ios_advanced_lighting_preference();
             std::env::set_var("TOUCHHLE_DS_NATIVE_EFFECTS", if enabled { "1" } else { "0" });
         }
+        let percent = unsafe { touchhle_ios_supersample() };
+        std::env::set_var("TOUCHHLE_DS_SUPERSAMPLE", percent.to_string());
         if std::env::var_os("TOUCHHLE_DS_MSAA").is_none() {
             let samples = unsafe { touchhle_ios_msaa_samples() };
             std::env::set_var("TOUCHHLE_DS_MSAA", samples.to_string());
@@ -136,6 +187,14 @@ unsafe extern "C" fn run_core(_: i32, _: *mut *mut c_char) -> i32 {
             args.push("--scale-hack=3".to_owned());
             // Keep the presentation viewport independent of the renderbuffer size.
             std::env::set_var("TOUCHHLE_DS_PRESENT_SCALE", "1");
+            // The basic profile creates an ES1 guest. Its color buffer cannot
+            // use the ES2 IOSurface path. Establish the compositor sharegroup
+            // before the first EAGL context, preserving explicit test overrides.
+            if std::env::var("TOUCHHLE_DS_NATIVE_EFFECTS").as_deref() == Ok("0")
+                && std::env::var_os("TOUCHHLE_IOS_GPU_LAYER_PRESENT").is_none()
+            {
+                std::env::set_var("TOUCHHLE_IOS_GPU_LAYER_PRESENT", "1");
+            }
             for key in [
                 "TOUCHHLE_IOS_PRESENT_DRIVEN_COMPOSITE",
                 "TOUCHHLE_IOS_DRAWABLE_TOPOLOGY",
@@ -173,8 +232,13 @@ unsafe extern "C" fn run_core(_: i32, _: *mut *mut c_char) -> i32 {
         // creates its EAGL view. This appends --screen-size and the physical
         // scale after the diagnostic performance defaults above.
         game.configure_display(&mut args);
+        // SDL has finished setting up the host. Configure playback before
+        // the first OpenAL context, never while the launcher is idle.
+        unsafe { touchhle_ios_audio_begin() };
         touchHLE::main(args.into_iter())
     }));
+    // Also remove observers when a guest error crosses the panic boundary.
+    unsafe { touchhle_ios_audio_end() };
     let code = match outcome {
         Ok(Ok(())) => {
             eprintln!("[IOSHost] core returned normally");

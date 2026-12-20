@@ -582,11 +582,43 @@ fn normal_direct() -> bool {
     })
 }
 
-pub(crate) fn allow_cpu_readback() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("TOUCHHLE_IOS_ALLOW_CPU_READBACK").as_deref() == Ok("1")
-    })
+// Simulator ES2 can lack both IOSurface and GPU layer copy. EAGL tries
+// those paths first. Keep hardware ES2 readback opt-in and evaluate the
+// renderer on each call, even when ES1 and ES2 share a process.
+fn readback_policy(setting: Option<bool>, es1: bool, simulator: bool) -> bool {
+    setting.unwrap_or(es1 || simulator)
+}
+
+pub(crate) fn allow_cpu_readback(es1: bool) -> bool {
+    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    let setting = OVERRIDE.get_or_init(|| {
+        std::env::var_os("TOUCHHLE_IOS_ALLOW_CPU_READBACK").map(|value| value == "1")
+    });
+    readback_policy(*setting, es1, cfg!(target_abi = "sim"))
+}
+
+#[cfg(test)]
+mod readback_tests {
+    use super::readback_policy;
+
+    #[test]
+    fn only_simulator_and_es1_have_an_implicit_fallback() {
+        assert!(readback_policy(None, true, false));
+        assert!(!readback_policy(None, false, false));
+        assert!(readback_policy(None, false, true));
+        assert!(readback_policy(None, true, true));
+    }
+
+    #[test]
+    fn explicit_override_wins_for_each_renderer() {
+        for simulator in [false, true] {
+            for es1 in [false, true] {
+                for enabled in [false, true] {
+                    assert_eq!(readback_policy(Some(enabled), es1, simulator), enabled);
+                }
+            }
+        }
+    }
 }
 
 fn reuse_direct_attachment_probe_surface() -> bool {
@@ -609,6 +641,7 @@ fn take_warmed_attachment<T>(
 }
 
 static PRESENT_DIRECT: AtomicU64 = AtomicU64::new(0);
+static PRESENT_MSAA_RESOLVE: AtomicU64 = AtomicU64::new(0);
 static PRESENT_GPU_COPY: AtomicU64 = AtomicU64::new(0);
 static PRESENT_CPU_READBACK: AtomicU64 = AtomicU64::new(0);
 static PRESENT_REFUSED: AtomicU64 = AtomicU64::new(0);
@@ -625,8 +658,12 @@ pub(crate) fn note_presentation_path(
     gpu_copy: bool,
     cpu_readback: bool,
     refused: bool,
+    msaa_resolved: bool,
 ) {
-    let path = if direct {
+    let path = if msaa_resolved {
+        PRESENT_MSAA_RESOLVE.fetch_add(1, Ordering::Relaxed);
+        5
+    } else if direct {
         PRESENT_DIRECT.fetch_add(1, Ordering::Relaxed);
         1
     } else if gpu_copy {
@@ -644,7 +681,7 @@ pub(crate) fn note_presentation_path(
     if path != 0 {
         let previous = LAST_PRESENT_PATH.swap(path, Ordering::Relaxed);
         if path != previous {
-            let name = ["none", "direct", "gpu-copy", "cpu-readback", "refused"];
+            let name = ["none", "direct", "gpu-copy", "cpu-readback", "refused", "msaa-resolve"];
             log!(
                 "[IOSPerf] presentation switch frame={frame} pid={} from={} to={} direct_rearm_after={}",
                 std::process::id(), name[previous as usize], name[path as usize],
@@ -655,7 +692,7 @@ pub(crate) fn note_presentation_path(
     if frame > 0 && frame % 120 == 0 {
         log!(
             "[IOSPerf] presentation stats frame={frame} pid={} direct={} gpu_copy={} \
-             cpu_readback={} refused={} gpu_copyback={} kept_texture_deletes={}",
+             cpu_readback={} refused={} gpu_copyback={} kept_texture_deletes={} msaa_resolve={}",
             std::process::id(),
             PRESENT_DIRECT.load(Ordering::Relaxed),
             PRESENT_GPU_COPY.load(Ordering::Relaxed),
@@ -663,6 +700,7 @@ pub(crate) fn note_presentation_path(
             PRESENT_REFUSED.load(Ordering::Relaxed),
             PRESENT_GPU_COPYBACK.load(Ordering::Relaxed),
             DIRECT_KEPT_TEXTURE_DELETES.load(Ordering::Relaxed),
+            PRESENT_MSAA_RESOLVE.load(Ordering::Relaxed),
         );
     }
 }
@@ -1592,6 +1630,16 @@ pub(crate) fn live_direct_before_compositor() -> bool {
 
 pub(crate) type LiveDirectDraw = DrawnSurface<Surface>;
 
+// During direct publication the visible layer can still carry the previous
+// frame ID until the swap returns. Inspect the sealed, pending frame only.
+pub(crate) fn pending_compositor_frame() -> Option<u64> {
+    LIVE_DIRECT_FRAME.with(|active| {
+        let active = active.try_borrow().ok()?;
+        let pending = active.as_ref().filter(|f| f.composing)?.submitted_guest_frame;
+        (pending != 0).then_some(pending)
+    })
+}
+
 pub(crate) fn live_direct_compositor_draw(surface: &Rc<Surface>) -> Option<LiveDirectDraw> {
     if !direct_frame_open() {
         return None;
@@ -2219,6 +2267,7 @@ pub(crate) struct Frame {
     pub(crate) texture: NonZeroU32,
     pub(crate) trace: Option<Rc<FrameTrace>>,
     pub(crate) guest_frame: u64,
+    pub(crate) msaa_resolved: bool,
 }
 
 pub(crate) struct FrameTrace {

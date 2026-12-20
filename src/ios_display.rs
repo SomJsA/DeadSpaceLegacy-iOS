@@ -20,7 +20,9 @@
 //! This module never requests a readback. The renderer's chapter-one probe
 //! is separate from display geometry and direct presentation.
 
-use crate::ios_display_policy::{diff, DisplayGeometry, SafeInsets};
+use crate::ios_display_policy::{
+    diff, DisplayGeometry, OrientationRequests, PlayOrientation, SafeInsets,
+};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -56,12 +58,12 @@ extern "C" {
     fn touchhle_ios_resolution_mode() -> u32;
     fn touchhle_ios_render_scale() -> u32;
     fn touchhle_ios_display_activate_scene();
-    pub(crate) fn touchhle_ios_landing_request_phone_landscape(window: *mut sdl2_sys::SDL_Window);
+    fn touchhle_ios_landing_sync_window(window: *mut sdl2_sys::SDL_Window, phase: *const std::ffi::c_char) -> bool;
 }
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
-static PHONE_LANDSCAPE: AtomicBool = AtomicBool::new(false);
-static LAST_PHONE_LANDSCAPE_REQUEST: Mutex<Option<Instant>> = Mutex::new(None);
+static GUARDED_AXIS: AtomicU32 = AtomicU32::new(0);
+static ORIENTATION_REQUESTS: Mutex<OrientationRequests> = Mutex::new(OrientationRequests::new());
 /// Locked Play source. Never touched by `refresh`.
 static SOURCE: Mutex<Option<DisplayGeometry>> = Mutex::new(None);
 /// Locked guest canvas and drawable extent selected at Play.
@@ -113,18 +115,6 @@ impl RawSnapshot {
     }
 }
 
-#[cfg(target_abi = "sim")]
-pub(crate) fn capture_active_source() -> Option<DisplayGeometry> {
-    let deadline = Instant::now() + Duration::from_millis(1500);
-    loop {
-        let geometry = read_snapshot(std::ptr::null_mut()).filter(DisplayGeometry::is_usable_source);
-        if geometry.is_some() || Instant::now() >= deadline {
-            return geometry;
-        }
-        crate::ios_landing::pump_runloop(0.05);
-    }
-}
-
 fn install_destination_atomics(geometry: &DisplayGeometry) {
     DESTINATION_WIDTH.store(geometry.drawable_pixels.0, Ordering::Relaxed);
     DESTINATION_HEIGHT.store(geometry.drawable_pixels.1, Ordering::Relaxed);
@@ -143,12 +133,20 @@ fn parse_scale(geometry: &DisplayGeometry) -> u32 {
 /// Called once before the guest starts, i.e. at Play. The sampled active
 /// screen becomes the immutable source for this guest run. Returns whether the
 /// real display was installed; on failure the caller keeps the legacy path.
-pub(crate) fn configure(args: &mut Vec<String>, geometry: Option<DisplayGeometry>) -> bool {
-    if std::env::var("TOUCHHLE_IOS_DISPLAY").as_deref() == Ok("0") {
+pub(crate) fn enabled() -> bool {
+    std::env::var("TOUCHHLE_IOS_DISPLAY").as_deref() != Ok("0")
+}
+
+pub(crate) fn configure(
+    args: &mut Vec<String>,
+    geometry: Option<DisplayGeometry>,
+    required: Option<PlayOrientation>,
+) -> bool {
+    if !enabled() {
         echo!("[IOSDisplay] disabled by TOUCHHLE_IOS_DISPLAY=0");
         return false;
     }
-    let Some(geometry) = geometry.filter(DisplayGeometry::is_usable_source) else {
+    let Some(geometry) = geometry.filter(|geometry| geometry.play_orientation().is_some()) else {
         echo!("[IOSDisplay] no usable display at Play; keeping the legacy screen path");
         return false;
     };
@@ -170,6 +168,13 @@ pub(crate) fn configure(args: &mut Vec<String>, geometry: Option<DisplayGeometry
     let aspect = render.camera_aspect().unwrap_or(0.0);
     SOURCE_CAMERA_ASPECT_BITS.store(aspect.to_bits(), Ordering::Relaxed);
     install_destination_atomics(&geometry);
+    GUARDED_AXIS.store(
+        required.filter(|_| !geometry.is_duo_panel()).map_or(0, |axis| axis as u32),
+        Ordering::Relaxed,
+    );
+    if let Ok(mut requests) = ORIENTATION_REQUESTS.lock() {
+        *requests = OrientationRequests::new();
+    }
     ACTIVE.store(true, Ordering::Relaxed);
     SURFACE_GENERATION.store(1, Ordering::Relaxed);
     if let Ok(mut source) = SOURCE.lock() {
@@ -199,29 +204,21 @@ pub(crate) fn configure(args: &mut Vec<String>, geometry: Option<DisplayGeometry
     true
 }
 
-pub(crate) fn enable_phone_landscape() {
-    sdl2::hint::set("TOUCHHLE_IOS_PHONE_GAME_LANDSCAPE", "1");
-    PHONE_LANDSCAPE.store(true, Ordering::Relaxed);
-    eprintln!("[IOSDisplay] native phone gameplay orientation policy=landscape-both");
-}
-
-pub(crate) fn phone_landscape_active() -> bool {
-    PHONE_LANDSCAPE.load(Ordering::Relaxed)
-}
-
-fn recover_phone_landscape(window: *mut sdl2_sys::SDL_Window, current: &DisplayGeometry) {
-    {
-        let Ok(mut last) = LAST_PHONE_LANDSCAPE_REQUEST.lock() else {
-            return;
-        };
-        let now = Instant::now();
-        if last.is_some_and(|last| now.duration_since(last) < Duration::from_secs(1)) {
-            return;
-        }
-        *last = Some(now);
+fn refresh_orientation(
+    window: *mut sdl2_sys::SDL_Window,
+    current: &DisplayGeometry,
+    required: Option<PlayOrientation>,
+) {
+    let request = ORIENTATION_REQUESTS
+        .lock()
+        .is_ok_and(|mut requests| requests.update(current, required, Instant::now()));
+    if request {
+        eprintln!(
+            "[IOSDisplay] refresh output orientation required={required:?} {}",
+            current.summary(),
+        );
+        crate::ios_landing::request_orientation(window);
     }
-    eprintln!("[IOSDisplay] native phone ignored non-landscape output {}", current.summary());
-    unsafe { touchhle_ios_landing_request_phone_landscape(window) };
 }
 
 pub fn active() -> bool {
@@ -306,9 +303,7 @@ pub fn presentation_matches(dimensions: (u32, u32)) -> bool {
     }
     match (render_source(), destination_geometry()) {
         (Some(source), Some(destination)) => {
-            destination.presentation_matches(dimensions)
-                && source.destination_matches_source(&destination)
-                && source.destination_aspect_matches_source(&destination)
+            source.direct_destination_matches(dimensions, &destination)
         }
         _ => false,
     }
@@ -412,14 +407,27 @@ pub fn refresh(window: *mut sdl2_sys::SDL_Window) {
         }
         *last = Some(now);
     }
+    // A fold can change the active scene or resize the existing one.
+    // Rebind the host window before reading its drawable, even if guest
+    // rendering has not touched SDL's display-mode list.
+    unsafe { touchhle_ios_landing_sync_window(window, c"guest-output".as_ptr()) };
     let Some(current) = read_snapshot(window) else {
         return;
     };
-    if phone_landscape_active() && !current.is_landscape_play() {
-        if matches!(current.orientation, 1 | 2) {
-            recover_phone_landscape(window, &current);
-        }
+    if current.is_duo_panel() && current.scene_available {
+        // The Play axis remains the guest's. UIKit must follow the mask for
+        // the active panel, including a fold into a portrait cover shell.
+        let required = crate::ios_landing::required_axis(window);
+        refresh_orientation(window, &current, required);
+    }
+    if current.play_orientation().is_none() {
         return;
+    }
+    if let Some(required) = guarded_axis() {
+        if !PlayOrientation::accepts(Some(required), &current) {
+            refresh_orientation(window, &current, Some(required));
+            return;
+        }
     }
     let previous = {
         let Ok(mut destination) = DESTINATION.lock() else {
@@ -458,6 +466,11 @@ pub fn refresh(window: *mut sdl2_sys::SDL_Window) {
         #[cfg(feature = "ios-perf-3x")]
         crate::ios_surface_present::on_display_surface_changed(&changes.summary());
     }
+}
+
+/// Keep ordinary phones from swapping on a transient, prohibited axis.
+pub(crate) fn guarded_axis() -> Option<PlayOrientation> {
+    PlayOrientation::required(GUARDED_AXIS.load(Ordering::Relaxed))
 }
 
 /// Convenience wrapper used by the window event loop.

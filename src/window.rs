@@ -457,11 +457,6 @@ fn rotation_matrix_for(orientation: DeviceOrientation) -> Matrix<2> {
 }
 /// Tell SDL2 what orientation the native window supports.
 fn set_sdl2_orientation(orientation: DeviceOrientation) {
-    #[cfg(target_os = "ios")]
-    if crate::ios_display::phone_landscape_active() {
-        sdl2::hint::set("SDL_IOS_ORIENTATIONS", "LandscapeLeft LandscapeRight");
-        return;
-    }
     // Despite the name, this hint works on Android too.
     sdl2::hint::set(
         "SDL_IOS_ORIENTATIONS",
@@ -487,6 +482,10 @@ pub(crate) static AUTO_TAP: std::sync::atomic::AtomicU32 = std::sync::atomic::At
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum FingerId {
+    #[cfg(target_os = "ios")]
+    IosPadLook,
+    #[cfg(target_os = "ios")]
+    IosPadConfirm,
     Mouse,
     /// Held finger used for PC-style right-button aiming (TOUCHHLE_DS_AIM_XY).
     MouseAim,
@@ -536,6 +535,8 @@ pub enum Event {
     TouchesDown(HashMap<FingerId, Coords>),
     TouchesMove(HashMap<FingerId, Coords>),
     TouchesUp(HashMap<FingerId, Coords>),
+    /// End a touch without treating its final position as a completed tap.
+    TouchesCancelled(HashMap<FingerId, Coords>),
     /// User pressed F12, requesting that execution be paused and the debugger
     /// take over.
     EnterDebugger,
@@ -1096,6 +1097,18 @@ pub struct Window {
     device_orientation: DeviceOrientation,
     controller_ctx: sdl2::GameControllerSubsystem,
     controllers: Vec<sdl2::controller::GameController>,
+    #[cfg(target_os = "ios")]
+    pub(crate) ios_controller: crate::ds_ios_controller::Controller,
+    #[cfg(target_os = "ios")]
+    ios_pad_buttons: u16,
+    #[cfg(target_os = "ios")]
+    ios_pad_look_point: Option<Coords>,
+    #[cfg(target_os = "ios")]
+    ios_pad_confirm_point: Option<Coords>,
+    #[cfg(target_os = "ios")]
+    ios_pad_drawn_focus: Option<[f32;4]>,
+    #[cfg(target_os = "ios")]
+    ios_physical_touches: std::collections::HashSet<FingerId>,
     dpad_state: DpadState,
     stick_active: bool,
     controller_lt_down: bool,
@@ -1352,31 +1365,28 @@ impl Window {
         }
 
         let mut window = if Self::rotatable_fullscreen() {
-            // Without this, SDL will force fullscreen mode to be portrait.
-            set_sdl2_orientation(device_orientation);
             #[cfg(target_os = "ios")]
-            if crate::ios_display::active() {
-                // R7 only: re-orient SDL's display mode axes from the active
-                // UIWindowScene immediately before the fullscreen builder runs.
+            let play_scene = crate::ios_display::source_geometry();
+            #[cfg(not(target_os = "ios"))]
+            let play_scene: Option<crate::ios_display_policy::DisplayGeometry> = None;
+            let (width, height) = if let Some(scene) = play_scene {
+                #[cfg(target_os = "ios")]
                 crate::ios_display::activate_scene();
-            }
-            let screen_size = video_ctx.display_bounds(0).unwrap().size();
-            let (width, height) = rotate_fullscreen_size(device_orientation, screen_size);
-            #[cfg(target_os = "ios")]
-            if crate::ios_display::active() {
-                eprintln!(
-                    "[IOSHost] guest-fullscreen-request display=0 bounds={}x{} orientation={:?} \
-                     window={}x{} type=exclusive",
-                    screen_size.0, screen_size.1, device_orientation, width, height
-                );
-            }
+                scene.window_points
+            } else {
+                set_sdl2_orientation(device_orientation);
+                let screen_size = video_ctx.display_bounds(0).unwrap().size();
+                rotate_fullscreen_size(device_orientation, screen_size)
+            };
             let mut builder = video_ctx.window(title, width, height);
-            builder.fullscreen().opengl();
-            #[cfg(target_os = "ios")]
-            if crate::ios_display::active() {
-                // The R7 path needs the EAGL drawable's physical pixel extent,
-                // not the logical point extent, before the first storage call.
-                builder.allow_highdpi();
+            builder.opengl();
+            if play_scene.is_some() {
+                eprintln!(
+                    "[IOSHost] guest-fullscreen-request guest={device_orientation:?} points={width}x{height} type=desktop"
+                );
+                builder.fullscreen_desktop().allow_highdpi();
+            } else {
+                builder.fullscreen();
             }
             #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
             if crate::ios_gameplay_swaps::native_trial_output() {
@@ -1501,6 +1511,18 @@ impl Window {
             device_orientation,
             controller_ctx,
             controllers: Vec::new(),
+            #[cfg(target_os = "ios")]
+            ios_controller: Default::default(),
+            #[cfg(target_os = "ios")]
+            ios_pad_buttons: 0,
+            #[cfg(target_os = "ios")]
+            ios_pad_look_point: None,
+            #[cfg(target_os = "ios")]
+            ios_pad_confirm_point: None,
+            #[cfg(target_os = "ios")]
+            ios_pad_drawn_focus: None,
+            #[cfg(target_os = "ios")]
+            ios_physical_touches: Default::default(),
             dpad_state: DpadState {
                 left: false,
                 right: false,
@@ -1563,6 +1585,8 @@ impl Window {
             log!("Driver info: {}", unsafe { gl_ctx.driver_description() });
         }
         window.internal_gl_ins = Some(gl_ins);
+        #[cfg(target_os = "ios")]
+        window.refresh_ios_controllers();
 
         if window.splash_image.is_some() {
             window.display_splash();
@@ -1594,6 +1618,8 @@ impl Window {
         if now.duration_since(self.last_polled) < Duration::from_secs_f64(1.0 / 120.0) {
             return;
         }
+        #[cfg(target_os = "ios")]
+        let pad_elapsed = now.duration_since(self.last_polled).as_secs_f32();
         self.last_polled = now;
         self.ds_poll_control_inbox();
 
@@ -2076,9 +2102,17 @@ impl Window {
                 break;
             };
 
-            // iOS uses the Android-derived touch path. Desktop action maps never receive native input.
+            // iOS gamepad events are owned by the mobile adapter. Keep the
+            // desktop keyboard, mouse and virtual joystick paths isolated.
             #[cfg(target_os = "ios")]
-            if matches!(event, E::KeyDown { .. } | E::KeyUp { .. } | E::MouseMotion { .. } | E::MouseButtonDown { .. } | E::MouseButtonUp { .. } | E::MouseWheel { .. } | E::ControllerAxisMotion { .. } | E::ControllerButtonDown { .. } | E::ControllerButtonUp { .. } | E::JoyAxisMotion { .. } | E::JoyButtonDown { .. } | E::JoyButtonUp { .. } | E::JoyHatMotion { .. } | E::JoyBallMotion { .. }) { continue; }
+            if self.ios_pad_event(&event) || matches!(event,
+                E::KeyDown { .. } | E::KeyUp { .. } | E::MouseMotion { .. }
+                | E::MouseButtonDown { .. } | E::MouseButtonUp { .. } | E::MouseWheel { .. }
+                | E::JoyAxisMotion { .. } | E::JoyButtonDown { .. } | E::JoyButtonUp { .. }
+                | E::JoyHatMotion { .. } | E::JoyBallMotion { .. })
+            {
+                continue;
+            }
             #[cfg(not(target_os = "ios"))]
             match &mut event {
                 E::KeyDown { keycode, .. } | E::KeyUp { keycode, .. } => {
@@ -2101,6 +2135,8 @@ impl Window {
                         && ds_look_mode() != DsLookMode::Off;
                     self.ds_alt_released = false;
                     self.ds_capture_suspended = true;
+                    #[cfg(target_os = "ios")]
+                    self.cancel_ios_controller();
                     if self.controller_lt_down {
                         crate::window::DS_AIM_REQUEST
                             .store(0, std::sync::atomic::Ordering::Relaxed);
@@ -2928,6 +2964,11 @@ impl Window {
                 }
                 E::AppWillEnterBackground { .. } => {
                     log!("Received app-will-resign-active event.");
+                    #[cfg(target_os = "ios")]
+                    {
+                        self.cancel_ios_controller();
+                        self.ios_physical_touches.clear();
+                    }
                     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
                     {
                         crate::ios_gameplay_swaps::foreground(false);
@@ -3477,10 +3518,14 @@ impl Window {
                 }
                 _ => continue,
             };
+            #[cfg(target_os = "ios")]
+            self.track_ios_touch(&produced);
             self.record_touch_event(&produced);
             self.event_queue.push_back(produced);
         }
 
+        #[cfg(target_os = "ios")]
+        self.sample_ios_controller(pad_elapsed, transform_viewport_coords);
         if controller_updated || self.ds_cursor_mode_active() {
             let (new_x, new_y, pressed, pressed_changed, moved) =
                 self.update_virtual_cursor(options);
@@ -3519,11 +3564,15 @@ impl Window {
                 Some(E::AppWillEnterForeground { .. }) => {
                     log!("Received app-will-enter-foreground event.");
                     self.backgrounded = false;
+                    #[cfg(target_os = "ios")]
+                    self.refresh_ios_controllers();
                     self.high_priority_event = Some(Event::AppWillEnterForeground);
                 }
                 Some(E::AppDidEnterForeground { .. }) => {
                     log!("Received app-did-enter-foreground event.");
                     self.backgrounded = false;
+                    #[cfg(target_os = "ios")]
+                    self.refresh_ios_controllers();
                     self.high_priority_event = Some(Event::AppDidBecomeActive);
                 }
                 Some(E::AppTerminating { .. }) => {
@@ -3684,14 +3733,30 @@ impl Window {
     }
 
     fn controller_added(&mut self, joystick_idx: u32) {
-        // Gamepad adaptation is a separate mobile UI task, never a PC mapping fallback.
-        if cfg!(target_os = "ios") { return; }
+        #[cfg(target_os = "ios")]
+        if !self.controller_ctx.is_game_controller(joystick_idx)
+            || std::env::var_os("TOUCHHLE_DS_IOS_CONTROLLER").as_deref() == Some(std::ffi::OsStr::new("0"))
+        {
+            return;
+        }
         let Ok(controller) = self.controller_ctx.open(joystick_idx) else {
             log!("Warning: A new controller was connected, but it couldn't be accessed!");
             return;
         };
 
+        #[cfg(target_os = "ios")]
+        if self.controllers.iter().any(|p| p.instance_id() == controller.instance_id()) {
+            return;
+        }
         let controller_name = controller.name();
+        #[cfg(target_os = "ios")]
+        {
+            log!("[DSiosPad] controller connected: {}", controller_name);
+            self.controllers.push(controller);
+            return;
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
         if env::consts::OS == "android" && controller_name.starts_with("uinput-") {
             log!("ignoring fingerprint device: {}", controller_name);
             return;
@@ -3701,6 +3766,7 @@ impl Window {
             controller_name
         );
         self.controllers.push(controller);
+        }
     }
     fn controller_removed(&mut self, instance_id: u32) {
         let Some(idx) = self
@@ -3787,7 +3853,7 @@ impl Window {
                 };
             }
         }
-        if self.controllers.is_empty() || !options.analog_stick_tilt_controls {
+        if cfg!(target_os = "ios") || self.controllers.is_empty() || !options.analog_stick_tilt_controls {
             if let Some(ref accelerometer) = self.accelerometer {
                 let data = accelerometer.get_data().unwrap();
                 let sdl2::sensor::SensorData::Accel(data) = data else {
@@ -4167,7 +4233,7 @@ impl Window {
             gl_ctx.DeleteTextures(1, &texture);
         };
 
-        self.swap_gl_window();
+        self.swap_gl_window(Some(0));
 
         // hold onto GL context so the image doesn't disappear, and hold
         // onto image so we can rotate later if necessary
@@ -4175,19 +4241,32 @@ impl Window {
 
     /// Swap front-buffer and back-buffer so the result of OpenGL rendering is
     /// presented.
-    fn swap_gl_window(&self) -> bool {
+    fn swap_gl_window(&self, _guest_frame: Option<u64>) -> bool {
         #[cfg(target_os = "ios")]
         {
-            if crate::ios_display::phone_landscape_active() {
+            if let Some(required) = crate::ios_display::guarded_axis() {
+                use crate::ios_display_policy::PlayOrientation;
                 let (width, height) = self.window.drawable_size();
-                if width <= height {
-                    // UIKit can report a transient drawable during a window handoff.
+                let ready = match required {
+                    PlayOrientation::Landscape => width > height,
+                    PlayOrientation::Portrait => width < height,
+                };
+                if !ready {
                     return false;
                 }
             }
             #[cfg(feature = "ios-perf-3x")]
             if !crate::ios_surface_present::gl_context_trusted() {
                 return false;
+            }
+            #[cfg(feature = "ios-perf-3x")]
+            if crate::ios_frame_dump::remaining() > 0 {
+                let frame = _guest_frame.unwrap_or_else(|| DS_FRAME_COUNTER.load(
+                    std::sync::atomic::Ordering::Relaxed,
+                ));
+                if frame != 0 {
+                    crate::ios_frame_dump::before_swap(self.window.raw(), frame, self.viewport());
+                }
             }
             crate::ios_text::present(self.window.raw(), || (self.viewport(), self.window.drawable_size()));
             #[cfg(feature = "ios-perf-capture")]
@@ -4203,6 +4282,10 @@ impl Window {
 
     /// Returns whether the native swap call ran and returned.
     pub fn swap_window(&self) -> bool {
+        self.swap_window_for_frame(None)
+    }
+
+    pub(crate) fn swap_window_for_frame(&self, guest_frame: Option<u64>) -> bool {
         // Frame-rate cap (`TOUCHHLE_DS_FPS_CAP`): sleep until the frame budget
         // has elapsed, so a fast machine does not spin the guest at hundreds of
         // frames per second. Unset = no sleep at all (previous behaviour), which
@@ -4230,7 +4313,7 @@ impl Window {
                 }
             }
         }
-        self.swap_gl_window()
+        self.swap_gl_window(guest_frame)
     }
 
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
@@ -4242,6 +4325,9 @@ impl Window {
         viewport: (u32, u32, u32, u32),
     ) {
         crate::ios_gameplay_swaps::record(guest_frame, path);
+        if guest_frame != 0 {
+            crate::ios_frame_dump::button(self.window.raw());
+        }
         if crate::ios_gameplay_swaps::trial_hud_enabled() {
             crate::ios_gameplay_swaps::show_trial_hud(
                 self.window.raw(),
@@ -4792,3 +4878,7 @@ pub(crate) fn host_default_framebuffer() -> u32 {
     #[cfg(not(target_os = "ios"))]
     { 0 }
 }
+
+#[cfg(target_os = "ios")]
+#[path = "window/ios_gamepad.rs"]
+mod ios_gamepad;

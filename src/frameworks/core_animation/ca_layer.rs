@@ -80,6 +80,8 @@ pub(super) struct CALayerHostObject {
     pub(super) presented_pixels: Option<(Vec<u8>, u32, u32)>,
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     pub(super) presented_legacy_guest_frame: u64,
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    pub(super) presented_msaa_resolved: bool,
     pub(super) presented_gpu_size: Option<(u32, u32)>,
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     pub(super) surface_frame: Option<crate::ios_surface_present::Frame>,
@@ -381,6 +383,8 @@ pub const CLASSES: ClassExports = objc_classes! {
         presented_pixels: None,
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
         presented_legacy_guest_frame: 0,
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        presented_msaa_resolved: false,
         presented_gpu_size: None,
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
         surface_frame: None,

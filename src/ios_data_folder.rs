@@ -35,44 +35,61 @@ pub(crate) struct HostPreferences {
     pub render_scale: u32,
     pub msaa_samples: u32,
     pub anisotropy: u32,
+    pub supersample: u32,
 }
+
+// These sentinels are in-memory only. An old snapshot without language data
+// must not silently replace an explicit language on the receiving device.
+const AUTO_LANGUAGE: u32 = u32::MAX;
+const KEEP_LANGUAGE: u32 = u32::MAX - 1;
 
 impl Default for HostPreferences {
     fn default() -> Self {
-        Self { fps: 0, tier: 0, text_layers: 7, advanced_lighting: 1, hd_language: 0, show_fps: 0, resolution_mode: 0, render_scale: 2, msaa_samples: 1, anisotropy: 1 }
+        Self { fps: 60, tier: 0, text_layers: 7, advanced_lighting: 1, hd_language: AUTO_LANGUAGE, show_fps: 0, resolution_mode: 0, render_scale: 2, msaa_samples: 1, anisotropy: 1, supersample: 100 }
     }
 }
 
 impl HostPreferences {
     fn encode(self) -> Value {
-        json!({
+        let mut data = json!({
             "fps": self.fps,
             "tier": self.tier,
             "text_layers": self.text_layers,
             "advanced_lighting": self.advanced_lighting != 0,
-            "hd_language": self.hd_language,
             "show_fps": self.show_fps != 0,
             "resolution_mode": self.resolution_mode,
             "render_scale": self.render_scale,
+            "supersample": self.supersample,
             "msaa_samples": self.msaa_samples,
             "anisotropy": self.anisotropy,
-        })
+        });
+        match self.hd_language {
+            AUTO_LANGUAGE => data["hd_language_auto"] = json!(true),
+            KEEP_LANGUAGE => (),
+            language => data["hd_language"] = json!(language),
+        }
+        data
     }
 
     fn decode(data: &Value) -> Result<Self> {
         let fps = i32::try_from(data["fps"].as_i64().ok_or("Missing frame rate")?)?;
         let tier = i32::try_from(data["tier"].as_i64().ok_or("Missing texture tier")?)?;
         let text_layers = u32::try_from(data["text_layers"].as_u64().ok_or("Missing text layers")?)?;
-        if !matches!(fps, -1 | 0 | 30 | 60 | 70) || !matches!(tier, 0 | 2 | 4 | 6) || text_layers > 7 {
+        if !matches!(fps, -1 | 0 | 30 | 60 | 70 | 90 | 120) || !matches!(tier, 0 | 2 | 4 | 6) || text_layers > 7 {
             return Err("Invalid launcher preferences".into());
         }
+        // Preserve older portable saves, but cap the next import at 4x.
+        let tier = tier.min(4);
         let advanced_lighting = match data.get("advanced_lighting") {
             Some(value) => u32::from(value.as_bool().ok_or("Invalid advanced lighting preference")?),
             None => 1,
         };
-        let hd_language = match data.get("hd_language") {
-            Some(value) => value.as_u64().filter(|value| *value < 8).ok_or("Invalid HD language preference")? as u32,
-            None => 0,
+        let hd_language = match (data.get("hd_language"), data.get("hd_language_auto")) {
+            (Some(value), None) => value.as_u64().filter(|value| *value < 8)
+                .ok_or("Invalid HD language preference")? as u32,
+            (None, Some(Value::Bool(true))) => AUTO_LANGUAGE,
+            (None, None) => KEEP_LANGUAGE,
+            _ => return Err("Invalid HD language preference".into()),
         };
         let show_fps = match data.get("show_fps") {
             Some(value) => u32::from(value.as_bool().ok_or("Invalid FPS display preference")?),
@@ -88,9 +105,10 @@ impl HostPreferences {
         };
         let resolution_mode = read_display_preference("resolution_mode", 0, &[0, 1, 2])?;
         let render_scale = read_display_preference("render_scale", 2, &[1, 2, 3, 4])?;
-        let msaa_samples = read_display_preference("msaa_samples", 1, &[1, 2, 4])?;
+        let msaa_samples = read_display_preference("msaa_samples", 1, &[1, 2, 4, 8])?.min(4);
+        let supersample = read_display_preference("supersample", 100, &[100, 125, 150, 175, 200])?;
         Ok(Self { fps, tier, text_layers, advanced_lighting, hd_language, show_fps,
-            resolution_mode, render_scale, msaa_samples,
+            resolution_mode, render_scale, msaa_samples, supersample,
             anisotropy: read_display_preference("anisotropy", 1, &[1, 2, 4, 8, 16])? })
     }
 }
@@ -540,6 +558,49 @@ pub(crate) fn restore(root: &Path, backup: &Path, previous: &ActiveData) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn texture_import_preferences_cap_only_the_legacy_six() {
+        for (tier, expected) in [(0, 0), (2, 2), (4, 4), (6, 4)] {
+            let original = HostPreferences { tier, ..HostPreferences::default() };
+            assert_eq!(HostPreferences::decode(&original.encode()).unwrap().tier, expected);
+        }
+        for tier in [-1, 1, 3, 5, 8] {
+            let original = HostPreferences { tier, ..HostPreferences::default() };
+            assert!(HostPreferences::decode(&original.encode()).is_err());
+        }
+    }
+
+    #[test]
+    fn frame_rate_backup_preserves_new_and_legacy_limits() {
+        assert_eq!(HostPreferences::default().fps, 60);
+        for fps in [-1, 0, 30, 60, 70, 90, 120] {
+            let original = HostPreferences { fps, ..HostPreferences::default() };
+            assert_eq!(HostPreferences::decode(&original.encode()).unwrap(), original);
+        }
+        for fps in [-2, 1, 59, 71, 121, i32::MAX] {
+            let mut data = HostPreferences::default().encode();
+            data["fps"] = json!(fps);
+            assert!(HostPreferences::decode(&data).is_err());
+        }
+    }
+
+    #[test]
+    fn language_backup_preserves_automatic_explicit_and_legacy_choices() {
+        for hd_language in [AUTO_LANGUAGE, KEEP_LANGUAGE, 0, 1, 2, 3, 4, 5, 6, 7] {
+            let original = HostPreferences { hd_language, ..HostPreferences::default() };
+            assert_eq!(HostPreferences::decode(&original.encode()).unwrap(), original);
+        }
+        let mut data = HostPreferences::default().encode();
+        assert!(data.get("hd_language").is_none());
+        assert_eq!(data["hd_language_auto"], true);
+        data["hd_language"] = json!(0);
+        assert!(HostPreferences::decode(&data).is_err());
+        let mut legacy = HostPreferences { hd_language: KEEP_LANGUAGE, ..HostPreferences::default() }.encode();
+        assert!(legacy.get("hd_language_auto").is_none());
+        legacy["hd_language"] = json!(8);
+        assert!(HostPreferences::decode(&legacy).is_err());
+    }
 
     struct TestRoot(PathBuf);
 

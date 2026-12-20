@@ -78,6 +78,14 @@ pub const CLASSES: ClassExports = objc_classes! {
     this
 }
 
+// The window always covers the screen. Keep bounds tied to the current
+// UIScreen.bounds so guest views and touch conversion follow rotation changes
+// (e.g. a Duo fold done while the host was still portrait).
+- (CGRect)bounds {
+    let screen: id = msg_class![env; UIScreen mainScreen];
+    msg![env; screen bounds]
+}
+
 // NSCoding implementation
 - (id)initWithCoder:(id)coder {
     let this = msg_super![env; this initWithCoder:coder];

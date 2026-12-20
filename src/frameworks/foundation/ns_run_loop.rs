@@ -393,6 +393,8 @@ pub fn run_run_loop(
             let next_due = uikit::handle_events(env);
             limit_sleep_time(&mut sleep_until, next_due);
 
+            #[cfg(all(target_os = "ios", feature = "ios-perf-3x", feature = "cpu-aot-strict"))]
+            env.observe_ios_stall();
             let next_due = core_animation::recomposite_if_necessary(env, false);
             limit_sleep_time(&mut sleep_until, next_due);
         }

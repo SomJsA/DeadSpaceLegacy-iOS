@@ -18,7 +18,8 @@ const EXE_SHA: &str = "4732db2574300a5407b783c72e0caa6002e961441379cbb86ef5780fa
 const PLIST_SHA: &str = "90fdce9a5b90f84a39156050c1011d36168357085e466fa268821b6ea03010b5";
 const IPA_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
 const MANIFEST_LIMIT: u64 = 16 * 1024 * 1024;
-pub(crate) const TIERS: [&str; 3] = ["2", "4", "6"];
+pub(crate) const TIERS: [&str; 2] = ["2", "4"];
+const MARKER_PNG_COUNT: usize = 34; // Each supported tier in the pinned v3 inventory.
 
 fn digest(reader: &mut impl Read) -> Result<String> {
     let mut hash = Sha256::new();
@@ -292,7 +293,9 @@ fn installed(root: &Path, settings: &Value) -> Result<PathBuf> {
     let (hash, tier) = id.split_once('-').unwrap_or((id, "original"));
     if hash.len() != 64
         || !hash.bytes().all(|byte| byte.is_ascii_hexdigit())
-        || (tier != "original" && !TIERS.contains(&tier))
+        // Older local imports may have a "-6" suffix. Keep the original
+        // IPA usable, but never expose that directory as a supported tier.
+        || (tier != "original" && tier != "6" && !TIERS.contains(&tier))
     {
         return Err("Invalid installed resource record".into());
     }
@@ -350,6 +353,7 @@ pub(crate) fn bundled(app: &Path) -> Result<Option<LaunchResource>> {
     }
     let textures = match manifest["edition"].as_str() {
         Some("DATA") if manifest["texture_tier"].is_null() => None,
+        Some("HD") if manifest["texture_tier"] == "6" => None,
         Some("HD") => {
             let tier = manifest["texture_tier"].as_str().and_then(texture_tier)
                 .ok_or("Invalid included texture tier")?;
@@ -395,7 +399,16 @@ pub(crate) fn selected_for_host(root: &Path, included: Option<&LaunchResource>) 
         _ => settings.get("resource").is_some(),
     };
     if let Some(included) = included.filter(|_| !choose_local) {
-        return Ok(Some(included.clone()));
+        let mut game = included.clone();
+        if let Some(value) = settings["marker_tier"].as_str() {
+            // b106 extracted all tiers together. Reuse only a checked
+            // lower tier and leave the old pack and user files untouched.
+            game.textures = match value {
+                "6" => installed_tier(root, "4").or_else(|| installed_tier(root, "2")),
+                _ => texture_tier(value).and_then(|tier| installed_tier(root, tier)),
+            };
+        }
+        return Ok(Some(game));
     }
     Ok(local_resource(root, &settings)?.or_else(|| included.cloned()))
 }
@@ -407,6 +420,7 @@ pub(crate) fn choose_source(root: &Path, included: Option<&LaunchResource>, use_
     } else {
         local_resource(root, &settings)?.ok_or("Import game resources first")?
     };
+    settings.as_object_mut().unwrap().remove("marker_tier");
     settings["resource_mode"] = json!(if use_included { "included" } else { "local" });
     write_settings(root, &settings)?;
     Ok(resource)
@@ -423,6 +437,155 @@ pub fn import_selected(path: &Path, root: &Path, preferred: &str) -> Result<Laun
         "original"
     };
     let resource = import(path, root, tier)?;
-    write_settings(root, &json!({"resource": resource, "resource_mode": "local"}))?;
+    let mut settings = read_settings(root)?;
+    settings["resource"] = json!(resource);
+    settings["resource_mode"] = json!("local");
+    settings.as_object_mut().unwrap().remove("marker_tier");
+    write_settings(root, &settings)?;
     selected(root)?.ok_or_else(|| "The newly imported resource is missing".into())
+}
+
+// The DATA app already contains the verified guest. Extract textures once,
+// without replacing that IPA, the active save generation, or the user's import.
+const PACK_ID: &str = "086de5ac26d16236b730f31cedd1a39300d78a015cb1d9960753fc2d0d45dd0e";
+fn marker_dir(root: &Path) -> PathBuf {
+    root.join("launcher-content").join(format!("textures-{PACK_ID}"))
+}
+
+fn installed_tier(root: &Path, tier: &'static str) -> Option<TexturePack> {
+    if !TIERS.contains(&tier) { return None; }
+    let path = marker_dir(root).join(tier);
+    let inventory = fs::read_to_string(path.join(".verified")).ok()?;
+    if inventory.lines().count() != MARKER_PNG_COUNT { return None; }
+    for line in inventory.lines() {
+        let (name, len) = line.split_once(' ')?;
+        if name.len() != 12 || !name.ends_with(".png") || !name.as_bytes()[..8].iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        let stat = fs::symlink_metadata(path.join(name)).ok()?;
+        if !stat.is_file() || stat.len() != len.parse::<u64>().ok()? { return None; }
+    }
+    Some(TexturePack { path, tier })
+}
+
+pub(crate) fn marker_levels(root: &Path) -> i32 {
+    TIERS.into_iter().filter(|tier| installed_tier(root, tier).is_some())
+        .fold(0, |bits, tier| bits | (1 << tier.parse::<i32>().unwrap()))
+}
+
+pub(crate) fn import_mobile_marker(path: &Path, root: &Path, included: &LaunchResource, preferred: &str) -> Result<LaunchResource> {
+    if preferred != "original" && !TIERS.contains(&preferred) {
+        return Err("Unsupported iOS texture tier".into());
+    }
+    let mut file = File::open(path)?;
+    if file.metadata()?.len() != 2470353290 || digest(&mut file)? != "31eed3209ec3207cfb82d52b82dca1a41f4fe4240525fdb4cdbf5f646187577b" {
+        return Err("Unrecognized or incomplete vandal.marker".into());
+    }
+    let mut zip = ZipArchive::new(file)?;
+    let (manifest, id) = read_manifest(&mut zip)?;
+    if id != PACK_ID { return Err("Unrecognized marker inventory".into()); }
+    let target = marker_dir(root);
+    let content = target.parent().unwrap();
+    fs::create_dir_all(content)?;
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    if TIERS.iter().any(|tier| installed_tier(root, tier).is_none()) {
+        let stage = content.join(format!(".marker-{}-{nonce}", std::process::id()));
+        fs::create_dir(&stage)?;
+        let _cleanup = Staging(&stage);
+        for tier in TIERS {
+            let dir = stage.join(tier);
+            fs::create_dir(&dir)?;
+            let prefix = format!("payload/texture-packs/{tier}/");
+            let mut inventory = String::new();
+            for entry in manifest["entries"].as_array().ok_or("Missing inventory")? {
+                let Some(name) = entry["path"].as_str().and_then(|s| s.strip_prefix(&prefix)) else { continue; };
+                if entry["role"] != "texture" || !name.ends_with(".png") { continue; }
+                let dest = dir.join(safe_path(name)?);
+                let mut source = zip.by_name(&format!("{prefix}{name}"))?;
+                let size = entry["size"].as_u64().ok_or("Missing size")?;
+                if source.size() != size || size > 80 * 1024 * 1024 { return Err("Unexpected texture size".into()); }
+                let mut output = File::options().write(true).create_new(true).open(&dest)?;
+                let n = io::copy(&mut (&mut source).take(size + 1), &mut output)?;
+                drop(output);
+                if n != size || entry["sha256"] != digest(&mut File::open(&dest)?)? {
+                    return Err("Invalid texture digest".into());
+                }
+                inventory.push_str(&format!("{name} {size}\n"));
+            }
+            if inventory.lines().count() != MARKER_PNG_COUNT {
+                return Err("Incomplete texture tier".into());
+            }
+            fs::write(dir.join(".verified"), inventory)?;
+        }
+        let prev = content.join(format!(".old-marker-{nonce}"));
+        let replacing = target.exists();
+        if replacing { fs::rename(&target, &prev)?; }
+        if let Err(e) = fs::rename(&stage, &target) {
+            if replacing { fs::rename(&prev, &target)?; }
+            return Err(e.into());
+        }
+        if replacing { let _ = fs::remove_dir_all(prev); }
+    }
+    choose_mobile_tier(root, included, preferred)
+}
+
+pub(crate) fn choose_mobile_tier(root: &Path, included: &LaunchResource, selected: &str) -> Result<LaunchResource> {
+    let mut settings = read_settings(root)?;
+    let mut result = included.clone();
+    if selected == "original" {
+        result.textures = None;
+    } else {
+        let tier = texture_tier(selected).ok_or("Unknown tier")?;
+        result.textures = Some(installed_tier(root, tier).ok_or("Re-import vandal.marker")?);
+    }
+    settings["resource_mode"] = json!("included");
+    settings["marker_tier"] = json!(selected);
+    write_settings(root, &settings)?;
+    Ok(result)
+}
+
+#[cfg(test)]
+mod texture_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_six_does_not_block_the_ipa_or_masquerade_as_four() {
+        let root = std::env::temp_dir().join(format!("ds-tier-{}-{}",
+            std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&root).unwrap();
+        let _cleanup = Staging(&root);
+        let id = format!("{PACK_ID}-6");
+        let dir = root.join("launcher-content").join(&id);
+        fs::create_dir_all(dir.join("textures")).unwrap();
+        fs::write(dir.join("DeadSpace.ipa"), b"old-ipa").unwrap();
+        fs::write(dir.join("textures/PACK.json"), b"{}").unwrap();
+        fs::write(dir.join("textures/00000000.png"), b"old-six").unwrap();
+        let legacy = json!({"resource": id});
+        let local = local_resource(&root, &legacy).unwrap().unwrap();
+        assert_eq!(local.ipa, dir.join("DeadSpace.ipa"));
+        assert!(local.textures.is_none());
+        assert!(local_resource(&root, &json!({"resource": format!("{PACK_ID}-8")})).is_err());
+        assert_eq!(TIERS, ["2", "4"]);
+        assert!(choose_mobile_tier(&root, &local, "6").is_err());
+        write_settings(&root, &json!({"marker_tier":"6","other":17})).unwrap();
+        for (available, expected) in [(None, None), (Some("2"), Some("2")), (Some("4"), Some("4"))] {
+            if let Some(tier) = available {
+                let level = marker_dir(&root).join(tier);
+                fs::create_dir_all(&level).unwrap();
+                let mut list = String::new();
+                for i in 0..MARKER_PNG_COUNT {
+                    let name = format!("{i:08x}.png");
+                    fs::write(level.join(&name), b"x").unwrap();
+                    list.push_str(&format!("{name} 1\n"));
+                }
+                fs::write(level.join(".verified"), list).unwrap();
+            }
+            let game = selected_for_host(&root, Some(&local)).unwrap().unwrap();
+            assert_eq!(game.textures.map(|t| t.tier), expected);
+            assert_eq!(game.ipa, local.ipa);
+        }
+        assert_eq!(marker_levels(&root), (1 << 2) | (1 << 4));
+        assert_eq!(read_settings(&root).unwrap()["other"], 17);
+        assert_eq!(fs::read(dir.join("textures/00000000.png")).unwrap(), b"old-six");
+    }
 }

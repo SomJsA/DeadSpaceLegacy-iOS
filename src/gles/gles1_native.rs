@@ -33,7 +33,6 @@ static NATIVE_DEPTH_TEST_ENABLED: AtomicBool = AtomicBool::new(false);
 static NATIVE_DEPTH_FUNC_LESS: AtomicBool = AtomicBool::new(true);
 static NATIVE_FOG_ENABLED: AtomicBool = AtomicBool::new(false);
 
-const VERTEX_ARRAY_SIZE: GLenum = 0x807a;
 const DEFAULT_DEPTH_LEQUAL_KEYS: &[u32] = &[
     0x25a0_8a82,
     0xcee4_3546,
@@ -46,10 +45,6 @@ const DEFAULT_DEPTH_LEQUAL_KEYS: &[u32] = &[
     0x18c9_49fb,
     0xf4d1_78fa,
 ];
-const VERTEX_ARRAY_TYPE: GLenum = 0x807b;
-const VERTEX_ARRAY_STRIDE: GLenum = 0x807c;
-const VERTEX_ARRAY_POINTER: GLenum = 0x808e;
-const VERTEX_ARRAY_BUFFER_BINDING: GLenum = 0x889f;
 
 pub struct GLES1NativeContext {
     gl_ctx: GLContext,
@@ -171,31 +166,14 @@ impl GLES1NativeContext {
     }
 }
 
-impl GLESContext for GLES1NativeContext {
-    fn description() -> &'static str {
-        "Native OpenGL ES 1.1"
-    }
-
-    fn new(window: &mut Window) -> Result<Self, String> {
-        Ok(Self {
-            gl_ctx: window.create_gl_context(GLVersion::GLES11)?,
-            is_loaded: false,
-            pvrtc_native: false,
-            pvrtc_native_checked: false,
-            native_palette: false,
-            native_anisotropy_limit: None,
-            filtered_extensions: None,
-            opening_fog: ds_opening_fog::OpeningFog::default(),
-            pending_synthetic_error: ds_native_error::Pending::default(),
-        })
-    }
-
-    fn make_current<'gl_ctx, 'win: 'gl_ctx>(
+impl GLES1NativeContext {
+    #[inline]
+    fn bind_native<'gl_ctx, 'win: 'gl_ctx>(
         &'gl_ctx mut self,
         window: &'win mut Window,
-    ) -> Box<dyn GLES + 'gl_ctx> {
+    ) -> GLES1Native<'gl_ctx> {
         if self.gl_ctx.is_current() && self.is_loaded {
-            return Box::new(GLES1Native {
+            return GLES1Native {
                 _gl_lifetime: PhantomData,
                 pending_synthetic_error: &self.pending_synthetic_error,
                 pvrtc_native: self.pvrtc_native,
@@ -203,7 +181,7 @@ impl GLESContext for GLES1NativeContext {
                 native_anisotropy_limit: self.native_anisotropy_limit,
                 filtered_extensions: self.filtered_extensions.as_deref().unwrap(),
                 opening_fog: &mut self.opening_fog,
-            });
+            };
         }
 
         unsafe {
@@ -232,7 +210,7 @@ impl GLESContext for GLES1NativeContext {
                 },
             );
         }
-        Box::new(GLES1Native {
+        GLES1Native {
             _gl_lifetime: PhantomData,
             pending_synthetic_error: &self.pending_synthetic_error,
             pvrtc_native: self.pvrtc_native,
@@ -240,7 +218,39 @@ impl GLESContext for GLES1NativeContext {
             native_anisotropy_limit: self.native_anisotropy_limit,
             filtered_extensions: self.filtered_extensions.as_deref().unwrap(),
             opening_fog: &mut self.opening_fog,
+        }
+    }
+}
+
+impl GLESContext for GLES1NativeContext {
+    fn description() -> &'static str {
+        "Native OpenGL ES 1.1"
+    }
+
+    fn new(window: &mut Window) -> Result<Self, String> {
+        Ok(Self {
+            gl_ctx: window.create_gl_context(GLVersion::GLES11)?,
+            is_loaded: false,
+            pvrtc_native: false,
+            pvrtc_native_checked: false,
+            native_palette: false,
+            native_anisotropy_limit: None,
+            filtered_extensions: None,
+            opening_fog: ds_opening_fog::OpeningFog::default(),
+            pending_synthetic_error: ds_native_error::Pending::default(),
         })
+    }
+
+    fn make_current<'gl_ctx, 'win: 'gl_ctx>(
+        &'gl_ctx mut self,
+        window: &'win mut Window,
+    ) -> Box<dyn GLES + 'gl_ctx> {
+        Box::new(self.bind_native(window))
+    }
+
+    #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+    fn bind_for_guest<'a>(&'a mut self, window: &'a mut Window) -> super::GuestGles<'a> {
+        super::GuestGles::Es1(self.bind_native(window))
     }
 
     unsafe fn make_current_unchecked_for_window<'gl_ctx>(
@@ -351,18 +361,27 @@ unsafe fn native_opening_projection_active() -> bool {
     matrix[10] >= -1.006 && matrix[10] <= -0.999 && matrix[14] >= -0.105 && matrix[14] <= -0.095
 }
 
+// A fixed-function array captures its VBO when VertexPointer is called.
+// Only a confirmed zero binding allows treating the pointer as client memory.
+unsafe fn native_uses_client_vertices() -> bool {
+    let mut binding: GLint = -1;
+    gles11::GetIntegerv(gles11::VERTEX_ARRAY_BUFFER_BINDING, &mut binding);
+    binding == 0
+}
+
 unsafe fn native_draw_ndc_span(count: GLsizei) -> Option<(f32, f32)> {
+    if count <= 0 || !native_uses_client_vertices() {
+        return None;
+    }
     let mut vertex_size: GLint = 0;
     let mut vertex_type: GLint = 0;
     let mut vertex_stride: GLsizei = 0;
-    let mut vertex_buffer: GLint = 0;
-    gles11::GetIntegerv(VERTEX_ARRAY_SIZE, &mut vertex_size);
-    gles11::GetIntegerv(VERTEX_ARRAY_TYPE, &mut vertex_type);
-    gles11::GetIntegerv(VERTEX_ARRAY_STRIDE, &mut vertex_stride);
-    gles11::GetIntegerv(VERTEX_ARRAY_BUFFER_BINDING, &mut vertex_buffer);
+    gles11::GetIntegerv(gles11::VERTEX_ARRAY_SIZE, &mut vertex_size);
+    gles11::GetIntegerv(gles11::VERTEX_ARRAY_TYPE, &mut vertex_type);
+    gles11::GetIntegerv(gles11::VERTEX_ARRAY_STRIDE, &mut vertex_stride);
     let mut vertex_ptr: *mut GLvoid = std::ptr::null_mut();
-    gles11::GetPointerv(VERTEX_ARRAY_POINTER, &mut vertex_ptr as *mut _ as *const _);
-    if vertex_buffer != 0 || vertex_ptr.is_null() || vertex_size <= 0 || count <= 0 {
+    gles11::GetPointerv(gles11::VERTEX_ARRAY_POINTER, &mut vertex_ptr as *mut _ as *const _);
+    if vertex_ptr.is_null() || vertex_size <= 0 {
         return None;
     }
 
@@ -971,6 +990,26 @@ unsafe fn native_texnodepth_begin(count: GLsizei) -> Option<NativeDepthBackup> {
                     continue;
                 }
                 if wanted_count == count && native_texture_selected(None, &[key]) {
+                    // Only inspect GL state for a potential shared-atlas batch.
+                    // Ordinary six-index covers still need the depth override.
+                    if count == 36 {
+                        let blend = gles11::IsEnabled(gles11::BLEND) != 0;
+                        let (mut src, mut dst) = (0, 0);
+                        if blend {
+                            gles11::GetIntegerv(gles11::BLEND_SRC, &mut src);
+                            gles11::GetIntegerv(gles11::BLEND_DST, &mut dst);
+                        }
+                        if crate::ds_texid::overlay_effect_keeps_depth(
+                            key, count, blend, src as u32, dst as u32,
+                        ) {
+                            if blend {
+                                log_once!("[DSshaftDepth] additive overlay effect retains guest depth state");
+                            } else {
+                                log_once!("[DSpropDepth] opaque overlay-atlas prop retains guest depth state");
+                            }
+                            continue;
+                        }
+                    }
                     matched = true;
                     break;
                 }
@@ -1072,9 +1111,9 @@ unsafe fn native_draw_scaled_blood_elements(
         gles11::UNSIGNED_SHORT => 2,
         _ => return false,
     };
-    let mut element_buffer: GLint = 0;
+    let mut element_buffer: GLint = -1;
     gles11::GetIntegerv(gles11::ELEMENT_ARRAY_BUFFER_BINDING, &mut element_buffer);
-    if element_buffer != 0 || indices.is_null() {
+    if element_buffer != 0 || indices.is_null() || !native_uses_client_vertices() {
         log_once!("Android native: blood size fix kept original VBO/EBO draw");
         return false;
     }
@@ -1095,15 +1134,12 @@ unsafe fn native_draw_scaled_blood_elements(
     let mut size: GLint = 0;
     let mut vertex_type: GLint = 0;
     let mut stride: GLsizei = 0;
-    let mut vertex_buffer: GLint = 0;
     let mut pointer: *mut GLvoid = std::ptr::null_mut();
-    gles11::GetIntegerv(VERTEX_ARRAY_SIZE, &mut size);
-    gles11::GetIntegerv(VERTEX_ARRAY_TYPE, &mut vertex_type);
-    gles11::GetIntegerv(VERTEX_ARRAY_STRIDE, &mut stride);
-    gles11::GetIntegerv(VERTEX_ARRAY_BUFFER_BINDING, &mut vertex_buffer);
-    gles11::GetPointerv(VERTEX_ARRAY_POINTER, &mut pointer as *mut _ as *const _);
-    if vertex_buffer != 0
-        || pointer.is_null()
+    gles11::GetIntegerv(gles11::VERTEX_ARRAY_SIZE, &mut size);
+    gles11::GetIntegerv(gles11::VERTEX_ARRAY_TYPE, &mut vertex_type);
+    gles11::GetIntegerv(gles11::VERTEX_ARRAY_STRIDE, &mut stride);
+    gles11::GetPointerv(gles11::VERTEX_ARRAY_POINTER, &mut pointer as *mut _ as *const _);
+    if pointer.is_null()
         || !(3..=4).contains(&size)
         || vertex_type != gles11::FLOAT as GLint
         || stride < 0
@@ -1262,6 +1298,14 @@ pub struct GLES1Native<'gl_ctx> {
 }
 
 impl GLES1Native<'_> {
+    #[cfg(target_os = "ios")]
+    fn can_resolve_msaa(&self) -> bool {
+        gles11::RenderbufferStorageMultisampleAPPLE::is_loaded()
+            && gles11::ResolveMultisampleFramebufferAPPLE::is_loaded()
+            && self.filtered_extensions.to_bytes().split(|b| *b == b' ')
+                .any(|ext| ext == b"GL_APPLE_framebuffer_multisample")
+    }
+
     /// Diagnostic only: the default path makes exactly the original GL call.
     /// Preserve a consumed driver error for the normal GetError path.
     unsafe fn trace_texenv(&mut self, api: &'static str, target: GLenum,
@@ -2395,6 +2439,35 @@ impl GLES for GLES1Native<'_> {
     unsafe fn BindRenderbufferOES(&mut self, target: GLenum, renderbuffer: GLuint) {
         gles11::BindRenderbufferOES(target, renderbuffer)
     }
+    // Use the ES1 extension only when storage and resolve are both usable.
+    // The EAGL setup checks the actual sample count before selecting this FBO.
+    #[cfg(target_os = "ios")]
+    unsafe fn RenderbufferStorageMultisampleAPPLE(
+        &mut self,
+        target: GLenum,
+        samples: GLsizei,
+        internalformat: GLenum,
+        width: GLsizei,
+        height: GLsizei,
+    ) {
+        if self.can_resolve_msaa() {
+            gles11::RenderbufferStorageMultisampleAPPLE(
+                target, samples, internalformat, width, height,
+            );
+        } else {
+            log_once!("[DSmsaa] ES1 APPLE storage/resolve unavailable, using single sample");
+            self.RenderbufferStorageOES(target, internalformat, width, height);
+        }
+    }
+
+    #[cfg(target_os = "ios")]
+    unsafe fn ResolveMultisampleFramebufferAPPLE(&mut self) {
+        // Only called for a verified multisample target created above.
+        if gles11::ResolveMultisampleFramebufferAPPLE::is_loaded() {
+            gles11::ResolveMultisampleFramebufferAPPLE();
+        }
+    }
+
     unsafe fn RenderbufferStorageOES(
         &mut self,
         target: GLenum,

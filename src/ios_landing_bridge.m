@@ -1,5 +1,6 @@
 /* This Source Code Form is subject to the Mozilla Public License, v. 2.0. */
 #import <UIKit/UIKit.h>
+#import <WebKit/WebKit.h>
 #import <OpenGLES/EAGL.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <TargetConditionals.h>
@@ -53,15 +54,54 @@ static NSString *const nativeEffectsKey = @"DSHostAdvancedLighting";
 static NSString *const textLayersKey = @"DSHostTextLayers";
 static NSString *const hdLanguageKey = @"DSHostHDTextLanguage";
 static NSString *const launcherLanguageKey = @"DSHostLauncherLanguage";
+static NSString *const frameDumpKey = @"DSHostFrameDump";
+static bool frameDumpAvailable;
+void touchhle_ios_allow_frame_dump_control(void) { frameDumpAvailable = true; }
 static NSString *const showFPSKey = @"DSHostShowFPS";
+static NSString *const orientationModeKey = @"DSHostOrientationMode";
 static NSString *const resolutionModeKey = @"DSHostResolutionMode";
 static NSString *const renderScaleKey = @"DSHostRenderScale";
+static NSString *const supersampleKey = @"DSHostSupersamplePercent";
 static NSString *const msaaKey = @"DSHostMSAASamples";
 static NSString *const anisoKey = @"DSHostAnisotropy";
 
 static NSNumber *numberPreference(NSString *key, NSArray<NSNumber *> *values, NSInteger preset) {
     id stored = [[NSUserDefaults standardUserDefaults] objectForKey:key];
     return [values containsObject:stored ?: NSNull.null] ? stored : @(preset);
+}
+
+enum {
+    HostLandscapeOnly,
+    HostPortraitOnly,
+    HostUnrestricted,
+};
+
+static BOOL host_inner_display(UIScreen *screen) {
+    CGSize pixels = screen.nativeBounds.size;
+    // Duo advertises different native extents for its two panels, even when
+    // the UIWindowScene stays the same. The inner panel uses its natural pose.
+    return MIN(pixels.width, pixels.height) == 2007 &&
+           MAX(pixels.width, pixels.height) == 2853;
+}
+
+// Called by SDL's application, scene and window controller. Return zero when
+// the display feature is disabled so SDL uses its legacy orientation rules.
+NSUInteger touchhle_ios_host_orientation_mask(UIWindowScene *scene) {
+    const char *display = getenv("TOUCHHLE_IOS_DISPLAY");
+    if (display && strcmp(display, "0") == 0) return 0;
+    NSInteger mode = numberPreference(orientationModeKey, @[@0, @1, @2], 0).integerValue;
+    BOOL phone = UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone;
+    UIInterfaceOrientationMask portrait = phone ? UIInterfaceOrientationMaskPortrait :
+        (UIInterfaceOrientationMaskPortrait | UIInterfaceOrientationMaskPortraitUpsideDown);
+    switch (mode) {
+        case HostPortraitOnly: return portrait;
+        case HostUnrestricted: return portrait | UIInterfaceOrientationMaskLandscape;
+        default:
+            if (host_inner_display(scene ? scene.screen : UIScreen.mainScreen)) {
+                return portrait | UIInterfaceOrientationMaskLandscape;
+            }
+            return UIInterfaceOrientationMaskLandscape;
+    }
 }
 
 uint32_t touchhle_ios_resolution_mode(void) {
@@ -72,7 +112,13 @@ uint32_t touchhle_ios_render_scale(void) {
     return numberPreference(renderScaleKey, @[@1, @2, @3, @4], 2).unsignedIntValue;
 }
 
+uint32_t touchhle_ios_supersample(void) {
+    return numberPreference(supersampleKey, @[@100, @125, @150, @175, @200], 100).unsignedIntValue;
+}
+
 uint32_t touchhle_ios_msaa_samples(void) {
+    if ([[NSUserDefaults standardUserDefaults] integerForKey:msaaKey] == 8)
+        [[NSUserDefaults standardUserDefaults] setInteger:4 forKey:msaaKey];
     return numberPreference(msaaKey, @[@1, @2, @4], 1).unsignedIntValue;
 }
 
@@ -84,10 +130,20 @@ bool touchhle_ios_show_fps(void) {
     return [[NSUserDefaults standardUserDefaults] boolForKey:showFPSKey];
 }
 
+extern uint32_t touchhle_ios_resolve_language(const char *tag, int32_t preference);
+
+static NSString *launcherLanguageOverride(void) {
+    id value = [[NSUserDefaults standardUserDefaults] objectForKey:launcherLanguageKey];
+    return [value isEqual:@"en"] || [value isEqual:@"zh"] ? value : nil;
+}
+
+static uint32_t resolvedLanguage(int32_t preference) {
+    NSString *tag = launcherLanguageOverride() ?: [NSLocale preferredLanguages].firstObject;
+    return touchhle_ios_resolve_language(tag.UTF8String, preference);
+}
+
 bool touchhle_ios_text_is_chinese(void) {
-    NSString *preference = [[NSUserDefaults standardUserDefaults] stringForKey:launcherLanguageKey];
-    if (preference) return [preference isEqualToString:@"zh"];
-    return [[NSLocale preferredLanguages].firstObject hasPrefix:@"zh"];
+    return resolvedLanguage(-1) == 0;
 }
 
 uint32_t touchhle_ios_text_preferences(void) {
@@ -98,10 +154,14 @@ uint32_t touchhle_ios_text_preferences(void) {
     }
 }
 
+// Missing is automatic. The number zero is an explicit Chinese choice.
+static int32_t gameLanguagePreference(void) {
+    return numberPreference(hdLanguageKey, @[@0, @1, @2, @3, @4, @5, @6, @7], -1).intValue;
+}
+
 uint32_t touchhle_ios_hd_language(void) {
     @autoreleasepool {
-        NSInteger language = [[NSUserDefaults standardUserDefaults] integerForKey:hdLanguageKey];
-        return language >= 0 && language < 8 ? (uint32_t)language : 0;
+        return resolvedLanguage(gameLanguagePreference());
     }
 }
 
@@ -116,7 +176,7 @@ int32_t touchhle_ios_fps_limit_preference(void) {
     @autoreleasepool {
         id preference = [[NSUserDefaults standardUserDefaults] objectForKey:@"DSHostFrameRateLimit"];
         if (preference == nil)
-            return -1;
+            return 60;
         if (![preference isKindOfClass:[NSNumber class]])
             return 0;
         // Keep unexpected values from being truncated into a valid setting.
@@ -152,6 +212,8 @@ int32_t touchhle_ios_fps_limit_preference(void) {
 @property(nonatomic, retain) UILabel *displayStatus;
 @property(nonatomic, retain) UIButton *resolutionMode;
 @property(nonatomic, retain) UIButton *renderScale;
+@property(nonatomic, retain) UIButton *marker;
+@property(nonatomic, retain) UIButton *supersampling;
 @property(nonatomic, retain) UIButton *msaa;
 @property(nonatomic, retain) UIButton *anisotropy;
 @property(nonatomic, retain) UIStackView *page;
@@ -159,7 +221,6 @@ int32_t touchhle_ios_fps_limit_preference(void) {
 @property(nonatomic, copy) NSString *pickedPath;
 @property(nonatomic) BOOL playRequested;
 @property(nonatomic) BOOL testSavesRequested;
-@property(nonatomic) TouchHLEDisplaySnapshot playDisplay;
 @property(nonatomic) int32_t folderAction;
 - (void)chooseGame;
 - (void)startGame;
@@ -191,10 +252,18 @@ typedef struct {
     uint32_t render_scale;
     uint32_t msaa_samples;
     uint32_t anisotropy;
+    uint32_t supersample;
 } TouchHLEPortablePreferences;
 
 typedef bool (*TouchHLEFolderAccess)(const char *, void *);
 static NSString *const textureTierKey = @"DSTextureTier";
+
+static NSArray<NSNumber *> *textureTiers(void) {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    if ([[defaults objectForKey:textureTierKey] isEqual:@6])
+        [defaults setInteger:4 forKey:textureTierKey];
+    return @[@0, @2, @4];
+}
 
 static NSString *localized(NSString *english, NSString *chinese) {
     return touchhle_ios_text_is_chinese() ? chinese : english;
@@ -241,7 +310,9 @@ static NSArray<NSString *> *hdLanguageLabels(void) {
 
 static void refreshHDLanguage(UIButton *button) {
     UIButtonConfiguration *configuration = button.configuration;
-    configuration.title = hdLanguageLabels()[touchhle_ios_hd_language()];
+    NSString *selected = hdLanguageLabels()[touchhle_ios_hd_language()];
+    configuration.title = gameLanguagePreference() < 0
+        ? [NSString stringWithFormat:localized(@"Auto · %@", @"自动 · %@"), selected] : selected;
     button.configuration = configuration;
 }
 
@@ -280,12 +351,16 @@ static void setGraphicsMenu(UIButton *button, NSString *title, NSString *key,
 }
 
 static void refreshGraphicsMenus(TouchHLEHostOverlay *overlay) {
-    setGraphicsMenu(overlay.resolutionMode, localized(@"Resolution", @"分辨率"), resolutionModeKey,
-        @[localized(@"Smart (default)", @"智能（默认）"), localized(@"Original 3:2 at 1×", @"原味 3∶2 · 1×"),
-          localized(@"Custom scale", @"自定义倍数")], @[@0, @1, @2], 0);
+    setGraphicsMenu(overlay.resolutionMode, localized(@"Resolution mode", @"分辨率模式"), resolutionModeKey,
+        @[localized(@"Smart (default)", @"智能（默认）"), localized(@"Original 3:2", @"原味 3:2"),
+          localized(@"Custom", @"自定义")], @[@0, @1, @2], 0);
     setGraphicsMenu(overlay.renderScale, localized(@"Render Scale", @"渲染倍数"), renderScaleKey,
         @[@"1×", @"2×", @"3×", @"4×"], @[@1, @2, @3, @4], 2);
     overlay.renderScale.enabled = touchhle_ios_resolution_mode() == 2;
+    setGraphicsMenu(overlay.supersampling, localized(@"Supersampling", @"超采样"), supersampleKey,
+        @[localized(@"1× (default)", @"1×（默认）"), localized(@"1.25× (recommended)", @"1.25×（推荐）"),
+          @"1.5×", @"1.75×", @"2×"], @[@100, @125, @150, @175, @200], 100);
+    (void)touchhle_ios_msaa_samples();
     setGraphicsMenu(overlay.msaa, localized(@"Antialiasing (MSAA)", @"抗锯齿（MSAA）"), msaaKey,
         @[localized(@"Off", @"关闭"), @"2×", @"4×"], @[@1, @2, @4], 1);
     setGraphicsMenu(overlay.anisotropy, localized(@"Anisotropic Filtering", @"各向异性过滤"), anisoKey,
@@ -340,8 +415,68 @@ static UIButton *launcherSectionButton(NSString *title, UIScrollView *scroll, UI
     return button;
 }
 
+
+static NSString *const guideRelease = @"R8.5";
+static NSString *const guideSeenKey = @"DSGraphicsGuideSeen";
+extern const unsigned char *touchhle_graphics_guide(size_t *length);
+
+@interface DSGraphicsGuide : UIViewController
+@end
+@implementation DSGraphicsGuide
+- (void)closeGuide {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+- (void)loadView {
+    WKWebViewConfiguration *config = [[[WKWebViewConfiguration alloc] init] autorelease];
+    config.websiteDataStore = [WKWebsiteDataStore nonPersistentDataStore];
+    config.defaultWebpagePreferences.allowsContentJavaScript = NO;
+    WKWebView *page = [[[WKWebView alloc] initWithFrame:CGRectZero configuration:config] autorelease];
+    page.opaque = NO;
+    page.backgroundColor = launcherColor(0x07121c);
+    page.scrollView.backgroundColor = page.backgroundColor;
+    self.view = page;
+    self.title = localized(@"Graphics guide", @"画质说明");
+    self.navigationItem.rightBarButtonItem = [[[UIBarButtonItem alloc]
+        initWithTitle:localized(@"Close", @"关闭") style:UIBarButtonItemStyleDone
+        target:self action:@selector(closeGuide)] autorelease];
+    size_t len = 0;
+    const unsigned char *bytes = touchhle_graphics_guide(&len);
+    NSString *html = [[[NSString alloc] initWithBytes:bytes length:len encoding:NSUTF8StringEncoding] autorelease];
+    if (touchhle_ios_text_is_chinese())
+        html = [html stringByReplacingOccurrencesOfString:@"lang=\"en\"" withString:@"lang=\"zh\""];
+    [page loadHTMLString:html baseURL:nil];
+}
+@end
+
+static void showGraphicsGuide(TouchHLEHostOverlay *overlay, BOOL automatic) {
+    UIViewController *host = overlay.window.rootViewController;
+    if (!host || host.presentedViewController || overlay.hidden) return;
+    NSUserDefaults *prefs = [NSUserDefaults standardUserDefaults];
+    if (automatic && [[prefs stringForKey:guideSeenKey] isEqual:guideRelease]) return;
+    DSGraphicsGuide *guide = [[[DSGraphicsGuide alloc] init] autorelease];
+    UINavigationController *nav = [[[UINavigationController alloc] initWithRootViewController:guide] autorelease];
+    nav.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    nav.modalPresentationStyle = UIModalPresentationPageSheet;
+    [host presentViewController:nav animated:YES completion:^{
+        [prefs setObject:guideRelease forKey:guideSeenKey];
+    }];
+}
+
 @implementation TouchHLEHostOverlay
+- (void)openGraphicsGuide { showGraphicsGuide(self, NO); }
+
+- (void)checkGraphicsGuide:(NSNotification *)notification {
+    (void)notification;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.window && self.importGame.enabled &&
+            self.window.windowScene.activationState == UISceneActivationStateForegroundActive)
+            showGraphicsGuide(self, YES);
+    });
+}
+
 - (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self
+        name:UISceneDidActivateNotification object:nil];
     [_play release];
     [_importGame release];
     [_saves release];
@@ -353,6 +488,8 @@ static UIButton *launcherSectionButton(NSString *title, UIScrollView *scroll, UI
     [_displayStatus release];
     [_resolutionMode release];
     [_renderScale release];
+    [_marker release];
+    [_supersampling release];
     [_msaa release];
     [_anisotropy release];
     [_page release];
@@ -364,7 +501,12 @@ static UIButton *launcherSectionButton(NSString *title, UIScrollView *scroll, UI
 - (void)startGame {
     TouchHLEDisplaySnapshot display = {0};
     int snapshot = touchhle_ios_display_capture_play(self.window, &display);
-    self.playDisplay = display;
+    // A display capability and a requested cap do not measure presented frames.
+    UIScreen *activeScreen = self.window.screen;
+    fprintf(stderr, "[DSrefresh] play display=%u maximum_hz=%ld requested_cap=%d low_power=%d resolution_mode=%u\n",
+            display.display_id, (long)activeScreen.maximumFramesPerSecond,
+            touchhle_ios_fps_limit_preference(), touchhle_ios_perf_low_power_mode_enabled() ? 1 : 0,
+            (unsigned)touchhle_ios_resolution_mode());
     self.playRequested = YES;
     fprintf(stderr,
             "[IOSHost] launcher-play-callback overlay=%p window=%p bounds=%.0fx%.0f "
@@ -505,26 +647,85 @@ UIWindow *touchhle_ios_window(SDL_Window *window) {
     return info.info.uikit.window;
 }
 
-bool touchhle_ios_landing_uses_phone_landscape(void) {
-#if TARGET_OS_SIMULATOR
-    return false;
-#else
-    return UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone;
-#endif
+
+// A separate touch target keeps the optional FPS HUD passive. The switch is
+// read once at Play. The button never holds an SDL pointer across a fold.
+bool touchhle_ios_frame_dump_enabled(void) {
+    return [numberPreference(frameDumpKey, @[@0, @1], 0) integerValue] == 1;
 }
 
-void touchhle_ios_landing_request_phone_landscape(SDL_Window *sdlWindow) {
+void touchhle_ios_frame_dump_button(SDL_Window *window, void (*request)(void), int32_t left) {
+    if (![NSThread isMainThread]) return;
+    UIWindow *host = touchhle_ios_window(window);
+    UIView *view = host.rootViewController.view;
+    if (!view || view.window != host) return;
+    static char buttonKey;
+    UIButton *button = objc_getAssociatedObject(view, &buttonKey);
+    if (!button) {
+        UIAction *tap = [UIAction actionWithHandler:^(UIAction *action) {
+            (void)action;
+            request();
+        }];
+        button = [UIButton buttonWithType:UIButtonTypeSystem];
+        [button addAction:tap forControlEvents:UIControlEventTouchUpInside];
+        button.accessibilityIdentifier = @"game-capture-32";
+        button.accessibilityHint = localized(@"Save to Documents/FrameDumps. Capturing slows the game.",
+                                             @"保存到文稿/FrameDumps。转储时游戏会变慢。");
+        button.translatesAutoresizingMaskIntoConstraints = NO;
+        button.backgroundColor = [UIColor colorWithWhite:0 alpha:0.72];
+        button.tintColor = [UIColor whiteColor];
+        button.layer.cornerRadius = 6;
+        button.tag = NSIntegerMax;
+        [view addSubview:button];
+        [NSLayoutConstraint activateConstraints:@[
+            [button.widthAnchor constraintEqualToConstant:92],
+            [button.heightAnchor constraintEqualToConstant:44],
+            [button.topAnchor constraintEqualToAnchor:view.safeAreaLayoutGuide.topAnchor constant:4],
+            [button.trailingAnchor constraintEqualToAnchor:view.safeAreaLayoutGuide.trailingAnchor constant:-4],
+        ]];
+        objc_setAssociatedObject(view, &buttonKey, button, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (button.tag != left) {
+        button.tag = left;
+        button.enabled = left == 0;
+        NSString *title = left < 0 ? localized(@"Failed", @"转储失败")
+            : (left == 0 ? localized(@"Capture 32", @"转储 32 帧")
+                         : [NSString stringWithFormat:@"%d/32", 32 - left]);
+        [button setTitle:title forState:UIControlStateNormal];
+    }
+}
+
+uint32_t touchhle_ios_landing_required_axis(SDL_Window *sdlWindow) {
+    NSUInteger mask = touchhle_ios_host_orientation_mask(touchhle_ios_window(sdlWindow).windowScene);
+    if (mask == UIInterfaceOrientationMaskLandscape) return 1;
+    if (mask && !(mask & UIInterfaceOrientationMaskLandscape)) return 2;
+    return 0;
+}
+
+void touchhle_ios_landing_request_orientation(SDL_Window *sdlWindow) {
     UIWindow *window = touchhle_ios_window(sdlWindow);
     UIWindowScene *scene = window.windowScene;
     if (!scene) return;
+    NSUInteger mask = touchhle_ios_host_orientation_mask(scene);
+    if (!mask) return;
     if (@available(iOS 16.0, *)) {
         [window.rootViewController setNeedsUpdateOfSupportedInterfaceOrientations];
+        // For natural or unrestricted layouts, only refresh UIKit's mask.
+        if ((mask & UIInterfaceOrientationMaskLandscape) &&
+            (mask & UIInterfaceOrientationMaskPortrait)) return;
+        UIInterfaceOrientation current = scene.interfaceOrientation;
+#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 260000
+        if (@available(iOS 26.0, *)) current = scene.effectiveGeometry.interfaceOrientation;
+#endif
+        if (mask & (1u << current)) return;
+        CGSize panel = scene.screen.nativeBounds.size;
+        fprintf(stderr, "[IOSHost] orientation request mask=0x%lx current=%ld panel=%.0fx%.0f\n",
+                (unsigned long)mask, (long)current, panel.width, panel.height);
         UIWindowSceneGeometryPreferencesIOS *preferences =
-            [[UIWindowSceneGeometryPreferencesIOS alloc]
-                initWithInterfaceOrientations:UIInterfaceOrientationMaskLandscape];
+            [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:mask];
         [scene requestGeometryUpdateWithPreferences:preferences errorHandler:^(NSError *error) {
-            fprintf(stderr, "[IOSHost] phone-landscape request rejected: %s\n",
-                    error.localizedDescription.UTF8String);
+            fprintf(stderr, "[IOSHost] orientation request mask=0x%lx rejected: %s\n",
+                    (unsigned long)mask, error.localizedDescription.UTF8String);
         }];
         [preferences release];
     } else {
@@ -759,11 +960,16 @@ bool touchhle_ios_landing_set(SDL_Window *sdlWindow, const char *text, const cha
             return true;
         }
         overlay = [[TouchHLEHostOverlay alloc] initWithFrame:CGRectZero];
+        [[NSNotificationCenter defaultCenter] addObserver:overlay selector:@selector(checkGraphicsGuide:)
+            name:UISceneDidActivateNotification object:nil];
         overlay.translatesAutoresizingMaskIntoConstraints = NO;
         overlay.backgroundColor = launcherColor(launcherBackground);
         overlay.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
 
-        UILabel *brand = launcherLabel(@"DEAD SPACE MOBILE", 25, launcherText, UIFontWeightBold);
+        UILabel *brand = launcherLabel(@"DeadSpaceMobile-Restored", 23, launcherText, UIFontWeightBold);
+        brand.numberOfLines = 1;
+        brand.adjustsFontSizeToFitWidth = YES;
+        brand.minimumScaleFactor = 0.65;
         brand.accessibilityTraits |= UIAccessibilityTraitHeader;
         UILabel *label = launcherLabel([NSString stringWithUTF8String:text], 14, launcherText, UIFontWeightRegular);
         overlay.messageLabel = label;
@@ -775,14 +981,24 @@ bool touchhle_ios_landing_set(SDL_Window *sdlWindow, const char *text, const cha
         UIView *textToggle = launcherSwitchRow(localized(@"HD text component (chapters / objectives / subtitles)",
             @"高清文字组件（章节 / 任务 / 字幕）"), overlay.hdText);
         overlay.hdLanguage = launcherButton(@"", @"launcher-hd-language", NO);
-        overlay.hdLanguage.accessibilityLabel = localized(@"HD Language", @"高清语言");
+        overlay.hdLanguage.accessibilityLabel = localized(@"Game and HD Language", @"游戏与高清语言");
         overlay.hdLanguage.showsMenuAsPrimaryAction = YES;
         refreshHDLanguage(overlay.hdLanguage);
         __block UIButton *languageButton = overlay.hdLanguage;
         overlay.hdLanguage.menu = [UIMenu menuWithChildren:@[[UIDeferredMenuElement elementWithUncachedProvider:
             ^(void (^complete)(NSArray<UIMenuElement *> *)) {
                 NSArray<NSString *> *labels = hdLanguageLabels();
-                NSMutableArray<UIAction *> *choices = [NSMutableArray arrayWithCapacity:labels.count];
+                int32_t selected = gameLanguagePreference();
+                UIAction *automatic = [UIAction actionWithTitle:localized(
+                    @"Auto (launcher or device)", @"自动（启动器或设备语言）")
+                    image:nil identifier:nil handler:^(UIAction *action) {
+                        (void)action;
+                        [[NSUserDefaults standardUserDefaults] removeObjectForKey:hdLanguageKey];
+                        launcherSettingsDirty = YES;
+                        refreshHDLanguage(languageButton);
+                    }];
+                automatic.state = selected < 0 ? UIMenuElementStateOn : UIMenuElementStateOff;
+                NSMutableArray<UIAction *> *choices = [NSMutableArray arrayWithObject:automatic];
                 for (NSUInteger i = 0; i < labels.count; i++) {
                     UIAction *choice = [UIAction actionWithTitle:labels[i] image:nil identifier:nil
                         handler:^(UIAction *action) {
@@ -791,13 +1007,13 @@ bool touchhle_ios_landing_set(SDL_Window *sdlWindow, const char *text, const cha
                             launcherSettingsDirty = YES;
                             refreshHDLanguage(languageButton);
                         }];
-                    choice.state = i == touchhle_ios_hd_language() ? UIMenuElementStateOn : UIMenuElementStateOff;
+                    choice.state = (int32_t)i == selected ? UIMenuElementStateOn : UIMenuElementStateOff;
                     [choices addObject:choice];
                 }
                 complete(choices);
             }]]];
         UIStackView *quality = launcherSection(localized(@"HD Text", @"高清文字"), @[textToggle,
-            launcherLabel(localized(@"HD Language", @"高清语言"), 13, launcherText, UIFontWeightMedium), overlay.hdLanguage]);
+            launcherLabel(localized(@"Game and HD Language", @"游戏与高清语言"), 13, launcherText, UIFontWeightMedium), overlay.hdLanguage]);
         overlay.lighting = [[[UISwitch alloc] init] autorelease];
         overlay.lighting.accessibilityIdentifier = @"launcher-advanced-lighting";
         overlay.lighting.on = touchhle_ios_advanced_lighting_preference();
@@ -809,11 +1025,15 @@ bool touchhle_ios_landing_set(SDL_Window *sdlWindow, const char *text, const cha
         [overlay.showFPS addTarget:overlay action:@selector(showFPSChanged:) forControlEvents:UIControlEventValueChanged];
         overlay.resolutionMode = launcherButton(@"", @"launcher-resolution-mode", NO);
         overlay.renderScale = launcherButton(@"", @"launcher-render-scale", NO);
+        UIButton *guide = launcherButton(localized(@"Graphics guide", @"查看画质说明"), @"launcher-graphics-guide", NO);
+        [guide addTarget:overlay action:@selector(openGraphicsGuide) forControlEvents:UIControlEventTouchUpInside];
+        overlay.marker = launcherButton(localized(@"Textures", @"纹理"), @"launcher-marker", NO);
+        overlay.supersampling = launcherButton(@"", @"launcher-supersample", NO);
         overlay.msaa = launcherButton(@"", @"launcher-msaa", NO);
         overlay.anisotropy = launcherButton(@"", @"launcher-anisotropy", NO);
         refreshGraphicsMenus(overlay);
         UIStackView *display = launcherSection(localized(@"Display and Lighting", @"显示与光影"), @[
-            overlay.resolutionMode, overlay.renderScale, overlay.msaa, overlay.anisotropy,
+            guide, overlay.resolutionMode, overlay.renderScale, overlay.marker, overlay.supersampling, overlay.msaa, overlay.anisotropy,
             launcherSwitchRow(localized(@"Advanced Lighting", @"高级光影"), overlay.lighting),
             launcherSwitchRow(localized(@"Show Actual FPS", @"显示实际 FPS"), overlay.showFPS), overlay.displayStatus]);
         UIStackView *data = launcherSection(localized(@"Saves and Files", @"存档与文件"), @[label]);
@@ -879,7 +1099,7 @@ bool touchhle_ios_landing_set(SDL_Window *sdlWindow, const char *text, const cha
                     saveSlotRequest = slot;
                 }]];
         }
-        [slots addObject:[UIAction actionWithTitle:localized(@"Shared Settings and Add-ons", @"共享设置与内购插件")
+        [slots addObject:[UIAction actionWithTitle:localized(@"Shared Settings and Modules", @"共享设置与内购模块")
             image:nil identifier:nil handler:^(UIAction *action) { (void)action; saveSlotRequest = 3; }]];
         UIMenu *editor = [UIMenu menuWithTitle:localized(@"Save Editor", @"存档编辑器") children:slots];
         NSArray<NSString *> *folderLabels = @[
@@ -927,11 +1147,21 @@ bool touchhle_ios_landing_set(SDL_Window *sdlWindow, const char *text, const cha
             [UIDeferredMenuElement elementWithUncachedProvider:^(void (^complete)(NSArray<UIMenuElement *> *)) {
                 NSMutableArray<UIMenuElement *> *items = [NSMutableArray arrayWithArray:@[
                     numberMenu(localized(@"Frame Rate", @"帧率"), @"DSHostFrameRateLimit",
-                        @[localized(@"Unlimited", @"无上限"), localized(@"Game Options", @"游戏设置"), @"30 FPS", @"60 FPS", @"70 FPS"],
-                        @[@(-1), @0, @30, @60, @70], -1),
+                        @[localized(@"Unlimited", @"无上限"), localized(@"Game Options", @"游戏设置"), @"30 FPS", @"60 FPS", @"70 FPS", @"90 FPS", @"120 FPS"],
+                        @[@(-1), @0, @30, @60, @70, @90, @120], 60),
                     numberMenu(localized(@"Texture Tier on Import", @"导入纹理档位"), textureTierKey,
-                        @[localized(@"Original", @"原版"), @"2×", @"4×", @"6×"], @[@0, @2, @4, @6], 2),
+                        @[localized(@"Original", @"原版"), @"2×", @"4×"], textureTiers(), 2),
                 ]];
+                UIAction *followDevice = [UIAction actionWithTitle:localized(
+                    @"Use Device Language for Launcher", @"启动器跟随设备语言")
+                    image:nil identifier:nil handler:^(UIAction *action) {
+                        (void)action;
+                        [[NSUserDefaults standardUserDefaults] removeObjectForKey:launcherLanguageKey];
+                        launcherLanguageDirty = YES;
+                        launcherSettingsDirty = YES;
+                    }];
+                followDevice.state = launcherLanguageOverride() ? UIMenuElementStateOff : UIMenuElementStateOn;
+                [items addObject:followDevice];
                 if (includedGamePresent && localGamePresent) {
                     UIAction *included = [UIAction actionWithTitle:localized(@"Use Included Game", @"使用内置游戏") image:nil identifier:nil
                         handler:^(UIAction *action) { (void)action; gameSourceRequest = 1; }];
@@ -939,14 +1169,26 @@ bool touchhle_ios_landing_set(SDL_Window *sdlWindow, const char *text, const cha
                         handler:^(UIAction *action) { (void)action; gameSourceRequest = 2; }];
                     [items addObject:[UIMenu menuWithTitle:localized(@"Game Data", @"游戏资料") children:@[included, local]]];
                 }
+                NSMutableArray<UIMenuElement *> *debug = [NSMutableArray arrayWithObject:
+                    numberMenu(localized(@"Screen Orientation", @"屏幕方向"), orientationModeKey,
+                        @[localized(@"Landscape Only", @"仅横屏"),
+                          localized(@"Portrait Only", @"仅竖屏"),
+                          localized(@"Allow Rotation", @"不限制旋转")], @[@0, @1, @2], 0)];
+                if (frameDumpAvailable) {
+                    [debug addObject:numberMenu(localized(@"Frame Dump", @"帧转储"), frameDumpKey,
+                        @[localized(@"Off", @"关闭"),
+                          localized(@"Show Capture 32 · capture slows gameplay", @"局内显示转储 32 帧按钮 · 录制时会变慢")],
+                        @[@0, @1], 0)];
+                }
                 if (includedGamePresent) {
                     UIAction *testSaves = [UIAction actionWithTitle:localized(@"Import Test Saves", @"导入测试存档")
                         image:nil identifier:@"launcher-import-test-saves" handler:^(UIAction *action) {
                             (void)action;
                             [owner confirmTestSaveImport];
                         }];
-                    [items addObject:[UIMenu menuWithTitle:localized(@"Debug", @"调试") children:@[testSaves]]];
+                    [debug addObject:testSaves];
                 }
+                [items addObject:[UIMenu menuWithTitle:localized(@"Debug", @"调试") children:debug]];
                 complete(items);
             }]
         ]];
@@ -993,6 +1235,7 @@ bool touchhle_ios_landing_set(SDL_Window *sdlWindow, const char *text, const cha
 
 void touchhle_ios_landing_controls(SDL_Window *window, bool ready, bool importing) {
     TouchHLEHostOverlay *overlay = host_overlay(touchhle_ios_window(window));
+    if (!importing) [overlay checkGraphicsGuide:nil];
     overlay.play.enabled = ready && !importing;
     overlay.importGame.enabled = !importing;
     overlay.saves.enabled = !importing;
@@ -1009,12 +1252,11 @@ bool touchhle_ios_landing_take_path(SDL_Window *window, char *path, size_t capac
     return true;
 }
 
-bool touchhle_ios_landing_take_play(SDL_Window *window, TouchHLEDisplaySnapshot *display) {
+bool touchhle_ios_landing_take_play(SDL_Window *window) {
     TouchHLEHostOverlay *overlay = host_overlay(touchhle_ios_window(window));
     BOOL requested = overlay.playRequested;
     overlay.playRequested = NO;
     if (requested) {
-        *display = overlay.playDisplay;
         fprintf(stderr,
                 "[IOSHost] launcher-play-intent window=%p overlay=%p overlayFrame=%.0fx%.0f "
                 "playFrame=%.0fx%.0f\n",
@@ -1025,6 +1267,36 @@ bool touchhle_ios_landing_take_play(SDL_Window *window, TouchHLEDisplaySnapshot 
                 overlay ? overlay.play.frame.size.height : 0.0);
     }
     return requested;
+}
+
+void touchhle_ios_marker_menu(SDL_Window *window, int32_t mask, int32_t selected, bool busy) {
+    TouchHLEHostOverlay *overlay = host_overlay(touchhle_ios_window(window));
+    UIButton *button = overlay.marker;
+    button.hidden = mask < 0;
+    button.enabled = !busy;
+    if (mask < 0 || busy) return;
+    NSMutableArray<UIMenuElement *> *items = [NSMutableArray array];
+    for (NSNumber *level in textureTiers()) {
+        int32_t n = level.intValue;
+        if (n != 0 && !(mask & (1 << n))) continue;
+        NSString *title = n == 0 ? localized(@"Original", @"原版") :
+            [NSString stringWithFormat:@"vandal.marker · %d×", n];
+        UIAction *item = [UIAction actionWithTitle:title image:nil identifier:nil handler:^(UIAction *action) {
+            (void)action; gameSourceRequest = 10 + n;
+        }];
+        item.state = n == selected ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [items addObject:item];
+    }
+    [items addObject:[UIAction actionWithTitle:localized(@"Import vandal.marker…", @"导入 vandal.marker…")
+        image:nil identifier:nil handler:^(UIAction *action) {
+            (void)action; [host_overlay(touchhle_ios_window(window)) chooseGame];
+        }]];
+    NSString *quality = selected ? [NSString stringWithFormat:@"%d×", selected] : localized(@"Original", @"原版");
+    UIButtonConfiguration *cfg = button.configuration;
+    cfg.title = [NSString stringWithFormat:@"%@ · %@", localized(@"Textures", @"纹理"), quality];
+    button.configuration = cfg;
+    button.showsMenuAsPrimaryAction = YES;
+    button.menu = [UIMenu menuWithTitle:localized(@"Included game · Texture pack", @"内置游戏 · 纹理包") children:items];
 }
 
 void touchhle_ios_landing_sources(bool included, bool local) {
@@ -1052,8 +1324,7 @@ bool touchhle_ios_landing_take_settings(void) {
 }
 
 int32_t touchhle_ios_landing_tier(void) {
-    id value = [[NSUserDefaults standardUserDefaults] objectForKey:textureTierKey];
-    return [value isKindOfClass:NSNumber.class] ? [value intValue] : 2;
+    return numberPreference(textureTierKey, textureTiers(), 2).intValue;
 }
 
 int32_t touchhle_ios_landing_take_save_slot(void) {
@@ -1081,9 +1352,17 @@ static NSString *saveFieldTitle(NSString *path) {
         @"player/weapons/burst_rifle/available":localized(@"Heavy Pulse Rifle — Owned", @"大脉冲 — 持有"),
         @"player/weapons/burst_rifle/clip":localized(@"Heavy Pulse Rifle — Clip", @"大脉冲 — 弹匣"),
         @"player/weapons/burst_rifle/altmode":localized(@"Heavy Pulse Rifle — Alt Mode", @"大脉冲 — 副模式"),
-        @"dlc_modules/attack/unlocked":localized(@"Attack Module", @"攻击增强"),
-        @"dlc_modules/defense/unlocked":localized(@"Defense Module", @"防御增强"),
-        @"dlc_modules/loot/unlocked":localized(@"Loot Module", @"掉落增强"),
+        @"dlc_modules/attack/unlocked":localized(@"Damage Module", @"伤害模块"),
+        @"dlc_modules/defense/unlocked":localized(@"Armor Module", @"护甲模块"),
+        @"dlc_modules/loot/unlocked":localized(@"Credit Module", @"信用点模块"),
+        @"auto_reload":localized(@"Auto reload", @"自动装填"),
+        @"brightness":localized(@"Brightness", @"亮度"),
+        @"music_volume":localized(@"Music volume", @"音乐音量"),
+        @"sensitivity":localized(@"Sensitivity", @"灵敏度"),
+        @"sfx_volume":localized(@"Sound effects volume", @"音效音量"),
+        @"subtitles_enabled":localized(@"Subtitles", @"字幕"),
+        @"tutorials_enabled":localized(@"Tutorials", @"教程提示"),
+        @"y_flipped":localized(@"Invert vertical look", @"反转垂直视角"),
     };
     return common[path] ?: path;
 }
@@ -1106,7 +1385,9 @@ static NSString *saveFieldTitle(NSString *path) {
         target:self action:@selector(save)] autorelease];
     self.navigationItem.rightBarButtonItem.enabled = NO;
     self.changes = [NSMutableDictionary dictionary];
-    NSArray<NSString *> *quick = @[@"player/inventory/credits", @"player/inventory/nodes", @"player/upgrade_level_rig",
+    NSArray<NSString *> *quick = self.slot == 3
+        ? @[@"dlc_modules/attack/unlocked", @"dlc_modules/defense/unlocked", @"dlc_modules/loot/unlocked"]
+        : @[@"player/inventory/credits", @"player/inventory/nodes", @"player/upgrade_level_rig",
         @"player/weapons/burst_rifle/available", @"player/weapons/burst_rifle/clip", @"player/weapons/burst_rifle/altmode"];
     NSArray<NSMutableArray<NSString *> *> *sections = @[[NSMutableArray array], [NSMutableArray array], [NSMutableArray array], [NSMutableArray array]];
     for (NSString *key in quick) {
@@ -1117,10 +1398,18 @@ static NSString *saveFieldTitle(NSString *path) {
         NSUInteger category = [key hasPrefix:@"player/weapons/"] ? 1 : [key hasPrefix:@"player/"] ? 2 : 3;
         [sections[category] addObject:key];
     }
-    self.groups = sections;
-    self.titles = @[localized(@"Quick Edit", @"快捷修改"), localized(@"Weapons", @"武器"),
-        localized(@"Player", @"角色"), localized(@"Progress and Settings", @"进度与设置")];
+    if (self.slot == 3) {
+        self.groups = @[sections[0], sections[3]];
+        self.titles = @[localized(@"Bonus modules · All three slots", @"内购模块 · 三档共享"),
+                        localized(@"Shared Settings", @"共享设置")];
+    } else {
+        self.groups = sections;
+        self.titles = @[localized(@"Quick Edit", @"快捷修改"), localized(@"Weapons", @"武器"),
+            localized(@"Player", @"角色"), localized(@"Progress and Settings", @"进度与设置")];
+    }
     self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.estimatedRowHeight = 60;
 }
 
 - (void)cancel { [self dismissViewControllerAnimated:YES completion:nil]; }
@@ -1151,24 +1440,60 @@ static NSString *saveFieldTitle(NSString *path) {
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     (void)tableView;
+    if (self.slot == 3 && section == 0) {
+        return localized(@"Save, then load a slot to apply the changes. Switching a module off removes its bonus and RIG attachment. Credits already collected are kept. Editing is local and makes no purchase.",
+            @"保存后重新读档生效。关闭会移除对应加成和背甲上的模块，已拾取的信用点保留。只修改本地存档，不会发起购买。");
+    }
     return (NSUInteger)section + 1 == self.groups.count
         ? localized(@"Saving backs up all three slots. Use Data Folder to export an external copy.",
                     @"保存时会备份三个存档槽。可用游戏资料夹导出外部备份。") : nil;
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"scalar"];
-    if (!cell) cell = [[[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"scalar"] autorelease];
+    BOOL module = self.slot == 3 && indexPath.section == 0;
+    NSString *reuse = module ? @"module" : @"scalar";
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:reuse];
+    if (!cell) cell = [[[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:reuse] autorelease];
     NSString *key = self.groups[(NSUInteger)indexPath.section][(NSUInteger)indexPath.row];
     cell.textLabel.text = saveFieldTitle(key);
     cell.textLabel.numberOfLines = 2;
+    if (module) {
+        NSDictionary *details = @{
+            @"dlc_modules/attack/unlocked":localized(@"+25% damage to Necromorphs", @"对尸变体造成的伤害 +25%"),
+            @"dlc_modules/defense/unlocked":localized(@"−25% damage taken", @"受到的伤害 −25%"),
+            @"dlc_modules/loot/unlocked":localized(@"+25% credits per pickup", @"拾取的信用点 +25%"),
+        };
+        cell.detailTextLabel.text = details[key];
+        cell.detailTextLabel.numberOfLines = 0;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        UISwitch *toggle = (UISwitch *)cell.accessoryView;
+        if (!toggle) {
+            toggle = [[[UISwitch alloc] initWithFrame:CGRectZero] autorelease];
+            [toggle addTarget:self action:@selector(moduleChanged:) forControlEvents:UIControlEventValueChanged];
+            cell.accessoryView = toggle;
+        }
+        toggle.tag = indexPath.row;
+        toggle.accessibilityIdentifier = [@"dlc-" stringByAppendingString:[key componentsSeparatedByString:@"/"][1]];
+        toggle.accessibilityLabel = cell.textLabel.text;
+        toggle.accessibilityHint = cell.detailTextLabel.text;
+        toggle.on = [(self.changes[key] ?: self.values[key]) boolValue];
+        return cell;
+    }
     cell.detailTextLabel.text = self.changes[key] ?: self.values[key];
     cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     return cell;
 }
 
+- (void)moduleChanged:(UISwitch *)toggle {
+    NSString *key = self.groups[0][(NSUInteger)toggle.tag];
+    if (toggle.isOn == [self.values[key] boolValue]) [self.changes removeObjectForKey:key];
+    else self.changes[key] = toggle.isOn ? @"1" : @"0";
+    self.navigationItem.rightBarButtonItem.enabled = self.changes.count != 0;
+}
+
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (self.slot == 3 && indexPath.section == 0) return;
     NSString *key = self.groups[(NSUInteger)indexPath.section][(NSUInteger)indexPath.row];
     UIAlertController *editor = [UIAlertController alertControllerWithTitle:saveFieldTitle(key)
         message:key preferredStyle:UIAlertControllerStyleAlert];
@@ -1214,9 +1539,10 @@ void touchhle_ios_landing_show_save(SDL_Window *window, uint32_t slot, const cha
     TouchHLESaveEditor *editor = [[[TouchHLESaveEditor alloc] initWithStyle:UITableViewStyleInsetGrouped] autorelease];
     editor.slot = slot;
     editor.values = fields;
-    editor.title = slot == 3 ? localized(@"Shared Settings and Add-ons", @"共享设置与内购插件")
+    editor.title = slot == 3 ? localized(@"Shared Settings and Modules", @"共享设置与内购模块")
         : [NSString stringWithFormat:localized(@"Story Slot %u", @"剧情存档 %u"), slot + 1];
     UINavigationController *navigation = [[[UINavigationController alloc] initWithRootViewController:editor] autorelease];
+    navigation.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
     [root presentViewController:navigation animated:YES completion:nil];
 }
 
@@ -1267,15 +1593,17 @@ int32_t touchhle_ios_coordinate_folder(void *handle, bool writing, void *context
 void touchhle_ios_get_portable_preferences(TouchHLEPortablePreferences *out) {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     NSInteger fps = touchhle_ios_fps_limit_preference();
-    NSInteger tier = touchhle_ios_landing_tier();
-    out->fps = (fps == -1 || fps == 30 || fps == 60 || fps == 70) ? (int32_t)fps : 0;
-    out->tier = (tier == 0 || tier == 4 || tier == 6) ? (int32_t)tier : 2;
+    int32_t tier = touchhle_ios_landing_tier();
+    out->fps = (fps == -1 || fps == 30 || fps == 60 || fps == 70 || fps == 90 || fps == 120) ? (int32_t)fps : 0;
+    out->tier = tier;
     out->text_layers = touchhle_ios_text_preferences();
     out->advanced_lighting = touchhle_ios_advanced_lighting_preference() ? 1 : 0;
-    out->hd_language = touchhle_ios_hd_language();
+    // Do not freeze the source phone's automatic choice in a portable backup.
+    out->hd_language = (uint32_t)gameLanguagePreference();
     out->show_fps = touchhle_ios_show_fps() ? 1 : 0;
     out->resolution_mode = touchhle_ios_resolution_mode();
     out->render_scale = touchhle_ios_render_scale();
+    out->supersample = touchhle_ios_supersample();
     out->msaa_samples = touchhle_ios_msaa_samples();
     out->anisotropy = touchhle_ios_anisotropy();
 }
@@ -1283,13 +1611,18 @@ void touchhle_ios_get_portable_preferences(TouchHLEPortablePreferences *out) {
 bool touchhle_ios_set_portable_preferences(const TouchHLEPortablePreferences *values) {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     [defaults setInteger:values->fps forKey:@"DSHostFrameRateLimit"];
-    [defaults setInteger:values->tier forKey:textureTierKey];
+    [defaults setInteger:values->tier == 6 ? 4 : values->tier forKey:textureTierKey];
     [defaults setInteger:values->text_layers forKey:textLayersKey];
     [defaults setInteger:values->advanced_lighting forKey:nativeEffectsKey];
-    [defaults setInteger:values->hd_language forKey:hdLanguageKey];
+    if (values->hd_language == UINT32_MAX)
+        [defaults removeObjectForKey:hdLanguageKey];
+    else if (values->hd_language < 8)
+        [defaults setInteger:values->hd_language forKey:hdLanguageKey];
+    // Older exports without a language leave the local choice untouched.
     [defaults setBool:values->show_fps != 0 forKey:showFPSKey];
     [defaults setInteger:values->resolution_mode forKey:resolutionModeKey];
     [defaults setInteger:values->render_scale forKey:renderScaleKey];
+    [defaults setInteger:values->supersample forKey:supersampleKey];
     [defaults setInteger:values->msaa_samples forKey:msaaKey];
     [defaults setInteger:values->anisotropy forKey:anisoKey];
     // The pending portable preset is cleared from the generation only after

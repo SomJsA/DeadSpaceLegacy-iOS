@@ -11,6 +11,7 @@ import json
 import mmap
 from pathlib import Path
 import re
+import struct
 import sys
 
 import capstone
@@ -93,6 +94,7 @@ def load_input(manifest: Path, fixture=False, dependency=None):
 class Compiler:
     def __init__(self, image, binary, page_shift=PAGE_SHIFT):
         self.image = image
+        self.group_combat_transfers = False
         self.page_shift = page_shift
         self.binary = binary
         self.sections = [
@@ -284,19 +286,26 @@ class Compiler:
 
     def taken_arm_table_predecessors(self, key, prior, decoded, alternate_entries,
                                      taken_guards, observed_keys):
-        if len(prior) != 3:
+        # (setup instruction count, guard-to-setup bytes, CMP-to-guard words).
+        # The longer schedule saves texture format locals around the dispatch.
+        schedule = {3: (12, 1), 5: (16, 4)}.get(len(prior))
+        if schedule is None:
             return []
+        distance, before = schedule
         setup = prior[0].address
         guard = taken_guards.get(setup)
         if guard is None or observed_keys.intersection((guard, key, *(p.address for p in prior))):
             return []
-        # The sequential chain stops at the ADR entered from the taken edge.
-        # The CMP must dominate the guard as well.
-        compare = self.table_predecessors(guard, decoded, alternate_entries, 1)
-        default_path = [self.decode(pc, False) for pc in range(guard, setup, 4) if pc in decoded]
-        if len(compare) != 1 or len(default_path) != 3 or any(p is None for p in default_path):
+        if setup - guard != distance:
             return []
-        return [*compare, *default_path, *prior]
+        # Entering a scheduled store or MOVW independently can bypass CMP.
+        prefix = self.table_predecessors(guard, decoded, alternate_entries, before)
+        if len(prefix) != before or any(p.address in observed_keys for p in prefix[1:]):
+            return []
+        default_path = [self.decode(pc, False) for pc in range(guard, setup, 4) if pc in decoded]
+        if len(default_path) != distance // 4 or any(p is None for p in default_path):
+            return []
+        return [*prefix, *default_path, *prior]
 
     def add_table_targets(self, candidates, queue, decoded, alternate_entries, it_continuations,
                           taken_guards, guard_proofs, observed_keys, unbounded_recovery):
@@ -342,9 +351,12 @@ class Compiler:
             self.control["case_count"] += len(table.targets)
             self.control["inline_data_bytes"] += sum(end - start for start, end in table.data_ranges)
             if taken_prior:
-                guard = taken_prior[1].address
-                setup = taken_prior[4].address
-                no_other_entry = {guard, key, *(p.address for p in taken_prior[5:])}
+                setup = prior[0].address
+                guard = taken_guards[setup]
+                # Protect the scheduled instructions on both sides of the
+                # guard, but not the default path which never reads the table.
+                no_other_entry = {key, *(p.address for p in taken_prior[1:]
+                                        if p.address <= guard or p.address > setup)}
                 guard_proofs.append((setup, guard, no_other_entry, table.data_ranges))
             elif table.guarded_fallthrough is not None:
                 guard_proofs.append((None, guard, no_other_entry, table.data_ranges))
@@ -404,7 +416,7 @@ class Compiler:
                 raw = ((raw & 0xffff) << 16) | (raw >> 16)
             status = integer_ops.lower(instruction, thumb)
             if status is None:
-                status = float_ops.lower(instruction, thumb)
+                status = float_ops.lower(instruction, thumb, group_combat=self.group_combat_transfers)
             if status is None:
                 status = dsp_ops.lower(instruction, thumb)
             if exclusive and status is None:
@@ -444,7 +456,7 @@ class Compiler:
                 if target != next_linear:
                     if target in alternate_entries:
                         taken_guards.pop(target, None)
-                    elif (limit is None and not thumb and target == next_linear + 8
+                    elif (limit is None and not thumb and target - next_linear in (8, 12)
                           and instruction.id == a.ARM_INS_B
                           and instruction.cc in (a.ARM_CC_LS, a.ARM_CC_LO)):
                         taken_guards[target] = key
@@ -706,6 +718,24 @@ def render_pages(instructions, output, digest, base, linear=False, page_shift=PA
     return ["dispatch.c", *page_files]
 
 
+def with_vertex_array_cases(seeds, binary, digest, *, whole, fixture):
+    """Include the five ARM cases of VertexArray::Get(int,int,float*) const.
+
+    The 1.3.34 switch uses LR as a scaled index, with unrelated field loads
+    between the bound check and ADD pc,r0,r8. Only the first two cases were
+    otherwise reachable. Keep the table and following FP constants as data.
+    """
+    if not whole or fixture or digest != PINNED_IMAGE_SHA256:
+        return tuple(seeds)
+    table = 0x53D200
+    # In this exact slice, __TEXT starts at VM 0x1000 and file offset zero.
+    offsets = struct.unpack_from("<5I", binary, table - 0x1000)
+    cases = tuple(table + offset for offset in offsets)
+    if cases != (0x53D214, 0x53D228, 0x53D23C, 0x53D364, 0x53D2A8):
+        raise ValueError("Unexpected VertexArray::Get switch in the pinned guest")
+    return tuple(dict.fromkeys((*seeds, *cases)))
+
+
 def roots_for(image, start, seeds, whole):
     roots = [*seeds]
     if start is not None:
@@ -761,7 +791,8 @@ def validate_observed_roots(compiler, roots, name):
 
 def compile_manifest(manifest, output, seeds=(), whole=False, limit=None, fixture=False,
                      dylibs=None, linear=False, observed_seeds=None, exclusive=False, page_shift=PAGE_SHIFT,
-                     reuse_layout=None, pointer_dispatch=False, translation_history=None):
+                     reuse_layout=None, pointer_dispatch=False, translation_history=None,
+                     group_combat_transfers=False):
     compiler_sources = {name: Path(__file__).with_name(name) for name in (
         "translate.py", "translation_record.py", "control_tables.py", "integer_ops.py",
         "float_ops.py", "dsp_ops.py", "exclusive_ops.py", "native.h",
@@ -780,9 +811,14 @@ def compile_manifest(manifest, output, seeds=(), whole=False, limit=None, fixtur
         if digest_file(layout_coverage) != layout_sha256:
             raise ValueError("previous layout changed while reading it")
     entry = image["entry"]["address"] | int(image["entry"]["isa"] == "thumb")
-    seeds = tuple(seeds)
+    seeds = with_vertex_array_cases(seeds, binary, digest, whole=whole, fixture=fixture)
     roots = roots_for(image, entry, seeds, whole)
     compiler = Compiler(image, binary, page_shift=page_shift)
+    if group_combat_transfers:
+        # Dependencies retain scalar transfers even if their virtual addresses overlap.
+        if fixture or not linear or digest != float_ops.COMBAT_GUEST_SHA256:
+            raise ValueError("grouped combat transfers require the verified 1.3.34 image and block ABI")
+        compiler.group_combat_transfers = True
     observed, observed_digest = read_observed_roots(observed_seeds)
     used = validate_observed_roots(compiler, observed.pop("Dead Space", ()), "Dead Space")
     report = compiler.recover(roots, limit=limit, observed=used, exclusive=exclusive)
@@ -847,6 +883,8 @@ def compile_manifest(manifest, output, seeds=(), whole=False, limit=None, fixtur
         "reused_layout_coverage_sha256": layout_sha256,
         "compiler_source_sha256": compiler_fingerprint,
     }
+    if group_combat_transfers:
+        options["group_combat_transfers"] = True
     if any(digest_file(path) != compiler_fingerprint[name] for name, path in compiler_sources.items()):
         raise ValueError("AOT compiler sources changed during generation")
     write_record(output, batches, shards, sources, options, coverage_text, translation_history)
@@ -877,6 +915,8 @@ def main():
                         help="retain the C shard membership from a previous generated directory")
     parser.add_argument("--pointer-dispatch", action="store_true",
                         help="route native guest pages through statically linked function tables")
+    parser.add_argument("--group-combat-transfers", action="store_true",
+                        help="batch verified 1.3.34 ARM VFP transfers on little-endian iOS")
     parser.add_argument("--translation-history", type=Path,
                         help="retain metadata here (default: translation-history next to the output)")
     args = parser.parse_args()
@@ -890,6 +930,7 @@ def main():
             dylibs=args.dylibs, linear=args.linear, observed_seeds=args.observed_seeds,
             exclusive=args.exclusive, page_shift=args.page_shift, reuse_layout=args.reuse_layout,
             pointer_dispatch=args.pointer_dispatch,
+            group_combat_transfers=args.group_combat_transfers,
             translation_history=(args.translation_history if args.translation_history is not None
                                  else args.output.parent / "translation-history"),
         )

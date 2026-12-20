@@ -11,14 +11,14 @@
 //!
 //! The host keeps the guest's **logical** coordinate system unchanged: the
 //! original app lays out its EAGL view from `UIScreen.bounds` in points and
-//! stores its camera aspect as the displayed landscape ratio. We therefore:
+//! stores its camera aspect separately from the UIKit point bounds. We therefore:
 //!
 //! * report the panel's real portrait point size through `UIScreen.bounds`;
 //! * force the EAGL renderbuffer to the real drawable's pixel extent when the
 //!   drawable is the full-screen layer;
 //! * present that frame through the existing rotation matrix, so the displayed
 //!   aspect equals the physical panel and no app-added bars are required;
-//! * keep the camera policy on the same continuous aspect (`landscape_aspect`).
+//! * keep the camera and viewport on the same ordered width-to-height ratio.
 //!
 //! Safe-area insets do not shrink the 3D background. They are exported so
 //! interactive host overlays can stay inside the usable rectangle. Guest
@@ -30,7 +30,8 @@
 //! concrete reason instead of presenting stale/extrapolated pixels. Once the
 //! guest's storage matches the new drawable again, the direct path re-enters.
 
-use crate::ds_aspect_policy::{aspect_class, landscape_aspect};
+use crate::ds_aspect_policy::{aspect_class, display_aspect};
+use std::time::{Duration, Instant};
 
 /// Safe-area insets in logical points.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -66,12 +67,67 @@ impl SafeInsets {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub(crate) enum PlayOrientation {
+    Landscape = 1,
+    Portrait = 2,
+}
+
+impl PlayOrientation {
+    pub(crate) fn required(code: u32) -> Option<Self> {
+        match code {
+            1 => Some(Self::Landscape),
+            2 => Some(Self::Portrait),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn accepts(required: Option<Self>, geometry: &DisplayGeometry) -> bool {
+        geometry.play_orientation().is_some_and(|orientation| {
+            required.is_none_or(|required| required == orientation)
+        })
+    }
+}
+
+/// Refresh UIKit's orientation policy when the active panel changes. Retry a
+/// requested axis at most once per second while the same panel is still settling.
+pub(crate) struct OrientationRequests {
+    last: Option<((u32, u32, u32), Instant)>,
+}
+
+impl OrientationRequests {
+    pub(crate) const fn new() -> Self {
+        Self { last: None }
+    }
+
+    pub(crate) fn update(
+        &mut self,
+        geometry: &DisplayGeometry,
+        required: Option<PlayOrientation>,
+        now: Instant,
+    ) -> bool {
+        let (width, height) = geometry.panel_pixels;
+        // The logical orientation can swap width and height without switching
+        // panels. A fold can also resize an existing UIKit scene.
+        let panel = (geometry.display_id, width.min(height), width.max(height));
+        let settling = required.is_some() && !PlayOrientation::accepts(required, geometry);
+        if self.last.is_some_and(|(previous, at)| {
+            previous == panel && (!settling || now.duration_since(at) < Duration::from_secs(1))
+        }) {
+            return false;
+        }
+        self.last = Some((panel, now));
+        true
+    }
+}
+
 /// One sample of the real host display.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DisplayGeometry {
     pub scene_available: bool,
-    /// `UIInterfaceOrientation`: 1 portrait, 2 upside down, 3 landscape left,
-    /// 4 landscape right. Kept numeric to avoid UIKit dependencies.
+    /// `UIInterfaceOrientation`: 1 portrait, 2 upside down, 3 landscape right,
+    /// 4 landscape left. Kept numeric to avoid UIKit dependencies.
     pub orientation: u32,
     /// Monotonic notification/hash generation from the Objective-C bridge.
     pub generation: u32,
@@ -217,13 +273,17 @@ impl DisplayGeometry {
         }
     }
 
-    /// The displayed landscape aspect the camera must use.
+    /// The Play framebuffer width-to-height ratio the camera must use.
     pub fn camera_aspect(&self) -> Option<f32> {
-        landscape_aspect(self.drawable_pixels.0, self.drawable_pixels.1)
+        display_aspect(self.drawable_pixels.0, self.drawable_pixels.1)
     }
 
     pub fn camera_class(&self) -> &'static str {
-        self.camera_aspect().map(aspect_class).unwrap_or("invalid")
+        match self.camera_aspect() {
+            Some(_) if self.drawable_pixels.0 < self.drawable_pixels.1 => "portrait",
+            Some(aspect) => aspect_class(aspect),
+            None => "invalid",
+        }
     }
 
     /// Normalised safe-area fractions in the drawable's point space. Host
@@ -252,18 +312,9 @@ impl DisplayGeometry {
     }
 
     /// Whether a frame with these pixels can be published directly to the
-    /// current drawable without stretching or cropping. The ordering of the
-    /// axes is ignored because presentation rotates the guest frame.
+    /// current drawable without scaling or rotating the pixel buffer.
     pub fn presentation_matches(&self, dimensions: (u32, u32)) -> bool {
-        let a = (
-            dimensions.0.min(dimensions.1),
-            dimensions.0.max(dimensions.1),
-        );
-        let b = (
-            self.drawable_pixels.0.min(self.drawable_pixels.1),
-            self.drawable_pixels.0.max(self.drawable_pixels.1),
-        );
-        a == b
+        dimensions == self.drawable_pixels
     }
 
     /// Accept full-screen Play geometry only when the scene points and pixels
@@ -295,12 +346,35 @@ impl DisplayGeometry {
             )
     }
 
-    /// A phone can start the game once UIKit and the drawable agree on landscape.
-    pub(crate) fn is_landscape_play(&self) -> bool {
-        matches!(self.orientation, 3 | 4)
-            && self.window_points.0 > self.window_points.1
-            && self.drawable_pixels.0 > self.drawable_pixels.1
-            && self.is_usable_source()
+    /// A Play snapshot must agree with UIKit's ordering of the drawable axes.
+    pub(crate) fn play_orientation(&self) -> Option<PlayOrientation> {
+        if !self.is_usable_source() {
+            return None;
+        }
+        match self.orientation {
+            1 | 2 if self.drawable_pixels.0 < self.drawable_pixels.1
+                && self.window_points.0 < self.window_points.1 => Some(PlayOrientation::Portrait),
+            3 | 4 if self.drawable_pixels.0 > self.drawable_pixels.1
+                && self.window_points.0 > self.window_points.1 => Some(PlayOrientation::Landscape),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_duo_panel(&self) -> bool {
+        let (w, h) = self.panel_pixels;
+        matches!((w.min(h), w.max(h)), (1398, 2034) | (2007, 2853))
+    }
+
+    pub(crate) fn guest_orientation_argument(&self) -> Option<&'static str> {
+        match self.orientation {
+            2 => Some("--upside-down"),
+            // Keep the stock guest's logical landscape pose on both Duo
+            // panels. UIKit's physical landscape direction stays independent.
+            3 if self.is_duo_panel() => Some("--landscape-left"),
+            3 => Some("--landscape-right"),
+            4 => Some("--landscape-left"),
+            _ => None,
+        }
     }
 
     /// Exact pixel identity of the play-locked source and the current output.
@@ -574,7 +648,7 @@ mod tests {
     }
 
     #[test]
-    fn iphone_portrait_drawable_becomes_fullscreen_landscape_aspect() {
+    fn iphone_portrait_drawable_uses_its_own_camera_aspect() {
         let g = geometry(
             (1179, 2556),
             (1179, 2556),
@@ -582,25 +656,25 @@ mod tests {
             SafeInsets::default(),
         );
         assert_eq!(g.portrait_points(), (393, 852));
-        assert_eq!(g.camera_aspect(), Some(2556.0 / 1179.0));
+        assert_eq!(g.camera_aspect(), Some(1179.0 / 2556.0));
         assert_eq!(
             g.fullscreen_renderbuffer_pixels((393, 852)),
             Some((1179, 2556))
         );
         assert!(g.presentation_matches((1179, 2556)));
-        assert!(g.presentation_matches((2556, 1179)));
+        assert!(!g.presentation_matches((2556, 1179)));
         assert!(!g.presentation_matches((960, 1440)));
     }
 
     #[test]
-    fn ipad_4_3_is_narrow_and_keeps_its_own_pixel_extent() {
+    fn ipad_4_3_portrait_keeps_its_own_pixel_extent() {
         let g = geometry(
             (2048, 2732),
             (2048, 2732),
             (1024, 1366),
             SafeInsets::default(),
         );
-        assert_eq!(g.camera_class(), "narrow");
+        assert_eq!(g.camera_class(), "portrait");
         assert_eq!(
             g.fullscreen_renderbuffer_pixels((1024, 1366)),
             Some((2048, 2732))
@@ -634,7 +708,7 @@ mod tests {
         let fractions = g.safe_fractions();
         assert!(fractions.top > 0.0 && fractions.top < 0.1);
         assert!(fractions.bottom > 0.0 && fractions.bottom < 0.1);
-        assert_eq!(g.camera_aspect(), Some(2556.0 / 1179.0));
+        assert_eq!(g.camera_aspect(), Some(1179.0 / 2556.0));
         let wild = SafeInsets {
             top: 10000.0,
             left: 10000.0,
@@ -712,12 +786,10 @@ mod tests {
     }
 
     fn fixed_source() -> DisplayGeometry {
-        geometry(
-            (1398, 2034),
-            (1398, 2034),
-            (466, 678),
-            SafeInsets::default(),
-        )
+        DisplayGeometry {
+            orientation: 1,
+            ..geometry((1398, 2034), (1398, 2034), (466, 678), SafeInsets::default())
+        }
     }
 
     fn inner_destination() -> DisplayGeometry {
@@ -739,30 +811,21 @@ mod tests {
         let source = fixed_source();
         let inner = inner_destination();
         let aspect = source.camera_aspect().unwrap();
-        assert!((aspect - 2034.0 / 1398.0).abs() < 0.0001);
-
-        let (x, y, width, height) = DisplayGeometry::fit_rect(aspect, inner.drawable_pixels).unwrap();
-        assert_eq!(x, 0);
-        assert!(y > 0, "inner output is wider than the source");
-        assert_eq!(width, inner.drawable_pixels.0);
-        assert!(height < inner.drawable_pixels.1);
-        assert!(!DisplayGeometry::point_in_rect((x, y, width, height), (10.0, 5.0)));
+        assert_eq!(aspect, 1398.0 / 2034.0);
+        let rect @ (x, y, width, height) =
+            DisplayGeometry::fit_rect(aspect, inner.drawable_pixels).unwrap();
+        assert!(x > 0);
+        assert_eq!(y, 0);
+        assert!(width < inner.drawable_pixels.0);
+        assert_eq!(height, inner.drawable_pixels.1);
+        assert!(!DisplayGeometry::point_in_rect(rect, (10.0, 5.0)));
         assert!(DisplayGeometry::point_in_rect(
-            (x, y, width, height),
-            (width as f32 / 2.0, height as f32 / 2.0 + y as f32)
+            rect, (x as f32 + width as f32 / 2.0, height as f32 / 2.0)
         ));
-
-        let folded_back = geometry(
-            (2034, 1398),
-            (2034, 1398),
-            (678, 466),
-            SafeInsets::default(),
-        );
-        let back = DisplayGeometry::fit_rect(aspect, folded_back.drawable_pixels).unwrap();
-        assert_eq!(back, (0, 0, 2034, 1398));
-        assert!(source.destination_matches_source(&source));
-        assert!(!source.destination_matches_source(&inner));
-        assert!(!source.destination_matches_source(&folded_back));
+        let back = DisplayGeometry::fit_rect(aspect, source.drawable_pixels).unwrap();
+        assert_eq!(back, (0, 0, 1398, 2034));
+        assert!(source.direct_destination_matches(source.drawable_pixels, &source));
+        assert!(!source.direct_destination_matches(source.drawable_pixels, &inner));
     }
 
     #[test]
@@ -796,12 +859,10 @@ mod tests {
 
     #[test]
     fn ordinary_iphone_play_is_full_screen() {
-        let phone = geometry(
-            (750, 1334),
-            (750, 1334),
-            (375, 667),
-            SafeInsets::default(),
-        );
+        let phone = DisplayGeometry {
+            orientation: 1,
+            ..geometry((750, 1334), (750, 1334), (375, 667), SafeInsets::default())
+        };
         let landscape_output = geometry(
             (1334, 750),
             (1334, 750),
@@ -812,14 +873,11 @@ mod tests {
         assert_eq!(
             DisplayGeometry::fit_rect(
                 phone.camera_aspect().unwrap(),
-                landscape_output.drawable_pixels
+                phone.drawable_pixels
             ),
-            Some((0, 0, 1334, 750))
+            Some((0, 0, 750, 1334))
         );
-        // The helper's portrait drawable and the presented landscape output
-        // have the same pixels rotated, so this is a composition case, not a
-        // direct-publication case.
-        assert!(!phone.direct_destination_matches(phone.drawable_pixels, &phone));
+        assert!(phone.direct_destination_matches(phone.drawable_pixels, &phone));
         assert!(!phone.direct_destination_matches(phone.drawable_pixels, &landscape_output));
     }
 
@@ -834,15 +892,71 @@ mod tests {
             content_scale: 2.0,
             ..geometry((750, 1334), (1334, 750), (667, 375), SafeInsets::default())
         };
-        assert!(!portrait.is_landscape_play());
-        assert!(!DisplayGeometry { orientation: 1, ..landscape }.is_landscape_play());
-        assert!(!DisplayGeometry { drawable_pixels: portrait.drawable_pixels, ..landscape }
-            .is_landscape_play());
-        assert!(landscape.is_landscape_play());
+        let horizontal = PlayOrientation::required(1);
+        let vertical = PlayOrientation::required(2);
+        assert!(!PlayOrientation::accepts(horizontal, &portrait));
+        assert!(PlayOrientation::accepts(vertical, &portrait));
+        assert!(PlayOrientation::accepts(None, &portrait));
+        assert!(!PlayOrientation::accepts(None, &DisplayGeometry { orientation: 1, ..landscape }));
+        assert!(!PlayOrientation::accepts(None, &DisplayGeometry {
+            drawable_pixels: portrait.drawable_pixels, ..landscape
+        }));
+        assert!(PlayOrientation::accepts(horizontal, &landscape));
+        assert!(!PlayOrientation::accepts(vertical, &landscape));
         landscape.orientation = 4;
-        assert!(landscape.is_landscape_play());
+        assert!(PlayOrientation::accepts(horizontal, &landscape));
+        assert!(PlayOrientation::accepts(None, &landscape));
+        assert_eq!(portrait.guest_orientation_argument(), None);
+        assert_eq!(landscape.guest_orientation_argument(), Some("--landscape-left"));
+        assert_eq!(inner_destination().guest_orientation_argument(), Some("--landscape-left"));
         assert_eq!(landscape.portrait_points(), (375, 667));
         assert!(landscape.direct_destination_matches(landscape.drawable_pixels, &landscape));
+    }
+
+    #[test]
+    fn duo_fold_refreshes_the_orientation_mask_even_in_the_same_scene() {
+        let mut requests = OrientationRequests::new();
+        let inner = inner_destination();
+        let cover = DisplayGeometry {
+            display_id: inner.display_id,
+            orientation: 1,
+            ..geometry((1398, 2034), (1398, 2034), (466, 678), SafeInsets::default())
+        };
+        let cover_landscape = DisplayGeometry {
+            panel_pixels: (2034, 1398),
+            drawable_pixels: (2034, 1398),
+            window_points: (678, 466),
+            orientation: 3,
+            ..cover
+        };
+        let now = Instant::now();
+        let after = |millis| now + Duration::from_millis(millis);
+        let landscape = Some(PlayOrientation::Landscape);
+
+        assert!(requests.update(&inner, None, now));
+        assert!(requests.update(&cover, landscape, after(100)));
+        assert!(!requests.update(&cover, landscape, after(500)));
+        assert!(requests.update(&cover, landscape, after(1100)));
+        assert!(!requests.update(&cover_landscape, landscape, after(1110)));
+        assert!(requests.update(&inner, None, after(1120)));
+        assert!(!requests.update(&inner, None, after(4000)));
+    }
+
+    #[test]
+    fn duo_unrestricted_cover_does_not_retry_when_it_stays_portrait() {
+        let mut requests = OrientationRequests::new();
+        let cover = DisplayGeometry {
+            orientation: 1,
+            ..geometry((1398, 2034), (1398, 2034), (466, 678), SafeInsets::default())
+        };
+        let now = Instant::now();
+        assert!(requests.update(&cover, None, now));
+        assert!(!requests.update(&cover, None, now + Duration::from_secs(2)));
+        assert!(!requests.update(
+            &cover,
+            Some(PlayOrientation::Portrait),
+            now + Duration::from_secs(3),
+        ));
     }
 
     #[test]
@@ -875,7 +989,7 @@ mod tests {
         zero.display_id = 0;
         assert!(!zero.is_usable_source());
         assert_eq!(source.drawable_pixels, (1398, 2034));
-        assert_eq!(source.camera_aspect(), Some(2034.0 / 1398.0));
+        assert_eq!(source.camera_aspect(), Some(1398.0 / 2034.0));
     }
 
     #[test]

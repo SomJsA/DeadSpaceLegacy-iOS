@@ -30,6 +30,7 @@ pub const UITouchPhaseBegan: UITouchPhase = 0;
 pub const UITouchPhaseMoved: UITouchPhase = 1;
 pub const UITouchPhaseStationary: UITouchPhase = 2;
 pub const UITouchPhaseEnded: UITouchPhase = 3;
+pub const UITouchPhaseCancelled: UITouchPhase = 4;
 
 #[derive(Default)]
 pub struct State {
@@ -289,7 +290,8 @@ pub fn handle_event(env: &mut Environment, event: Event) {
     match event {
         Event::TouchesDown(map) => handle_touches_down(env, map),
         Event::TouchesMove(map) => handle_touches_move(env, map),
-        Event::TouchesUp(map) => handle_touches_up(env, map),
+        Event::TouchesUp(map) => handle_touches_finish(env, map, false),
+        Event::TouchesCancelled(map) => handle_touches_finish(env, map, true),
         other => {
             // ui_touch::handle_event only ever wants touch events; non-touch
             // events are filtered out before getting here. Log instead of
@@ -771,7 +773,7 @@ fn ultrahle_minionjump_drain_pending_callback(env: &mut Environment, select_only
     }
 }
 
-fn handle_touches_up(env: &mut Environment, map: HashMap<FingerId, Coords>) {
+fn handle_touches_finish(env: &mut Environment, map: HashMap<FingerId, Coords>, cancelled: bool) {
     let pool: id = msg_class![env;
         NSAutoreleasePool new];
     let timestamp: NSTimeInterval = {
@@ -836,7 +838,11 @@ fn handle_touches_up(env: &mut Environment, map: HashMap<FingerId, Coords>) {
             host.previous_location = host.location;
             host.location = location;
             host.timestamp = timestamp;
-            host.phase = UITouchPhaseEnded;
+            host.phase = if cancelled {
+                UITouchPhaseCancelled
+            } else {
+                UITouchPhaseEnded
+            };
         }
 
         let _: () = msg![env;
@@ -861,10 +867,15 @@ fn handle_touches_up(env: &mut Environment, map: HashMap<FingerId, Coords>) {
     let event = ui_event::new_event(env, all_touches_set);
     autorelease(env, event);
     for (view, v_set) in view_touches {
-        let _: () = msg![env;
-            view touchesEnded:v_set withEvent:event];
-        super::ui_gesture_recognizer::touches_ended(env, view, v_set);
-        touchhle_send_cocos_touch_aliases_to_chain(env, view, "ended", v_set, event);
+        if cancelled {
+            let _: () = msg![env; view touchesCancelled:v_set withEvent:event];
+            super::ui_gesture_recognizer::touches_cancelled(env, view);
+            touchhle_send_cocos_touch_aliases_to_chain(env, view, "cancelled", v_set, event);
+        } else {
+            let _: () = msg![env; view touchesEnded:v_set withEvent:event];
+            super::ui_gesture_recognizer::touches_ended(env, view, v_set);
+            touchhle_send_cocos_touch_aliases_to_chain(env, view, "ended", v_set, event);
+        }
     }
 
     // ULTRAHLE_MINIONJUMP_DRAIN_SELECT_BEGIN

@@ -11,6 +11,7 @@ extern UIWindow *touchhle_ios_window(SDL_Window *window);
 
 @interface TouchHLEWrappedText : UIView
 @property(nonatomic, retain) NSTextStorage *storage;
+@property(nonatomic) BOOL highlightChapterInitial;
 @property(nonatomic, retain) NSLayoutManager *manager;
 @property(nonatomic, retain) NSTextContainer *container;
 - (CGFloat)fitText:(NSString *)text color:(UIColor *)color width:(CGFloat)width
@@ -82,6 +83,18 @@ extern UIWindow *touchhle_ios_window(SDL_Window *window);
             else hi = size;
         }
         used = [self measure:text color:color fontSize:lo lineHeight:spacing lines:&lines];
+    }
+    // The fitting loop replaces the entire attributed string on every pass.
+    // Tint only the final title run, without changing the measured advances.
+    if (self.highlightChapterInitial) {
+        NSCharacterSet *visible = NSCharacterSet.whitespaceAndNewlineCharacterSet.invertedSet;
+        NSRange first = [text rangeOfCharacterFromSet:visible];
+        if (first.location != NSNotFound) {
+            NSRange glyph = [text rangeOfComposedCharacterSequenceAtIndex:first.location];
+            UIColor *red = [UIColor colorWithRed:235.0/255.0 green:42.0/255.0
+                                           blue:48.0/255.0 alpha:CGColorGetAlpha(color.CGColor)];
+            [self.storage addAttribute:NSForegroundColorAttributeName value:red range:glyph];
+        }
     }
     [self setNeedsDisplay];
     return ceil(used);
@@ -245,6 +258,8 @@ static TouchHLETextCard *makeCard(NSDictionary *style, BOOL chapter) {
     card.heading = [[[TouchHLEWrappedText alloc] initWithFrame:CGRectZero] autorelease];
     card.body = [[[TouchHLEWrappedText alloc] initWithFrame:CGRectZero] autorelease];
     card.secondary = [[[TouchHLEWrappedText alloc] initWithFrame:CGRectZero] autorelease];
+    card.body.highlightChapterInitial = chapter;
+    card.secondary.highlightChapterInitial = chapter;
     for (UIView *view in @[card.heading, card.body, card.secondary])
         [card addSubview:view];
     return card;
@@ -362,6 +377,7 @@ static NSString *trialPresentationPath(uint32_t path, bool chinese) {
         case 1: return chinese ? @"直渲" : @"Direct";
         case 2: return chinese ? @"GPU 复制" : @"GPU copy";
         case 3: return chinese ? @"CPU 读回" : @"CPU readback";
+        case 5: return chinese ? @"MSAA 解析" : @"MSAA resolve";
         default: return chinese ? @"待确认" : @"Unknown";
     }
 }

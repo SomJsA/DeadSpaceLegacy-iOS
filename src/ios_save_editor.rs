@@ -1,5 +1,5 @@
 /* This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. */
-//! Read and edit the known story scalars in an iOS Dead Space save.
+//! Edit existing story scalars and the shared settings of an iOS Dead Space save.
 //! Layout, scalar ranges and FNV-1 checksum follow the Android SaveScalarEditor.
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -10,6 +10,9 @@ use std::{
 };
 
 type Result<T> = io::Result<T>;
+
+#[path = "ios_save_editor_dlc.rs"]
+mod dlc;
 
 const FILE_LIMIT: u64 = 16 * 1024 * 1024;
 pub(crate) type Edits = BTreeMap<String, String>;
@@ -31,6 +34,9 @@ enum Scalar {
 }
 
 fn schema(path: &str, kind: u16, shared: bool) -> Option<Scalar> {
+    if dlc::is_module(path) {
+        return (shared && kind == 9).then_some(Scalar::Toggle);
+    }
     let quick = QUICK_FIELDS.iter().find(|(key, _)| *key == path);
     let setting = matches!(
         path,
@@ -42,9 +48,6 @@ fn schema(path: &str, kind: u16, shared: bool) -> Option<Scalar> {
             | "music_volume"
             | "brightness"
             | "sensitivity"
-            | "dlc_modules/attack/unlocked"
-            | "dlc_modules/defense/unlocked"
-            | "dlc_modules/loot/unlocked"
     );
     let story = matches!(
         path,
@@ -91,7 +94,7 @@ fn u32_at(data: &[u8], at: usize) -> Result<u32> {
     Ok(u32::from_le_bytes(*bytes))
 }
 
-fn checksum(data: &[u8]) -> u32 {
+pub(crate) fn checksum(data: &[u8]) -> u32 {
     data.iter().fold(0x811c9dc5, |hash: u32, byte| {
         hash.wrapping_mul(0x01000193) ^ u32::from(*byte)
     })
@@ -100,6 +103,7 @@ fn checksum(data: &[u8]) -> u32 {
 struct Save<'a> {
     raw: &'a [u8],
     data: Range<usize>,
+    strings: Range<usize>,
     objects: Vec<u32>,
     boundaries: Vec<usize>,
     names: Vec<&'a str>,
@@ -144,13 +148,8 @@ impl<'a> Save<'a> {
                     .ok_or_else(|| bad("Missing OHDR section"))?,
             )
             .unwrap();
-        let strings = raw
-            .get(
-                sections
-                    .remove(b"STRS")
-                    .ok_or_else(|| bad("Missing STRS section"))?,
-            )
-            .unwrap();
+        let string_range = sections.remove(b"STRS").ok_or_else(|| bad("Missing STRS section"))?;
+        let strings = &raw[string_range.clone()];
         if table.is_empty() || table.len() % 4 != 0 || table.len() / 4 > 65535 || data.len() < 4 {
             return Err(bad("Invalid save object table"));
         }
@@ -196,6 +195,7 @@ impl<'a> Save<'a> {
         Ok(Self {
             raw,
             data,
+            strings: string_range,
             objects,
             boundaries,
             names,
@@ -284,6 +284,9 @@ impl<'a> Save<'a> {
     fn editable_values(&self, shared: bool) -> Result<Edits> {
         let mut values = Edits::new();
         self.collect(0, "", &mut HashSet::new(), shared, &mut values)?;
+        if shared {
+            self.read_modules(&mut values)?;
+        }
         Ok(values)
     }
 
@@ -343,6 +346,16 @@ impl<'a> Save<'a> {
     }
 
     fn apply(&self, edits: &Edits, shared: bool) -> Result<(Vec<u8>, HashSet<String>)> {
+        if shared && edits.keys().any(|path| dlc::is_module(path)) {
+            if let Some(expanded) = self.expand_modules(edits)? {
+                // Resolve offsets afresh after inserting the missing objects.
+                return Save::parse(&expanded)?.apply_scalars(edits, true);
+            }
+        }
+        self.apply_scalars(edits, shared)
+    }
+
+    fn apply_scalars(&self, edits: &Edits, shared: bool) -> Result<(Vec<u8>, HashSet<String>)> {
         let mut content = self.raw.to_vec();
         let mut applied = Vec::new();
         for (path, value) in edits {
@@ -389,6 +402,58 @@ impl<'a> Save<'a> {
         }
         Ok((content, verified_paths))
     }
+}
+
+// The native game consults settings.sb before the device language. Present a
+// private, validated view of its string field without writing to the save.
+// Only the root language field may reference this one-based STRS entry.
+fn localized_settings(raw: &[u8], bank: &str) -> Result<Option<Vec<u8>>> {
+    const BANKS: [&str; 7] = ["CHS_CN", "ENG_US", "FRE_FR", "GER_DE", "ITA_IT", "KOR_KR", "SPA_ES"];
+    if !BANKS.contains(&bank) {
+        return Err(bad("Unsupported target language"));
+    }
+    let save = Save::parse(raw)?;
+    let Some((13, field)) = save.scalar("language")? else {
+        return Err(bad("Missing language string"));
+    };
+    let index_at = |offset: usize| u16::from_le_bytes([raw[offset], raw[offset + 1]]);
+    let reference = index_at(field);
+    let index = reference.checked_sub(1).ok_or_else(|| bad("Null language"))? as usize;
+    let old = *save.names.get(index).ok_or_else(|| bad("Invalid language reference"))?;
+    if old == bank {
+        return Ok(None);
+    }
+    if !BANKS.contains(&old) && old != "JPN_JP" {
+        return Err(bad("Unknown saved language"));
+    }
+    for object in 0..save.objects.len() {
+        for (name, kind, offset) in save.fields(object)? {
+            if name == old || (kind == 13 && offset != field && index_at(offset) == reference) {
+                return Err(bad("Shared language reference"));
+            }
+        }
+    }
+    // All recognized codes are six bytes. Keep every offset and the file length.
+    let position = save.strings.start + 8
+        + save.names[..index].iter().map(|s| s.len() + 4).sum::<usize>();
+    let mut view = raw.to_vec();
+    view[position..position + old.len()].copy_from_slice(bank.as_bytes());
+    let hash = checksum(&view[save.strings.clone()]);
+    view[save.strings.start - 4..save.strings.start].copy_from_slice(&hash.to_le_bytes());
+    Ok(Some(view))
+}
+
+#[cfg(target_os = "ios")]
+pub(crate) fn language_view(file: &File, bank: &str) -> Result<Option<Vec<u8>>> {
+    use std::os::unix::fs::FileExt;
+    let len = file.metadata()?.len();
+    if len > FILE_LIMIT {
+        return Err(bad("Settings exceed the size limit"));
+    }
+    let mut raw = vec![0; len as usize];
+    // Leave the descriptor at byte zero on every fallback.
+    file.read_exact_at(&mut raw, 0)?;
+    localized_settings(&raw, bank)
 }
 
 fn load(path: &Path) -> Result<Vec<u8>> {
@@ -445,6 +510,10 @@ fn copy_tree(source: &Path, target: &Path) -> Result<()> {
         let destination = target.join(item.file_name());
         if contents.is_file() {
             fs::copy(item.path(), &destination)?;
+            // On Windows FlushFileBuffers requires a writable handle.
+            #[cfg(windows)]
+            File::options().write(true).open(destination)?.sync_all()?;
+            #[cfg(not(windows))]
             File::open(destination)?.sync_all()?;
         } else if contents.is_dir() {
             fs::create_dir(&destination)?;
@@ -472,6 +541,17 @@ fn swap(left: &Path, right: &Path) -> Result<()> {
 
 #[cfg(target_os = "ios")]
 pub(crate) fn edit(root: &Path, backup_root: &Path, slot: u8, changes: &Edits) -> Result<()> {
+    edit_with_swap(root, backup_root, slot, changes, swap)
+}
+
+#[cfg(any(target_os = "ios", test))]
+fn edit_with_swap(
+    root: &Path,
+    backup_root: &Path,
+    slot: u8,
+    changes: &Edits,
+    swap: impl FnOnce(&Path, &Path) -> Result<()>,
+) -> Result<()> {
     use std::{
         io::Write,
         time::{SystemTime, UNIX_EPOCH},
@@ -526,4 +606,40 @@ pub(crate) fn edit(root: &Path, backup_root: &Path, slot: u8, changes: &Edits) -
         );
     }
     result
+}
+
+#[cfg(test)]
+mod language_tests {
+    use super::*;
+
+    const SETTINGS: &[u8] = include_bytes!("ios_test_saves/settings.sb");
+
+    #[test]
+    fn settings_view_changes_only_the_language_and_strs_checksum() {
+        let original = Save::parse(SETTINGS).unwrap();
+        let scalar_settings = original.editable_values(true).unwrap();
+        assert!(localized_settings(SETTINGS, "CHS_CN").unwrap().is_none());
+        for bank in ["ENG_US", "FRE_FR", "GER_DE", "ITA_IT", "KOR_KR", "SPA_ES"] {
+            let bytes = localized_settings(SETTINGS, bank).unwrap().unwrap();
+            assert_eq!(bytes.len(), SETTINGS.len());
+            let changed = Save::parse(&bytes).unwrap();
+            assert_eq!(changed.editable_values(true).unwrap(), scalar_settings);
+            assert!(localized_settings(&bytes, bank).unwrap().is_none());
+            assert_eq!(localized_settings(&bytes, "CHS_CN").unwrap().unwrap(), SETTINGS);
+        }
+    }
+
+    #[test]
+    fn settings_view_rejects_broken_or_unknown_inputs() {
+        assert!(localized_settings(SETTINGS, "JPN_JP").is_err());
+        assert!(localized_settings(&SETTINGS[..SETTINGS.len() / 2], "ENG_US").is_err());
+        let mut bytes = SETTINGS.to_vec();
+        let save = Save::parse(SETTINGS).unwrap();
+        let (_, offset) = save.scalar("language").unwrap().unwrap();
+        bytes[offset] = 0;
+        assert!(localized_settings(&bytes, "ENG_US").is_err());
+        let hash = checksum(&bytes[save.data.clone()]);
+        bytes[save.data.start - 4..save.data.start].copy_from_slice(&hash.to_le_bytes());
+        assert!(localized_settings(&bytes, "ENG_US").is_err());
+    }
 }

@@ -210,6 +210,26 @@ impl OpenALContext {
             device,
             context
         );
+        #[cfg(target_os = "ios")]
+        unsafe {
+            // ALC_DEVICE_SPECIFIER alone may say "OpenAL Soft" even for
+            // the null driver. Do not emit a user's actual device name.
+            let enumerate = al_sys::alcIsExtensionPresent(
+                std::ptr::null_mut(), b"ALC_ENUMERATE_ALL_EXT\0".as_ptr().cast(),
+            ) != ALC_FALSE;
+            let key = if enumerate { 0x1013 } else { ALC_DEVICE_SPECIFIER };
+            let name = al_sys::alcGetString(device, key);
+            let output = if name.is_null() {
+                "unknown"
+            } else if std::ffi::CStr::from_ptr(name).to_bytes() == b"No Output" {
+                "null"
+            } else if enumerate {
+                "device"
+            } else {
+                "generic"
+            };
+            eprintln!("[DSaudio] openal_context=ready output={}", output);
+        }
         Ok(Self { context, device })
     }
 

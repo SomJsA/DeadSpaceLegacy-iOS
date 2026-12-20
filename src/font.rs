@@ -20,6 +20,7 @@ use rusttype::{vector, GlyphId, Point, Scale};
 use std::io::Read;
 
 mod arabic;
+pub(crate) mod ds_atlas;
 
 pub struct Font {
     /// `None` only for the phantom-default `Font` returned via
@@ -887,6 +888,7 @@ pub fn sans_bold_zh() -> Font {
         origin: (f32, f32),
         text_transform: CGAffineTransform,
         baseline_at_origin: bool,
+        atlas_scale: f32,
         mut draw_glyph: F,
     ) where
         I: IntoIterator<Item = GlyphId>,
@@ -970,20 +972,12 @@ pub fn sans_bold_zh() -> Font {
             .max(1.0)
             * ds_glyph_density;
 
-        // Dead Space 1.3.34 compatibility knobs (see REPORT.md 阶段 13):
-        // the app rasterises its Latin/digit glyph atlas through
-        // CGContextShowGlyphsAtPoint; we can tune the rasterisation size and
-        // vertical placement at run time to line the glyph ink up with the
-        // atlas cell the app samples. Defaults keep upstream behaviour.
-        let ds_glyph_scale = std::env::var("TOUCHHLE_DS_CG_GLYPH_SCALE")
-            .ok()
-            .and_then(|v| v.parse::<f32>().ok())
-            .unwrap_or(1.0);
+        // Vertical offset remains an explicit diagnostic override.
         let ds_glyph_dy = std::env::var("TOUCHHLE_DS_CG_GLYPH_DY")
             .ok()
             .and_then(|v| v.parse::<f32>().ok())
             .unwrap_or(0.0);
-        let eff_scale = tmp_font_scale * ds_glyph_scale;
+        let eff_scale = tmp_font_scale * atlas_scale;
 
         let start = Point { x: 0.0, y: 0.0 };
         // This code is adapted from documentation of [rusttype::Font::layout].

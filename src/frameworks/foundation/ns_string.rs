@@ -285,6 +285,23 @@ unsafe impl SafeRead for cfstringStruct {}
 
 type Utf16String = Vec<u16>;
 
+// This is a launch option, not a per-message environment query. Formatting
+// and UTF-16 conversion can each generate thousands of lines in one burst.
+#[inline]
+fn trace_nsstring_conversions() -> bool {
+    #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+    {
+        static VERBOSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *VERBOSE.get_or_init(|| {
+            std::env::var("TOUCHHLE_DS_VERBOSE_NSSTRING").as_deref() == Ok("1")
+        })
+    }
+    #[cfg(not(all(target_os = "ios", feature = "cpu-aot-strict")))]
+    {
+        true
+    }
+}
+
 enum StringHostObject {
     Utf8(Cow<'static, str>),
     Utf16(Utf16String),
@@ -428,8 +445,18 @@ impl StringHostObject {
     }
     fn convert_to_utf16_inplace(&mut self) -> (&mut Utf16String, bool) {
         let converted = match self {
-            Self::Utf8(_) => {
-                *self = Self::Utf16(self.iter_code_units().collect());
+            Self::Utf8(_text) => {
+                // Preserve the transition to UTF-16 even for ASCII. Callers
+                // can observe the representation after asking for the length.
+                #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+                let units = if _text.is_ascii() {
+                    _text.bytes().map(u16::from).collect()
+                } else {
+                    _text.encode_utf16().collect()
+                };
+                #[cfg(not(all(target_os = "ios", feature = "cpu-aot-strict")))]
+                let units = self.iter_code_units().collect();
+                *self = Self::Utf16(units);
                 true
             }
             Self::Utf16(_) => false,
@@ -508,7 +535,9 @@ impl CodeUnitIterator<'_> {
 
 pub fn with_format(env: &mut Environment, format: id, args: VaList) -> String {
     let format_string = to_rust_string(env, format);
-    println!("Formatting {:?} ({:?})", format, format_string);
+    if trace_nsstring_conversions() {
+        println!("Formatting {:?} ({:?})", format, format_string);
+    }
 
     let res = crate::libc::stdio::printf::printf_inner::<true, _>(
         env,
@@ -700,7 +729,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     if this == nil { return 0; }
     let host_object = env.objc.borrow_mut::<StringHostObject>(this);
     let (utf16, did_convert) = host_object.convert_to_utf16_inplace();
-    if did_convert { println!("[{:?} length]: converted string to UTF-16", this); }
+    if did_convert && trace_nsstring_conversions() { println!("[{:?} length]: converted string to UTF-16", this); }
     utf16.len().try_into().unwrap()
 }
 
@@ -715,7 +744,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (u16)characterAtIndex:(NSUInteger)index {
     let host_object = env.objc.borrow_mut::<StringHostObject>(this);
     let (utf16, did_convert) = host_object.convert_to_utf16_inplace();
-    if did_convert { println!("[{:?} characterAtIndex:{:?}]: converted string to UTF-16", this, index); }
+    if did_convert && trace_nsstring_conversions() { println!("[{:?} characterAtIndex:{:?}]: converted string to UTF-16", this, index); }
 
     let idx = index as usize;
     if idx >= utf16.len() {
@@ -1221,7 +1250,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())getCharacters:(MutPtr<unichar>)buffer {
     let host_object = env.objc.borrow_mut::<StringHostObject>(this);
     let (utf16, did_convert) = host_object.convert_to_utf16_inplace();
-    if did_convert { println!("[{:?} getCharacters:{:?}]: converted string to UTF-16", this, buffer); }
+    if did_convert && trace_nsstring_conversions() { println!("[{:?} getCharacters:{:?}]: converted string to UTF-16", this, buffer); }
 
     let len: GuestUSize = guest_size_of::<unichar>() * utf16.len() as GuestUSize;
     let tmp_vec: Vec<u8> = utf16.iter().flat_map(|c| u16::to_le_bytes(*c)).collect();
@@ -2438,7 +2467,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     let string = {
         let host_object = env.objc.borrow_mut::<StringHostObject>(this);
         let (orig_string, did_convert) = host_object.convert_to_utf16_inplace();
-        if did_convert { println!("[{:?} componentsSeparatedByCharactersInSet]: converted string to UTF-16", this); }
+        if did_convert && trace_nsstring_conversions() { println!("[{:?} componentsSeparatedByCharactersInSet]: converted string to UTF-16", this); }
         orig_string.clone()
     };
     let substrings: Vec<&[u16]> = { string.split(|&c| msg![env; cset characterIsMember:c]).collect() };
@@ -2450,7 +2479,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (id)substringWithRange:(NSRange)range {
     let host_object = env.objc.borrow_mut::<StringHostObject>(this);
     let (orig_string, did_convert) = host_object.convert_to_utf16_inplace();
-    if did_convert { println!("[{:?} substringWithRange]: converted string to UTF-16", this); }
+    if did_convert && trace_nsstring_conversions() { println!("[{:?} substringWithRange]: converted string to UTF-16", this); }
 
     let start = range.location as usize;
     let end = start.saturating_add(range.length as usize);
@@ -2469,7 +2498,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (NSRange)lineRangeForRange:(NSRange)range {
     let host_object = env.objc.borrow_mut::<StringHostObject>(this);
     let (orig_string, did_convert) = host_object.convert_to_utf16_inplace();
-    if did_convert { println!("[{:?} lineRangeForRange]: converted string to UTF-16", this); }
+    if did_convert && trace_nsstring_conversions() { println!("[{:?} lineRangeForRange]: converted string to UTF-16", this); }
     let (start, end, _) = line_range_helper(orig_string, range, true, true);
     NSRange { location: start, length: end - start }
 }
@@ -2490,7 +2519,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())getLineStart:(MutPtr<NSUInteger>)start_ptr end:(MutPtr<NSUInteger>)end_ptr contentsEnd:(MutPtr<NSUInteger>)contents_end_ptr forRange:(NSRange)range {
     let host_object = env.objc.borrow_mut::<StringHostObject>(this);
     let (orig_string, did_convert) = host_object.convert_to_utf16_inplace();
-    if did_convert { println!("[{:?} getLineStart]: converted string to UTF-16", this); }
+    if did_convert && trace_nsstring_conversions() { println!("[{:?} getLineStart]: converted string to UTF-16", this); }
     let get_start = !start_ptr.is_null();
     let get_end = !end_ptr.is_null() || !contents_end_ptr.is_null();
     let (start, end, contents_end) = line_range_helper(orig_string, range, get_start, get_end);
@@ -2671,7 +2700,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (id)substringWithRange:(NSRange)range {
     let host_object = env.objc.borrow_mut::<StringHostObject>(this);
     let (orig_string, did_convert) = host_object.convert_to_utf16_inplace();
-    if did_convert { println!("[{:?} substringWithRange]: converted string to UTF-16", this); }
+    if did_convert && trace_nsstring_conversions() { println!("[{:?} substringWithRange]: converted string to UTF-16", this); }
 
     let start = range.location as usize;
     let end = start.saturating_add(range.length as usize);

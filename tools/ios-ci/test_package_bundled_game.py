@@ -71,6 +71,8 @@ class BundledGameTest(unittest.TestCase):
             self.assertEqual(report["guest_ipa"], record(game))
             for edition, inventory in [("DATA", {}), ("HD", textures)]:
                 with ZipFile(output / report["artifacts"][edition]["name"]) as app:
+                    info = plistlib.loads(app.read(bundles.APP + "Info.plist"))
+                    self.assertIs(info["CADisableMinimumFrameDurationOnPhone"], True)
                     self.assertEqual(app.read(bundles.BUNDLED + "DeadSpace.ipa"), game)
                     self.assertEqual(app.getinfo(executable).external_attr >> 16, 0o100755)
                     self.assertEqual({

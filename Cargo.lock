@@ -1474,7 +1474,6 @@ dependencies = [
  "sha1",
  "sha2",
  "symphonia",
- "touchhle-arm-interpreter",
  "touchHLE_dynarmic_wrapper",
  "touchHLE_gl_bindings",
  "touchHLE_libxml2_wrapper",
@@ -1482,6 +1481,7 @@ dependencies = [
  "touchHLE_pvrt_decompress_wrapper",
  "touchHLE_stb_image_wrapper",
  "touchHLE_version",
+ "touchhle-arm-interpreter",
  "ureq",
  "windows-sys 0.61.2",
  "zip",
@@ -1534,6 +1534,13 @@ dependencies = [
 [[package]]
 name = "touchHLE_version"
 version = "0.2.3"
+
+[[package]]
+name = "touchhle-arm-interpreter"
+version = "0.1.0"
+dependencies = [
+ "log",
+]
 
 [[package]]
 name = "ttf-parser"
@@ -1956,10 +1963,3 @@ name = "zmij"
 version = "1.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b8848ee67ecc8aedbaf3e4122217aff892639231befc6a1b58d29fff4c2cabaa"
-
-[[package]]
-name = "touchhle-arm-interpreter"
-version = "0.1.0"
-dependencies = [
- "log",
-]

@@ -28,23 +28,19 @@ extern "C" {
     ) -> bool;
 }
 
-// Matches Android HdTextLanguage. The Japanese bank contains placeholders.
-const LANGUAGES: [(&str, &str); 8] = [
-    ("CHS_CN", "zh-Hans,zh"),
-    ("ENG_US", "en-US,en"),
-    ("FRE_FR", "fr-FR,fr"),
-    ("GER_DE", "de-DE,de"),
-    ("ITA_IT", "it-IT,it"),
-    ("KOR_KR", "ko-KR,ko"),
-    ("SPA_ES", "es-ES,es"),
-    ("ENG_US", "en-US,en"),
-];
+#[path = "ios_language.rs"]
+mod language;
+
+// Freeze the same choice for the native locale, existing settings.sb and
+// the HD catalog when Play starts, even when the HD overlay is disabled.
+static PLAY_LANGUAGE: OnceLock<(&'static str, &'static str)> = OnceLock::new();
 
 fn selected_language() -> (&'static str, &'static str) {
-    LANGUAGES
-        .get(unsafe { touchhle_ios_hd_language() } as usize)
-        .copied()
-        .unwrap_or(LANGUAGES[0])
+    *PLAY_LANGUAGE.get_or_init(|| language::language(unsafe { touchhle_ios_hd_language() }))
+}
+
+pub(crate) fn play_bank() -> Option<&'static str> {
+    PLAY_LANGUAGE.get().map(|language| language.0)
 }
 
 pub fn preferred_languages_argument() -> String {
@@ -158,10 +154,12 @@ thread_local! {
 /// Called on the native app thread immediately before loading the guest.
 pub fn configure() {
     let flags = unsafe { touchhle_ios_text_preferences() } & (SUBTITLE | CHAPTER | OBJECTIVE);
+    let (bank, locale) = selected_language();
+    eprintln!("[IOSHost] game language={bank} preferred={locale} text_layers={flags}");
     if flags == 0 {
         return;
     }
-    let Some(catalog) = TextCatalog::read(selected_language().0) else {
+    let Some(catalog) = TextCatalog::read(bank) else {
         eprintln!("[IOSHost] HD text table validation failed; keeping the original text");
         return;
     };

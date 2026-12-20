@@ -68,7 +68,7 @@ const CAMERA_CONTROLLER_CALLS: [(u32, u32); 4] = [
 ];
 
 /// Pure store correction. `aspect` is the value the guest passed to
-/// `SetPerspective`; `display_aspect` is the host's displayed landscape ratio.
+/// `SetPerspective`; `display_aspect` is the Play framebuffer's width-to-height ratio.
 /// Returns `(stored_fov_bits, stored_aspect_bits)` only when a correction is
 /// needed and the aspect provably belongs to this display.
 pub(crate) fn corrected_store(fov: f32, aspect: f32, display_aspect: f32) -> Option<(u32, u32)> {
@@ -76,6 +76,12 @@ pub(crate) fn corrected_store(fov: f32, aspect: f32, display_aspect: f32) -> Opt
         return None;
     }
     let effective = if (aspect - display_aspect).abs() <= ASPECT_TOLERANCE {
+        // On the native portrait layout the engine already supplies a
+        // vertical field of view for this aspect. Widening it again would
+        // distort the established portrait projection.
+        if aspect < 1.0 && display_aspect < 1.0 {
+            return None;
+        }
         display_aspect
     } else if aspect > 0.0 && (aspect.recip() - display_aspect).abs() <= ASPECT_TOLERANCE {
         // The controller can order its screen dimensions largest-first. Only
@@ -300,7 +306,10 @@ mod platform {
                 );
             }
         } else {
-            UNCHANGED.fetch_add(1, Ordering::Relaxed);
+            let first = UNCHANGED.fetch_add(1, Ordering::Relaxed) == 0;
+            if first && crate::ios_display::camera_aspect().is_some_and(|ratio| ratio < 1.0) {
+                echo!("[DScamera] aot kept guest fov={fov:.3} aspect={aspect:.5}");
+            }
         }
         true
     }
@@ -326,6 +335,13 @@ mod tests {
         let (fov, aspect) = corrected_store(55.0, 4.0 / 3.0, 4.0 / 3.0).unwrap();
         assert!(f32::from_bits(fov) > 55.0);
         assert_eq!(f32::from_bits(aspect), 4.0 / 3.0);
+    }
+
+    #[test]
+    fn native_portrait_camera_keeps_its_existing_field_of_view() {
+        let portrait = 750.0 / 1334.0;
+        assert_eq!(corrected_store(97.827, 375.0 / 667.0, portrait), None);
+        assert!(corrected_store(30.922, 667.0 / 375.0, portrait).is_some());
     }
 
     #[test]

@@ -8,6 +8,8 @@
  */
 #import <UIKit/UIKit.h>
 #import <TargetConditionals.h>
+#import <QuartzCore/QuartzCore.h>
+#import <objc/runtime.h>
 #include "SDL.h"
 #include "SDL_syswm.h"
 #include <math.h>
@@ -253,4 +255,42 @@ int touchhle_ios_display_snapshot(SDL_Window *window, TouchHLEDisplaySnapshot *o
 int touchhle_ios_display_capture_play(UIWindow *window, TouchHLEDisplaySnapshot *out) {
     if (!window) return -1;
     return display_snapshot(NULL, window, out);
+}
+
+// The controller focus belongs to the SDL game window. A CALayer does not
+// intercept UIKit touches or become the SDL view's drawable.
+void touchhle_ios_gamepad_focus(SDL_Window *sdlWindow, float x, float y,
+                                float width, float height) {
+    if (!sdlWindow || ![NSThread isMainThread]) return;
+    SDL_SysWMinfo info;
+    SDL_VERSION(&info.version);
+    if (!SDL_GetWindowWMInfo(sdlWindow, &info) || info.subsystem != SDL_SYSWM_UIKIT) return;
+    UIWindow *window = info.info.uikit.window;
+    if (!window) return;
+
+    static char layerKey;
+    CALayer *focus = objc_getAssociatedObject(window, &layerKey);
+    if (!(width > 0.f && height > 0.f) || !isfinite(x) || !isfinite(y)
+        || !isfinite(width) || !isfinite(height)) {
+        if (focus) [focus removeFromSuperlayer];
+        return;
+    }
+    if (!focus) {
+        focus = [CALayer layer];
+        focus.borderWidth = 2.0;
+        focus.cornerRadius = 5.0;
+        focus.borderColor = [UIColor colorWithRed:0.35 green:0.95 blue:1.0 alpha:0.95].CGColor;
+        focus.zPosition = 900;
+        objc_setAssociatedObject(window, &layerKey, focus, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    CGRect bounds = window.bounds;
+    CGRect target = CGRectMake(x * bounds.size.width, y * bounds.size.height,
+                               width * bounds.size.width, height * bounds.size.height);
+    CGRect clipped = CGRectIntersection(bounds, target);
+    focus.hidden = CGRectIsEmpty(clipped) || CGRectIsNull(clipped);
+    if (!focus.hidden) focus.frame = clipped;
+    if (!focus.superlayer) [window.layer addSublayer:focus];
+    [CATransaction commit];
 }

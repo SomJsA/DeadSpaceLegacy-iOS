@@ -13,6 +13,7 @@ use crate::Environment;
 pub type UIGestureRecognizerState = NSInteger;
 pub const UIGestureRecognizerStatePossible: UIGestureRecognizerState = 0;
 pub const UIGestureRecognizerStateRecognized: UIGestureRecognizerState = 3;
+pub const UIGestureRecognizerStateCancelled: UIGestureRecognizerState = 4;
 pub const UIGestureRecognizerStateFailed: UIGestureRecognizerState = 5;
 
 pub type UISwipeGestureRecognizerDirection = NSUInteger;
@@ -310,6 +311,20 @@ pub(super) fn touches_moved(env: &mut Environment, view: id, touches: id) {
             env.objc
                 .borrow_mut::<UIGestureRecognizerHostObject>(recognizer)
                 .current_location = location;
+        }
+    }
+}
+
+/// Cancellation clears tracking without recognizing a tap or swipe.
+pub(super) fn touches_cancelled(env: &mut Environment, view: id) {
+    if view == nil {
+        return;
+    }
+    for recognizer in super::ui_view::gesture_recognizers(env, view) {
+        let host = env.objc.borrow_mut::<UIGestureRecognizerHostObject>(recognizer);
+        if host.tracking {
+            host.tracking = false;
+            host.state = UIGestureRecognizerStateCancelled;
         }
     }
 }

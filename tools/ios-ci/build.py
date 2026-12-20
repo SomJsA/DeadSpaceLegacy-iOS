@@ -45,6 +45,7 @@ def prepare_sdl_scenes():
         'sdl2-uikit-detached-controller.patch',
         'sdl2-uikit-r7-active-scene.patch',
         'sdl2-uikit-phone-game-landscape.patch',
+        'sdl2-uikit-host-orientations.patch',
     )]
     # Find the newest applied patch first. Later patches can make an older
     # reverse-check fail by changing its context.
@@ -94,7 +95,7 @@ env.update(SDKROOT=sdk, IPHONEOS_DEPLOYMENT_TARGET='15.0', CMAKE_GENERATOR='Ninj
            CMAKE_POLICY_VERSION_MINIMUM='3.5')
 frameworks = ['AudioToolbox','AVFoundation','CoreAudio','CoreBluetooth','CoreFoundation',
               'CoreGraphics','CoreHaptics','CoreMotion','Foundation','GameController',
-              'Metal','OpenGLES','QuartzCore','UIKit']
+              'Metal','OpenGLES','QuartzCore','UIKit','WebKit']
 flags = []
 for framework in frameworks:
     flags += ['-C','link-arg=-framework','-C','link-arg='+framework]

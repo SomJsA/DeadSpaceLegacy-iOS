@@ -32,8 +32,22 @@ mod bundle;
 mod cpu;
 mod debug;
 mod ds_aspect_policy;
+#[cfg(any(target_os = "ios", test))]
+mod ds_mobile_pad;
+#[cfg(any(target_os = "ios", test))]
+mod ds_mobile_nav;
+#[cfg(any(target_os = "ios", test))]
+mod ds_ios_controller;
+#[cfg(target_os = "ios")]
+mod ds_ios_menu;
 #[cfg(target_os = "ios")]
 mod ds_loading_mask;
+#[cfg(target_os = "ios")]
+mod ds_native_dialogue;
+#[cfg(any(test, target_os = "ios"))]
+mod ds_portrait_orientation;
+#[cfg(any(test, target_os = "ios"))]
+mod ds_chapter_paging;
 mod ds_camera_projection;
 mod ios_display_policy;
 mod ds_savestate;
@@ -93,6 +107,8 @@ mod paths;
 mod stack;
 mod window;
 #[cfg(target_os = "ios")]
+mod ios_audio_metrics;
+#[cfg(target_os = "ios")]
 mod ios_display;
 #[cfg(target_os = "ios")]
 mod ios_sdl;
@@ -129,6 +145,8 @@ pub use ds_execution_profile::start_capture_window as start_ios_execution_captur
 
 #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
 mod ios_gameplay_swaps;
+#[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+mod ios_frame_dump;
 #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
 pub use ios_gameplay_swaps::{
     playtest_activity as ios_playtest_activity, start_trace as start_ios_gameplay_swap_trace,
@@ -496,8 +514,6 @@ pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
                 ),
                 ("TOUCHHLE_DS_TEX_UPLOAD_FINISH", "1"),
                 ("TOUCHHLE_DS_SCREEN_SCALE", "2"),
-                ("TOUCHHLE_DS_CG_GLYPH_SCALE", "0.68"),
-                ("TOUCHHLE_DS_CG_GLYPH_DY", "0"),
                 ("TOUCHHLE_DS_ALPHA_AS_WHITE", "0"),
             ] {
                 if std::env::var_os(name).is_none() {

@@ -1582,6 +1582,16 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (CGRect)bounds {
+    // The EAGL view and the window always cover the screen. Their layer bounds
+    // can be stale after a fold/rotation while UIScreen.bounds is current, and
+    // touch conversion uses the view bounds, so report the screen extent.
+    let view_class: Class = msg![env; this class];
+    let class_name = env.objc.get_class_name(view_class).to_owned();
+    if class_name == "UIWindow" || class_name.contains("EAGLView") {
+        let screen: id = msg_class![env; UIScreen mainScreen];
+        return msg![env; screen bounds];
+    }
+
     let layer = env.objc.borrow::<UIViewHostObject>(this).layer;
     msg![env; layer bounds]
 }

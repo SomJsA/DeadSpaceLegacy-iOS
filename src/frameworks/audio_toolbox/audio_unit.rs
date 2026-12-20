@@ -1282,6 +1282,12 @@ pub fn render_audio_unit(env: &mut Environment, audio_unit: AudioUnit) {
     // produced an audible dropout/crackle. Allowing ~6 buffers of slack
     // (~140ms) rides out hitches at the cost of imperceptible extra latency;
     // the throttle below still reclaims buffers and re-syncs if we run ahead.
+    #[cfg(target_os = "ios")]
+    if let Some(obj) = env.framework_state.audio_toolbox.audio_components
+        .audio_component_instances.get_mut(&audio_unit)
+    {
+        obj.output_metrics.poll(al_source, queued_buffers, processed_buffers);
+    }
     let remaining_buffers = queued_buffers.saturating_sub(processed_buffers);
     if remaining_buffers > AUDIO_RENDER_TARGET_DEPTH {
         let mut drained_buffers = Vec::new();
@@ -1396,7 +1402,7 @@ pub fn render_audio_unit(env: &mut Environment, audio_unit: AudioUnit) {
             (abl.cast(), buf1, Some(buf2))
         };
 
-        let _: OSStatus = input_proc.call_from_host(
+        let _render_status: OSStatus = input_proc.call_from_host(
             env,
             (
                 input_proc_ref,
@@ -1410,6 +1416,13 @@ pub fn render_audio_unit(env: &mut Environment, audio_unit: AudioUnit) {
 
         let (al_fmt, _, processed) =
             decode_buffer(&env.mem, &stream_format, buffer1_data.cast(), buffer_size);
+        #[cfg(target_os = "ios")]
+        let report = env.framework_state.audio_toolbox.audio_components
+            .audio_component_instances.get_mut(&audio_unit).is_some_and(|obj| {
+                obj.output_metrics.buffer(
+                    al_source, _render_status, al_fmt, &processed, sample_rate as i32,
+                )
+            });
         {
             let context = env
                 .framework_state
@@ -1434,6 +1447,11 @@ pub fn render_audio_unit(env: &mut Environment, audio_unit: AudioUnit) {
                 context.GetSourcei(al_source, AL_SOURCE_STATE, &mut state);
                 if state != AL_PLAYING {
                     context.SourcePlay(al_source);
+                }
+                #[cfg(target_os = "ios")]
+                if report {
+                    context.GetSourcei(al_source, AL_SOURCE_STATE, &mut state);
+                    eprintln!("[DSaudio] source={} playing={}", al_source, state == AL_PLAYING);
                 }
             }
         }

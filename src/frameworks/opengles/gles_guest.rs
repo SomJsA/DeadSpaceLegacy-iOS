@@ -53,7 +53,15 @@ const SUPPORTED_COMPRESSED_TEXTURE_FORMATS: &[GLenum] = &[
 ];
 
 fn trace_potatogold_render() -> bool {
-    std::env::var_os("TOUCHHLE_TRACE_POTATOGOLD_RENDER").is_some()
+    #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+    {
+        static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *TRACE.get_or_init(|| std::env::var_os("TOUCHHLE_TRACE_POTATOGOLD_RENDER").is_some())
+    }
+    #[cfg(not(all(target_os = "ios", feature = "cpu-aot-strict")))]
+    {
+        std::env::var_os("TOUCHHLE_TRACE_POTATOGOLD_RENDER").is_some()
+    }
 }
 
 /// Set when the HUD state tracker (`TOUCHHLE_DS_TRACK_VTABLE`) sees a tracked
@@ -91,7 +99,7 @@ static CHASE_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// `InputForwarderTapToAction` objects collected by the vtable scan
 /// (`TOUCHHLE_DS_EKEY_FWD_VTABLE`), so the E key can find the region rectangle
 /// the engine itself would accept a tap in (DECOMPILE.md D-023/D-027/D-029).
-fn ekey_fwds() -> &'static std::sync::Mutex<Vec<u32>> {
+pub(super) fn ekey_fwds() -> &'static std::sync::Mutex<Vec<u32>> {
     static V: std::sync::OnceLock<std::sync::Mutex<Vec<u32>>> = std::sync::OnceLock::new();
     V.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
@@ -103,7 +111,7 @@ fn ekey_fwds() -> &'static std::sync::Mutex<Vec<u32>> {
 /// become invalid. Refreshing only when the list is empty kept the first level's
 /// objects forever, so E could open an early door but miss a pickup spawned
 /// later. A forced refresh replaces the cache with the current vtable matches.
-fn ds_refresh_action_forwarders(env: &mut Environment, min_frame_gap: u64) -> bool {
+pub(super) fn ds_refresh_action_forwarders(env: &mut Environment, min_frame_gap: u64) -> bool {
     use std::sync::atomic::{AtomicU64, Ordering};
     static LAST: AtomicU64 = AtomicU64::new(0);
     let now = crate::window::DS_FRAME_COUNTER.load(Ordering::Relaxed);
@@ -672,7 +680,7 @@ fn ds_pickup_cooldowns() -> &'static std::sync::Mutex<ds_interaction_policy::Pic
     COOLDOWNS.get_or_init(Default::default)
 }
 
-fn ds_press_kinesis_action(env: &mut Environment) -> Option<(u32, u32, (i32, i32, i32, i32))> {
+pub(super) fn ds_press_kinesis_action(env: &mut Environment) -> Option<(u32, u32, (i32, i32, i32, i32))> {
     let hit = ds_press_scene_action(env, 0x10, true);
     if hit.is_some() || !ds_refresh_action_forwarders(env, 30) {
         return hit;
@@ -752,7 +760,7 @@ fn ds_parse_code_list(s: &str) -> Vec<u32> {
 /// The action codes the **E** key tries, in order. Defaults to the blue-circle
 /// interact code alone; `TOUCHHLE_DS_CODES_E` / `TOUCHHLE_DS_CODE_E` override it
 /// (handy when a new object turns out to use a different button).
-fn ekey_codes() -> Vec<u32> {
+pub(super) fn ekey_codes() -> Vec<u32> {
     if let Ok(v) = std::env::var("TOUCHHLE_DS_CODES_E") {
         let l = ds_parse_code_list(&v);
         if !l.is_empty() {
@@ -770,7 +778,7 @@ fn ekey_codes() -> Vec<u32> {
 /// Like [`ds_press_scene_action`] but walks a list of codes in priority order and
 /// reports which code won. Also returns the codes that were live at all, so the
 /// caller can log the whole picture when nothing matched.
-fn ds_press_scene_action_any(
+pub(super) fn ds_press_scene_action_any(
     env: &mut Environment,
     codes: &[u32],
 ) -> (Option<(u32, u32, u32, (i32, i32, i32, i32))>, Vec<u32>) {
@@ -802,7 +810,7 @@ fn ds_press_scene_action_any(
 ///
 /// Returning `Some` means the prompt was active and E consumed the press, so
 /// the ordinary blue-circle interaction path must not run as well.
-fn ds_try_current_prompt_gesture(env: &mut Environment) -> Option<String> {
+pub(super) fn ds_try_current_prompt_gesture(env: &mut Environment) -> Option<String> {
     let (hud, player) = ds_current_hud_player(env)?;
     let player_state: u32 = env.mem.read(ConstPtr::from_bits(player + 0x208));
     // OnEvent (0x54a50) routes state 10 to the separate swarm handler.
@@ -1363,7 +1371,7 @@ where
     // cases (e.g. context destroyed mid-call, headless GLES driver missing,
     // see HyperHLE log #5) we may still hit None here. Treat it the same
     // as the no-context branch above: log once and return the default.
-    let Some(mut gles) = super::sync_context(
+    let Some(mut gles) = super::sync_guest_context(
         &mut env.framework_state.opengles,
         &mut env.objc,
         env.window
@@ -1379,7 +1387,7 @@ where
     };
     let res = f(gles.as_mut(), &mut env.mem);
     if trace {
-        let err = unsafe { gles.GetError() };
+        let err = unsafe { gles.as_mut().GetError() };
         if err != 0 {
             log!(
                 "[--trace-gl-errors] glGetError() = {:#x} after host GLES call \
@@ -1409,7 +1417,7 @@ where
     // emulator. The trade-off vs. with_ctx_and_mem is unchanged: we still
     // attempt the call when a context exists, even if it isn't the one
     // the guest expects.
-    let Some(mut gles) = super::sync_context(
+    let Some(mut gles) = super::sync_guest_context(
         &mut env.framework_state.opengles,
         &mut env.objc,
         env.window
@@ -1427,7 +1435,7 @@ where
     };
     let res = f(gles.as_mut(), &mut env.mem);
     if trace {
-        let err = unsafe { gles.GetError() };
+        let err = unsafe { gles.as_mut().GetError() };
         if err != 0 {
             log!(
                 "[--trace-gl-errors] glGetError() = {:#x} after host GLES call \
@@ -1903,9 +1911,8 @@ fn glScissor(env: &mut Environment, x: GLint, y: GLint, width: GLsizei, height: 
     // already have the exact dimensions the guest requested (Dead Space's
     // pickup popup is one example). Scaling their scissor box makes the game
     // render only into the lower-left 1/scale_hack² of the offscreen texture.
-    let factor = scale_hack_for_current_framebuffer(env);
-    let (x, y) = (x * factor, y * factor);
-    let (width, height) = (width * factor, height * factor);
+    let q = drawable_quarters_for_current_framebuffer(env);
+    let (x, y, width, height) = super::sampling::rect(x, y, width, height, q);
     with_ctx_and_mem(env, |gles, _mem| unsafe {
         gles.Scissor(x, y, width, height)
     })
@@ -1979,9 +1986,8 @@ fn glViewport(env: &mut Environment, x: GLint, y: GLint, width: GLsizei, height:
     // See glScissor above. Applying scale-hack to an offscreen viewport makes
     // layout-generated UI textures contain only their lower-left quadrant,
     // even though the render target itself is correctly sized.
-    let factor = scale_hack_for_current_framebuffer(env);
-    let (x, y) = (x * factor, y * factor);
-    let (width, height) = (width * factor, height * factor);
+    let q = drawable_quarters_for_current_framebuffer(env);
+    let (x, y, width, height) = super::sampling::rect(x, y, width, height, q);
     with_ctx_and_mem(env, |gles, _mem| unsafe {
         gles.Viewport(x, y, width, height)
     })
@@ -2599,8 +2605,7 @@ fn glRenderbufferStorageMultisampleAPPLE(
     retire_ios_direct_frame!("multisample-storage");
     // Apply --scale-hack so an MSAA renderbuffer matches the size of the
     // single-sample one it'll be resolved into.
-    let factor = env.options.scale_hack.get() as GLsizei;
-    let (width, height) = (width * factor, height * factor);
+    let (_, _, width, height) = super::sampling::rect(0, 0, width, height, drawable_scale_quarters(env));
     with_ctx_and_mem(env, |gles, _mem| unsafe {
         gles.RenderbufferStorageMultisampleAPPLE(target, samples, internalformat, width, height)
     })
@@ -7481,9 +7486,18 @@ fn drawable_fbo_of_current_ctx(env: &mut Environment) -> Option<GLuint> {
 /// offscreen framebuffers. Offscreen render targets are allocated at their
 /// requested pixel size; multiplying their viewport/scissor would clip layout
 /// output and render-to-texture effects.
-fn scale_hack_for_current_framebuffer(env: &mut Environment) -> GLsizei {
-    let scale = env.options.scale_hack.get() as GLsizei;
-    if scale <= 1
+fn drawable_scale_quarters(env: &mut Environment) -> GLsizei {
+    let tid = env.current_thread;
+    let state = &mut env.framework_state.opengles;
+    let ctx = (*state.current_ctx_for_thread(tid)).or(*state.current_ctx_for_thread(0));
+    let quarters = ctx.map(|id| env.objc.borrow::<EAGLContextHostObject>(id).render_quarters)
+        .unwrap_or(super::sampling::BASE);
+    (env.options.scale_hack.get() as GLsizei).saturating_mul(quarters)
+}
+
+fn drawable_quarters_for_current_framebuffer(env: &mut Environment) -> GLsizei {
+    let scale = drawable_scale_quarters(env);
+    if scale <= super::sampling::BASE
         || env
             .framework_state
             .opengles
@@ -7502,7 +7516,7 @@ fn scale_hack_for_current_framebuffer(env: &mut Environment) -> GLsizei {
         if framebuffer == 0 || drawable_fbo == Some(framebuffer) {
             scale
         } else {
-            1
+            super::sampling::BASE
         }
     })
 }

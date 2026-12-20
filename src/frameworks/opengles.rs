@@ -13,6 +13,8 @@
 mod ds_es2_station_probe;
 mod eagl;
 #[cfg(target_os = "ios")]
+mod ds_ios_gamepad;
+#[cfg(target_os = "ios")]
 mod ds_es2_opening_fog;
 #[cfg(any(test, all(target_os = "ios", feature = "cpu-aot-strict")))]
 mod ds_es2_scoped_fog;
@@ -21,6 +23,7 @@ pub(crate) use ds_es2_scoped_fog::prime as prime_es2_scoped_fog;
 #[cfg(target_os = "ios")]
 pub(crate) use ds_es2_opening_fog::prime as prime_es2_opening_fog;
 mod gles_guest;
+mod sampling;
 
 use touchHLE_gl_bindings::gles11::types::GLenum;
 
@@ -34,13 +37,33 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
     function_exports: &[gles_guest::FUNCTIONS, eagl::FUNCTIONS],
 };
 
+// The main thread and the usual render workers have small integer IDs.
+// Store their actual bindings here, not a cache of the main-thread fallback.
+// Sparse or later thread IDs still get independent map entries.
+#[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+#[derive(Debug, Default)]
+struct GuestBindings {
+    slots: [Option<crate::objc::id>; 8],
+    overflow: std::collections::HashMap<crate::ThreadId, Option<crate::objc::id>>,
+}
+
 #[derive(Default)]
 pub struct State {
+    #[cfg(target_os = "ios")]
+    pub(crate) ios_menu: crate::ds_ios_menu::Hooks,
+    #[cfg(target_os = "ios")]
+    ios_gamepad: ds_ios_gamepad::State,
     #[cfg(any(target_os = "android", target_os = "ios"))]
     pub(crate) ds_chapter: crate::ds_chapter_overlay::State,
     pub(crate) ds_game_clock: crate::ds_game_clock::State,
     #[cfg(target_os = "ios")]
     pub(crate) ds_loading_mask: crate::ds_loading_mask::State,
+    #[cfg(target_os = "ios")]
+    pub(crate) ds_portrait_points: Option<(u32, u32)>,
+    #[cfg(target_os = "ios")]
+    pub(crate) ds_native_dialogue: crate::ds_native_dialogue::State,
+    #[cfg(target_os = "ios")]
+    pub(crate) ds_chapter_page: Option<crate::ds_chapter_paging::Page>,
     #[cfg(any(test, all(target_os = "ios", target_abi = "sim", not(feature = "cpu-aot-strict"))))]
     pub(crate) ds_splash_trace: crate::ds_splash_trace::State,
     #[cfg(target_os = "ios")]
@@ -62,6 +85,9 @@ pub struct State {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     pub(crate) ds_objective: crate::ds_objective_overlay::State,
     /// Current EAGLContext for each thread
+    #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+    current_ctxs: GuestBindings,
+    #[cfg(not(all(target_os = "ios", feature = "cpu-aot-strict")))]
     current_ctxs: std::collections::HashMap<crate::ThreadId, Option<crate::objc::id>>,
     /// `glGetString()` results cache, keyed by `(is_es2, name)` so that an
     /// ES 2.0 context does not return the ES 1.1 `OpenGL ES-CM 1.1` version
@@ -72,8 +98,17 @@ pub struct State {
 }
 impl State {
     fn current_ctx_for_thread(&mut self, thread: crate::ThreadId) -> &mut Option<crate::objc::id> {
-        self.current_ctxs.entry(thread).or_insert(None);
-        self.current_ctxs.get_mut(&thread).unwrap()
+        #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+        {
+            if let Some(slot) = self.current_ctxs.slots.get_mut(thread) {
+                return slot;
+            }
+            self.current_ctxs.overflow.entry(thread).or_insert(None)
+        }
+        #[cfg(not(all(target_os = "ios", feature = "cpu-aot-strict")))]
+        {
+            self.current_ctxs.entry(thread).or_insert(None)
+        }
     }
 
     /// True when GL calls on `thread` have no usable context *and* the
@@ -117,6 +152,21 @@ fn sync_context<'objc, 'win: 'objc>(
 ) -> Option<Box<dyn crate::gles::GLES + 'objc>> {
     let gles_ctx = get_thread_context(state, objc, current_thread)?;
     Some(gles_ctx.make_current(window))
+}
+
+#[cfg(not(all(target_os = "ios", feature = "cpu-aot-strict")))]
+use self::sync_context as sync_guest_context;
+
+// Keep all the normal trust, lifetime and context-switch checks. Only the
+// temporary view used for a guest GL command changes storage.
+#[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+fn sync_guest_context<'a>(
+    state: &mut State,
+    objc: &'a mut crate::objc::ObjC,
+    window: &'a mut crate::window::Window,
+    current_thread: crate::ThreadId,
+) -> Option<crate::gles::GuestGles<'a>> {
+    Some(get_thread_context(state, objc, current_thread)?.bind_for_guest(window))
 }
 
 /// Look up the current [`crate::gles::GLESContext`] for the given thread.

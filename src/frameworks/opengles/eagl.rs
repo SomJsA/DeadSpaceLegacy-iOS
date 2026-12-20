@@ -28,6 +28,8 @@ use crate::Environment;
 
 #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
 mod ios_gpu_present;
+#[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+mod ios_msaa;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -135,11 +137,14 @@ pub(super) struct EAGLContextHostObject {
     /// other. The colour attachment remains shared because the guest's drawable
     /// colour renderbuffer is shared.
     pub(super) msaa_depth_by_fbo: HashMap<GLuint, GLuint>,
+    pub(super) render_quarters: i32,
     pub(super) msaa_samples: GLsizei,
     /// Reused source FBO for the slow glReadPixels present path. This field is
     /// owned by the EAGL context, so GL object lifetime and context switches
     /// cannot leave a stale name in another context.
     pub(super) readback_fbo: Option<GLuint>,
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    layer_resolve_failed: bool,
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
     compositor_sharegroup: Option<usize>,
     #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
@@ -186,8 +191,11 @@ pub const CLASSES: ClassExports = objc_classes! {
         msaa_color_renderbuffer: None,
         msaa_depth_renderbuffer: None,
         msaa_depth_by_fbo: HashMap::new(),
+        render_quarters: super::sampling::BASE,
         msaa_samples: 0,
         readback_fbo: None,
+        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+        layer_resolve_failed: false,
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
         compositor_sharegroup: None,
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
@@ -483,7 +491,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
     let internalformat = gles11::RGBA8_OES;
 
-    let (width, height) = {
+    let (mut width, mut height) = {
         // ULTRAHLE_MINIONJUMP_RENDERBUFFER_BEGIN
         if matches!(
             env.bundle.bundle_identifier(),
@@ -637,6 +645,9 @@ pub const CLASSES: ClassExports = objc_classes! {
     // Run the actual GL storage allocation inside a nested scope so that
     // `window` (which mutably borrows `env.window`) is dropped before we need
     // to call `retain`/`release` with a full `&mut env` borrow below.
+    let base = (width, height);
+    let requested = super::sampling::preference(std::env::var("TOUCHHLE_DS_SUPERSAMPLE").ok().as_deref());
+    let mut quarters = requested;
     let renderbuffer_result: Option<u32> = {
         let window = env.window.as_mut().expect("OpenGL ES is not supported in headless mode");
         match super::sync_context(
@@ -660,8 +671,27 @@ pub const CLASSES: ClassExports = objc_classes! {
                 // Clear any pre-existing error so we can detect failure of the
                 // storage allocation reliably.
                 unsafe { while gles.GetError() != gles11::NO_ERROR {} }
-                unsafe { gles.RenderbufferStorageOES(target, internalformat, width.try_into().unwrap(), height.try_into().unwrap()); }
-                let needs_fallback = unsafe { gles.GetError() != gles11::NO_ERROR };
+                let mut limit = i32::MAX;
+                if quarters > super::sampling::BASE {
+                    // Both the renderbuffer and the presentation texture must fit.
+                    let (mut rb, mut tex) = (0, 0);
+                    unsafe {
+                        gles.GetIntegerv(0x84e8, &mut rb);
+                        gles.GetIntegerv(gles11::MAX_TEXTURE_SIZE, &mut tex);
+                        if gles.GetError() == gles11::NO_ERROR { limit = rb.min(tex); }
+                    }
+                }
+                let needs_fallback = loop {
+                    (width, height) = super::sampling::extent(base, quarters);
+                    if width.max(height) <= limit.max(0) as u32 || quarters == super::sampling::BASE {
+                        unsafe { gles.RenderbufferStorageOES(target, internalformat, width as GLsizei, height as GLsizei); }
+                        if unsafe { gles.GetError() == gles11::NO_ERROR } { break false; }
+                    }
+                    if quarters == super::sampling::BASE { break true; }
+                    quarters -= 1;
+                };
+                log!("[DSrender] base={}x{} requested={} actual={} render={}x{} limit={}",
+                    base.0, base.1, requested * 25, quarters * 25, width, height, limit);
                 let alloc_ok = if needs_fallback {
                     // RGBA8 is optional in OpenGL ES 1.1 Common Profile (requires
                     // OES_rgb8_rgba8). Fall back to RGBA4 (0x8056) which is
@@ -760,6 +790,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         }
     }
 
+    env.objc.borrow_mut::<EAGLContextHostObject>(this).render_quarters = quarters;
     // Optional MSAA target for the EAGL drawable. SDL's multisample attributes
     // only cover the default window framebuffer, while Dead Space renders into
     // this EAGL FBO. Build a real multisample FBO here and resolve it into the
@@ -768,8 +799,8 @@ pub const CLASSES: ClassExports = objc_classes! {
     let requested_samples: GLsizei = std::env::var("TOUCHHLE_DS_MSAA")
         .ok()
         .and_then(|v| v.trim().parse::<u32>().ok())
-        .unwrap_or(1)
-        .clamp(1, 16) as GLsizei;
+        .map(|v| super::sampling::msaa(v, 4))
+        .unwrap_or(1);
     if requested_samples > 1 {
         let drawable_fbo = env.objc.borrow::<EAGLContextHostObject>(this).drawable_fbo;
         let mut created = false;
@@ -795,7 +826,7 @@ pub const CLASSES: ClassExports = objc_classes! {
                     // GL_MAX_SAMPLES_EXT.
                     gles.GetIntegerv(0x8d57, &mut max_samples);
                     let effective_samples =
-                        requested_samples.min(max_samples.max(1) as GLsizei).max(1);
+                        super::sampling::msaa(requested_samples as u32, max_samples);
 
                     let mut color_rb: GLuint = 0;
                     let mut depth_rb: GLuint = 0;
@@ -860,7 +891,23 @@ pub const CLASSES: ClassExports = objc_classes! {
                             // A driver may accept the FBO but silently keep one
                             // sample. Commit only a real multisample target;
                             // otherwise the ordinary drawable remains intact.
-                            if samples > 1 {
+                            #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+                            let valid_samples = {
+                                let mut depth_samples: GLint = 0;
+                                if depth_rb != 0 {
+                                    gles.BindRenderbufferOES(gles11::RENDERBUFFER_OES, depth_rb);
+                                    gles.GetRenderbufferParameterivOES(
+                                        gles11::RENDERBUFFER_OES, 0x8cab, &mut depth_samples,
+                                    );
+                                }
+                                let err = gles.GetError();
+                                log!("[DSmsaa] max={} color={} depth={} error=0x{:x}",
+                                    max_samples, samples, depth_samples, err);
+                                samples > 1 && samples == depth_samples && err == gles11::NO_ERROR
+                            };
+                            #[cfg(not(all(target_os = "ios", feature = "ios-perf-3x")))]
+                            let valid_samples = samples > 1;
+                            if valid_samples {
                                 msaa_values = Some((
                                     msaa_fbo,
                                     color_rb,
@@ -990,6 +1037,13 @@ pub const CLASSES: ClassExports = objc_classes! {
     let _guest_frame = {
         use std::sync::atomic::Ordering;
         let n = crate::window::DS_FRAME_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
+        #[cfg(target_os = "ios")]
+        if env.window.is_some() {
+            // Consume input on the guest's rendering thread. SDL polling and
+            // UIKit event dispatch above still use the guest's main thread.
+            crate::ds_ios_menu::present(env);
+            super::ds_ios_gamepad::present(env);
+        }
         crate::ds_startup_report::present(n);
         #[cfg(target_os = "ios")]
         if n == 1 {
@@ -1050,7 +1104,21 @@ pub const CLASSES: ClassExports = objc_classes! {
             _ => None,
         }
     };
-    if let Some((msaa_fbo, resolve_fbo)) = msaa_resolve {
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    let original_game = env.bundle.bundle_identifier() == "com.ea.deadspace.bv"
+        && env.bundle.bundle_version() == "1.3.34";
+    let marked = crate::window::DS_MARK.swap(false, std::sync::atomic::Ordering::Relaxed);
+    // A compositor texture can serve as the single-sample destination itself.
+    // Any consumer of the ordinary resolved drawable keeps the original path.
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    let pending_layer_resolve = msaa_resolve.filter(|_| {
+        original_game && !marked && !debug_black_probe && !opening_black_probe
+            && env.options.force_composition && !env.options.fast_present
+            && ios_gpu_present::can_resolve_to_layer(env, this)
+    });
+    #[cfg(not(all(target_os = "ios", feature = "ios-perf-3x")))]
+    let pending_layer_resolve: Option<(GLuint, GLuint)> = None;
+    if let Some((msaa_fbo, resolve_fbo)) = msaa_resolve.filter(|_| pending_layer_resolve.is_none()) {
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
         if !crate::ios_surface_present::live_direct_before_change("present-msaa") {
             return false;
@@ -1066,10 +1134,15 @@ pub const CLASSES: ClassExports = objc_classes! {
             env.current_thread,
         ) {
             unsafe {
-                // READ_FRAMEBUFFER_APPLE / DRAW_FRAMEBUFFER_APPLE.
-                gles.BindFramebufferOES(0x8ca8, msaa_fbo);
-                gles.BindFramebufferOES(0x8ca9, resolve_fbo);
-                gles.ResolveMultisampleFramebufferAPPLE();
+                #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+                ios_msaa::full_resolve(gles.as_mut(), msaa_fbo, resolve_fbo);
+                #[cfg(not(all(target_os = "ios", feature = "ios-perf-3x")))]
+                {
+                    gles.BindFramebufferOES(0x8ca8, msaa_fbo);
+                    gles.BindFramebufferOES(0x8ca9, resolve_fbo);
+                    gles.ResolveMultisampleFramebufferAPPLE();
+                }
+                #[cfg(not(all(target_os = "ios", feature = "ios-perf-3x")))]
                 if std::env::var_os("TOUCHHLE_DS_MSAA_CLEAR_DEPTH").is_some() {
                     gles.BindFramebufferOES(gles11::FRAMEBUFFER_OES, msaa_fbo);
                     let mut old_mask: GLboolean = 0;
@@ -1215,7 +1288,6 @@ pub const CLASSES: ClassExports = objc_classes! {
     // the colour buffer; measured 2026-10-17 at --scale-hack=4 the level never
     // did, so every F7 shot was silently lost. Dump here instead - the drawable
     // is complete at the present boundary.
-    let marked = crate::window::DS_MARK.swap(false, std::sync::atomic::Ordering::Relaxed);
     let periodic_dump = if std::env::var_os("TOUCHHLE_DS_DUMP_AT_PRESENT").is_some() {
         use std::sync::atomic::Ordering;
         let frame = crate::window::DS_FRAME_COUNTER.load(Ordering::Relaxed) as usize;
@@ -1418,6 +1490,67 @@ pub const CLASSES: ClassExports = objc_classes! {
     let force_composite = (env.options.force_composition
         || std::env::var_os("TOUCHHLE_FORCE_COMPOSITE").is_some())
         && !env.options.fast_present;
+    // The Play renderbuffer stays locked. Fit its color buffer to the new
+    // host drawable before considering the 1:1 publication paths.
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    let aspect_fit = !suppress_black_frame
+        && (fullscreen_layer == nil || drawable == fullscreen_layer)
+        && crate::ios_display::destination_requires_composition();
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    let layer_resolved = if let Some((src, dst)) = pending_layer_resolve {
+        if !crate::ios_surface_present::live_direct_before_change("present-msaa") {
+            return false;
+        }
+        let visible = !suppress_black_frame && (fullscreen_layer == nil || drawable == fullscreen_layer);
+        let resolved = visible && !aspect_fit && ios_gpu_present::resolve_to_layer(
+            env, this, drawable, renderbuffer, _guest_frame, src,
+        );
+        if !resolved {
+            // Rotation, an unsupported attachment or an import failure must
+            // still publish this very frame via the ordinary resolved source.
+            if !crate::ios_surface_present::gl_context_trusted() {
+                return false;
+            }
+            let Some(mut gles) = super::sync_context(
+                &mut env.framework_state.opengles, &mut env.objc,
+                env.window.as_mut().unwrap(), env.current_thread,
+            ) else { return false; };
+            unsafe {
+                ios_msaa::full_resolve(gles.as_mut(), src, dst);
+                gles.BindFramebufferOES(gles11::FRAMEBUFFER_OES, dst);
+            }
+        }
+        resolved
+    } else { false };
+    #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
+    if aspect_fit {
+        log_once!("[IOSDisplay] destination differs from the play source; using aspect-fit host presentation");
+        if !crate::ios_surface_present::live_direct_before_change("aspect-fit-present") {
+            finish_present_pacing(env, present_deadline);
+            return false;
+        }
+        let swapped = unsafe { present_renderbuffer(env, renderbuffer, this) };
+        crate::ios_surface_present::note_presentation_path(
+            _guest_frame, false, swapped, false, !swapped, false,
+        );
+        if swapped && original_game {
+            // The timer has no copy of this frame. Let EAGL present it.
+            crate::frameworks::core_animation::defer_timer_after_game_present(env);
+            if let (Some(window), Some(source)) =
+                (env.window.as_ref(), crate::ios_display::render_source())
+            {
+                window.observe_ios_gameplay_swap(
+                    _guest_frame,
+                    crate::ios_gameplay_swaps::PresentationPath::GpuCopy,
+                    source.drawable_pixels,
+                    window.viewport(),
+                );
+            }
+        }
+        restore_msaa_target(env, msaa_resolve);
+        finish_present_pacing(env, present_deadline);
+        return swapped;
+    }
     if !suppress_black_frame
         && drawable == fullscreen_layer
         && (!force_composite || env.options.fast_present)
@@ -1448,41 +1581,11 @@ pub const CLASSES: ClassExports = objc_classes! {
                 fullscreen_layer,
                 renderbuffer,
             );
+            restore_msaa_target(env, msaa_resolve);
             finish_present_pacing(env, present_deadline);
             return true;
         }
 
-        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
-        let original_game = env.bundle.bundle_identifier() == "com.ea.deadspace.bv"
-            && env.bundle.bundle_version() == "1.3.34";
-        // The source canvas is locked at Play. A fold changes only the output
-        // screen, so a 1:1 IOSurface/GPU publication would stretch or crop the
-        // original frame. Use the normal host presenter, whose viewport is the
-        // centred aspect-fit rectangle, and keep the source untouched.
-        #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
-        if crate::ios_display::destination_requires_composition() {
-            log_once!(
-                "[IOSDisplay] destination differs from the play source; using aspect-fit host presentation"
-            );
-            let swapped = unsafe { present_renderbuffer(env, renderbuffer, this) };
-            if swapped && original_game {
-                // The timer has no copy of this direct frame. Let EAGL own
-                // presentation while game frames are arriving.
-                crate::frameworks::core_animation::defer_timer_after_game_present(env);
-                if let (Some(window), Some(source)) =
-                    (env.window.as_ref(), crate::ios_display::render_source())
-                {
-                    window.observe_ios_gameplay_swap(
-                        _guest_frame,
-                        crate::ios_gameplay_swaps::PresentationPath::Direct,
-                        source.drawable_pixels,
-                        window.viewport(),
-                    );
-                }
-            }
-            finish_present_pacing(env, present_deadline);
-            return swapped;
-        }
         // The context's retained renderbuffer-to-CAEAGLLayer association above
         // establishes the source. The compositor records it only after a swap.
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
@@ -1496,34 +1599,37 @@ pub const CLASSES: ClassExports = objc_classes! {
             && ios_gpu_present::publish_live_sealed_surface(env, this, drawable, renderbuffer, _guest_frame);
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
         let copied_to_layer = {
-            if live_published {
+            if live_published || layer_resolved {
                 true
             } else {
                 if !crate::ios_surface_present::live_direct_before_present(this.to_bits()) {
                     return false;
                 }
                 let copied = ios_gpu_present::copy_es2_surface_to_layer(
-                    env, this, drawable, renderbuffer, gameplay_frame,
+                    env, this, drawable, renderbuffer, gameplay_frame, None,
                 );
                 if !crate::ios_surface_present::gl_context_trusted() {
                     return false;
                 }
-                copied || ios_gpu_present::copy_to_layer(env, this, drawable, renderbuffer, gameplay_frame)
+                copied || ios_gpu_present::copy_to_layer(env, this, drawable, renderbuffer, gameplay_frame, None)
             }
         };
         #[cfg(not(all(target_os = "ios", feature = "ios-perf-3x")))]
         let copied_to_layer = false;
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
-        let allow_cpu_readback = !original_game || crate::ios_surface_present::allow_cpu_readback();
+        let allow_cpu_readback = !original_game || crate::ios_surface_present::allow_cpu_readback(
+            env.objc.borrow::<EAGLContextHostObject>(this).api == kEAGLRenderingAPIOpenGLES1,
+        );
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
         {
             let cpu_readback = !copied_to_layer && allow_cpu_readback;
             crate::ios_surface_present::note_presentation_path(
                 _guest_frame,
                 live_published,
-                copied_to_layer && !live_published,
+                copied_to_layer && !live_published && !layer_resolved,
                 cpu_readback,
                 !live_published && !copied_to_layer && !cpu_readback,
+                layer_resolved,
             );
         }
         if !copied_to_layer {
@@ -1626,6 +1732,18 @@ pub const CLASSES: ClassExports = objc_classes! {
         }
     }
 
+    restore_msaa_target(env, msaa_resolve);
+
+    finish_present_pacing(env, present_deadline);
+
+    true
+}
+
+@end
+
+};
+
+fn restore_msaa_target(env: &mut Environment, msaa_resolve: Option<(GLuint, GLuint)>) {
     // Restore the multisample target so the next frame continues rendering
     // into the MSAA FBO rather than the resolved single-sample image.
     if let Some((msaa_fbo, _)) = msaa_resolve {
@@ -1644,15 +1762,7 @@ pub const CLASSES: ClassExports = objc_classes! {
             }
         }
     }
-
-    finish_present_pacing(env, present_deadline);
-
-    true
 }
-
-@end
-
-};
 
 #[path = "frame_pacing.rs"]
 mod frame_pacing;
@@ -1883,8 +1993,9 @@ unsafe fn read_renderbuffer(
         .unwrap()
         .checked_mul(4)
         .unwrap();
-    pixel_buffer.clear();
-    pixel_buffer.reserve_exact(size);
+    // A driver error may leave the destination untouched. Keep its bytes
+    // initialized even in that case. Most calls reuse a full-size Vec.
+    pixel_buffer.resize(size, 0);
     let before = Instant::now();
     gles.ReadPixels(
         0,
@@ -1901,8 +2012,6 @@ unsafe fn read_renderbuffer(
         height,
         Instant::now().saturating_duration_since(before)
     );
-    pixel_buffer.set_len(size);
-
     // Restore the framebuffer binding
     gles.BindFramebufferOES(gles11::FRAMEBUFFER_OES, old_framebuffer);
 
@@ -1919,11 +2028,20 @@ unsafe fn read_renderbuffer(
 /// etc. are not part of ES 2.0 state and thus need no save/restore.
 unsafe fn present_renderbuffer_es2(
     gles: &mut dyn GLES,
+    renderbuffer: GLuint,
     viewport: (u32, u32, u32, u32),
     rotation_matrix: crate::matrix::Matrix<2>,
     virtual_cursor_visible_at: Option<(f32, f32, bool)>,
-) {
+) -> bool {
     use crate::gles::gles2_raw as gles2;
+
+    // The caller has resolved the registered drawable. Some guests unbind
+    // the color renderbuffer before calling present.
+    let (width, height) = get_renderbuffer_size(gles, renderbuffer);
+    if width <= 0 || height <= 0 {
+        log_once!("GLES2 presenter: drawable renderbuffer has no storage");
+        return false;
+    }
 
     // Save state we are about to clobber
     let mut old_program: GLint = 0;
@@ -1949,56 +2067,44 @@ unsafe fn present_renderbuffer_es2(
 
     // Resolve renderbuffer → texture with a cached FBO + the ES 2.0 entry
     // points.
-    let mut renderbuffer: GLint = 0;
-    gles.GetIntegerv(gles2::RENDERBUFFER_BINDING, &mut renderbuffer);
-    let (width, height) = {
-        let mut w: GLint = 0;
-        let mut h: GLint = 0;
-        gles.GetRenderbufferParameteriv(gles2::RENDERBUFFER, gles2::RENDERBUFFER_WIDTH, &mut w);
-        gles.GetRenderbufferParameteriv(gles2::RENDERBUFFER, gles2::RENDERBUFFER_HEIGHT, &mut h);
-        (w, h)
-    };
-
     let present_objects = ensure_present_objects(gles);
-    if width > 0 && height > 0 {
-        // Reuse one FBO as the copy source. Reattach only when the app
-        // creates a new EAGL renderbuffer.
-        let source_renderbuffer = PRESENT_SOURCE_RENDERBUFFER.with(|cell| cell.get());
-        gles.BindFramebuffer(gles2::FRAMEBUFFER, present_objects.framebuffer);
-        if source_renderbuffer != renderbuffer as GLuint {
-            gles.FramebufferRenderbuffer(
-                gles2::FRAMEBUFFER,
-                gles2::COLOR_ATTACHMENT0,
-                gles2::RENDERBUFFER,
-                renderbuffer as GLuint,
-            );
-            PRESENT_SOURCE_RENDERBUFFER.with(|cell| cell.set(renderbuffer as GLuint));
-        }
-
-        // Copy into preallocated texture storage. CopyTexImage2D reallocates
-        // that storage on every frame, while CopyTexSubImage2D does not.
-        gles.ActiveTexture(gles2::TEXTURE0);
-        gles.BindTexture(gles2::TEXTURE_2D, present_objects.texture);
-        let texture_size = PRESENT_TEXTURE_SIZE.with(|cell| cell.get());
-        if texture_size != Some((width, height)) {
-            gles.TexImage2D(
-                gles2::TEXTURE_2D,
-                0,
-                gles2::RGBA as GLint,
-                width,
-                height,
-                0,
-                gles2::RGBA,
-                gles2::UNSIGNED_BYTE,
-                std::ptr::null(),
-            );
-            PRESENT_TEXTURE_SIZE.with(|cell| cell.set(Some((width, height))));
-        }
-        gles.CopyTexSubImage2D(gles2::TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
-        gles.BindFramebuffer(gles2::FRAMEBUFFER, old_framebuffer as _);
-        static LOGGED: std::sync::Once = std::sync::Once::new();
-        LOGGED.call_once(|| log!("GLES2 presenter: cached FBO and glCopyTexSubImage2D fast path"));
+    // Reuse one FBO as the copy source. Reattach only when the app
+    // creates a new EAGL renderbuffer.
+    let source_renderbuffer = PRESENT_SOURCE_RENDERBUFFER.with(|cell| cell.get());
+    gles.BindFramebuffer(gles2::FRAMEBUFFER, present_objects.framebuffer);
+    if source_renderbuffer != renderbuffer {
+        gles.FramebufferRenderbuffer(
+            gles2::FRAMEBUFFER,
+            gles2::COLOR_ATTACHMENT0,
+            gles2::RENDERBUFFER,
+            renderbuffer,
+        );
+        PRESENT_SOURCE_RENDERBUFFER.with(|cell| cell.set(renderbuffer));
     }
+
+    // Copy into preallocated texture storage. CopyTexImage2D reallocates
+    // that storage on every frame, while CopyTexSubImage2D does not.
+    gles.ActiveTexture(gles2::TEXTURE0);
+    gles.BindTexture(gles2::TEXTURE_2D, present_objects.texture);
+    let texture_size = PRESENT_TEXTURE_SIZE.with(|cell| cell.get());
+    if texture_size != Some((width, height)) {
+        gles.TexImage2D(
+            gles2::TEXTURE_2D,
+            0,
+            gles2::RGBA as GLint,
+            width,
+            height,
+            0,
+            gles2::RGBA,
+            gles2::UNSIGNED_BYTE,
+            std::ptr::null(),
+        );
+        PRESENT_TEXTURE_SIZE.with(|cell| cell.set(Some((width, height))));
+    }
+    gles.CopyTexSubImage2D(gles2::TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
+    gles.BindFramebuffer(gles2::FRAMEBUFFER, old_framebuffer as _);
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| log!("GLES2 presenter: cached FBO and glCopyTexSubImage2D fast path"));
 
     gles.ActiveTexture(gles2::TEXTURE0);
     gles.BindTexture(gles2::TEXTURE_2D, present_objects.texture);
@@ -2062,7 +2168,7 @@ unsafe fn present_renderbuffer_es2(
         if scissor_was_on {
             gles.Enable(gles2::SCISSOR_TEST);
         }
-        return;
+        return false;
     };
 
     // The presenter only changes the two attributes it owns. Querying all 16
@@ -2193,6 +2299,7 @@ unsafe fn present_renderbuffer_es2(
     // Drain the queue so the guest only ever observes errors it actually
     // caused, matching the real-device contract.
     while gles.GetError() != 0 {}
+    true
 }
 
 #[derive(Copy, Clone)]
@@ -2570,7 +2677,11 @@ unsafe fn present_renderbuffer(env: &mut Environment, renderbuffer: GLuint, this
     // glEnableClientState / glVertexPointer. Use a small dedicated
     // shader-based presenter instead.
     if gles.is_es2() {
-        present_renderbuffer_es2(gles, viewport, rotation_matrix, virtual_cursor_visible_at);
+        if !present_renderbuffer_es2(
+            gles, renderbuffer, viewport, rotation_matrix, virtual_cursor_visible_at,
+        ) {
+            return false;
+        }
         std::mem::drop(gles_boxed);
         return env.window.as_ref().unwrap().swap_window();
     }

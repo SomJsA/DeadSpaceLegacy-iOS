@@ -283,8 +283,179 @@ def comparison(insn, width):
     ]
 
 
-def transfer_words(registers, address, load, update=None):
+# Measured transfers in the base image. Restrict changes to known ARM
+# instructions so other games, image revisions and dependency pages stay intact.
+COMBAT_GUEST_SHA256 = "4732db2574300a5407b783c72e0caa6002e961441379cbb86ef5780fa06d36f0"
+_COMBAT_TRANSFERS = {
+    # Collision bounds and margin
+    0x00326924: 0xed2d8b08,
+    0x00326c1c: 0xecbd8b08,
+    0x00326df8: 0xed2d8b08,
+    0x00326ee4: 0xecbd8b08,
+    # Convex support points
+    0x0032ab34: 0xed2d8b10,
+    0x0032ae84: 0xed8d5b02,
+    0x0032aed8: 0xed9d3b02,
+    0x0032af98: 0xed9d6b02,
+    0x0032b17c: 0xecbd8b08,
+    0x0032b180: 0xecbdcb08,
+    # Contact solver
+    0x00337e58: 0xed2d8b0a,
+    0x003380ac: 0xecbd8b0a,
+    0x003380c8: 0xed2d8b0a,
+    0x00338304: 0xecbd8b0a,
+    # Triangle support
+    0x0035fad0: 0xed2d8b06,
+    0x0035fb80: 0xecbd8b06,
+    # Closest point on a triangle
+    0x00370d3c: 0xed2d8b10,
+    0x00370d7c: 0xed8d8b0a,
+    0x00370d84: 0xed8d7b08,
+    0x00370d98: 0xed8d8b12,
+    0x00370da4: 0xed8d9b06,
+    0x00370dac: 0xed8d1b10,
+    0x00370db4: 0xed8d0b0c,
+    0x00370dc0: 0xed8d2b0e,
+    0x00370dc8: 0xed8ddb04,
+    0x00370dd0: 0xed8deb00,
+    0x00370de8: 0xed8dcb02,
+    0x00370e44: 0xed9dab04,
+    0x00370e48: 0xed9dbb02,
+    0x00370e54: 0xed9dcb00,
+    0x00370e58: 0xed9ddb12,
+    0x00370f08: 0xed9d5b0e,
+    0x00370f30: 0xed9d5b0c,
+    0x00370f38: 0xed9d5b10,
+    0x00370f64: 0xed9ddb0a,
+    0x00370f6c: 0xed9ddb08,
+    0x00370f74: 0xed9ddb06,
+    0x00370f7c: 0xed9ddb12,
+    0x00371028: 0xed9d3b12,
+    0x00371030: 0xed9d5b0e,
+    0x00371054: 0xed9d5b0c,
+    0x0037105c: 0xed9d5b10,
+    0x003710cc: 0xed9d2b00,
+    0x003710d0: 0xed9d1b06,
+    0x003710d8: 0xed9d6b02,
+    0x003710e0: 0xed9d5b08,
+    0x003710e8: 0xed9d9b04,
+    0x003710f8: 0xed9d7b0a,
+    0x0037114c: 0xeddd0b0e,
+    0x00371174: 0xed9d8b12,
+    0x00371188: 0xed9d5b0c,
+    0x00371190: 0xed9d5b10,
+    0x003711e4: 0xecbd8b08,
+    0x003711e8: 0xecbdcb08,
+    0x003711f8: 0xed2d8b06,
+    0x003712e8: 0xecbd8b06,
+    # Closest point on a tetrahedron
+    0x00371304: 0xed2d8b10,
+    0x00371378: 0xed8d3b0e,
+    0x00371380: 0xed8d4b0a,
+    0x00371388: 0xed8d5b0c,
+    0x00371394: 0xed8d6b14,
+    0x0037139c: 0xed8d8b16,
+    0x003713a4: 0xed8dbb08,
+    0x003713ac: 0xed8d1b1a,
+    0x003713b4: 0xed8d5b10,
+    0x003713c0: 0xed8d0b1c,
+    0x003713c8: 0xed8d7b12,
+    0x003713d4: 0xed8d2b1e,
+    0x003713e8: 0xed8dcb06,
+    0x003713f0: 0xed8dab04,
+    0x0037142c: 0xed9dfb1a,
+    0x00371438: 0xed9dfb1c,
+    0x00371444: 0xed9dfb1e,
+    0x00371474: 0xed9d7b10,
+    0x003714cc: 0xed9dfb1a,
+    0x003714d8: 0xed9dfb1c,
+    0x003714e4: 0xed9dfb1e,
+    0x00371530: 0xed9d5b10,
+    0x00371570: 0xed9d7b1a,
+    0x0037157c: 0xed9d7b1c,
+    0x00371588: 0xed9d7b1e,
+    0x003715b4: 0xed9d1b12,
+    0x003715b8: 0xed9d0b0a,
+    0x003715bc: 0xed9d3b14,
+    0x003715c4: 0xed9d7b0e,
+    0x003715c8: 0xed9d5b16,
+    0x003715d0: 0xed9d6b0c,
+    0x003715d4: 0xed9d2b04,
+    0x003715dc: 0xed9d4b06,
+    0x003715e4: 0xed9d9b08,
+    0x00371604: 0xed9d6b1a,
+    0x00371618: 0xed9d4b1c,
+    0x00371620: 0xed9d4b1e,
+    0x0037165c: 0xed9d7b12,
+    0x00371668: 0xed9d7b14,
+    0x00371674: 0xed9d7b16,
+    0x00371a30: 0xecbd8b08,
+    0x00371a34: 0xecbdcb08,
+    # Simplex update
+    0x00371a50: 0xed2d8b06,
+    0x003720a4: 0xecbd8b06,
+    # Skinned normals
+    0x0037f940: 0xf46a028d,
+    0x0037f944: 0xf4290a8f,
+    0x0037f954: 0xf46a428d,
+    0x0037f960: 0xf448aa8f,
+    0x0037f99c: 0xf46a028d,
+    0x0037f9a0: 0xf4290a8f,
+    0x0037f9b0: 0xf46a428d,
+    0x0037f9b4: 0xf4284a8f,
+    0x0037f9c0: 0xf4084a8f,
+    0x0037f9f8: 0xf46a028d,
+    0x0037f9fc: 0xf4290a8f,
+    0x0037fa0c: 0xf46a428d,
+    0x0037fa10: 0xf4284a8f,
+    0x0037fa1c: 0xf4084a8f,
+    0x0037fa54: 0xf46a028d,
+    0x0037fa58: 0xf4290a8f,
+    0x0037fa68: 0xf46a428d,
+    0x0037fa6c: 0xf4284a8f,
+    0x0037fa78: 0xf4084a8f,
+    # Skinned positions
+    0x0037fbfc: 0xf46a028d,
+    0x0037fc00: 0xf4290a8f,
+    0x0037fc10: 0xf46a428d,
+    0x0037fc20: 0xf448aa8f,
+    0x0037fc5c: 0xf46a028d,
+    0x0037fc60: 0xf4290a8f,
+    0x0037fc70: 0xf46a428d,
+    0x0037fc74: 0xf4284a8f,
+    0x0037fc84: 0xf4084a8f,
+    0x0037fcbc: 0xf46a028d,
+    0x0037fcc0: 0xf4290a8f,
+    0x0037fcd0: 0xf46a428d,
+    0x0037fcd4: 0xf4284a8f,
+    0x0037fce4: 0xf4084a8f,
+    0x0037fd1c: 0xf46a028d,
+    0x0037fd20: 0xf4290a8f,
+    0x0037fd30: 0xf46a428d,
+    0x0037fd34: 0xf4284a8f,
+    0x0037fd44: 0xf4084a8f,
+}
+
+
+def _combat_transfer(insn, thumb):
+    if thumb or insn.address not in _COMBAT_TRANSFERS:
+        return False
+    return len(insn.bytes) == 4 and int.from_bytes(insn.bytes, "little") == _COMBAT_TRANSFERS[insn.address]
+
+
+def transfer_words(registers, address, load, update=None, *, grouped=False):
     lines = ["{", f"const uint32_t fp_address = {address};"]
+    count = len(registers)
+    grouped = (grouped and count in (2, 4, 6, 8, 10, 16)
+               and 0 <= registers[0] and registers[-1] < 64
+               and list(registers) == list(range(registers[0], registers[0] + count)))
+    if grouped:
+        # iOS is little-endian. Its raw memory callbacks copy a complete
+        # range or fail without touching it. Retry word by word on failure
+        # for the original fault PC, wrapping addresses and partial stores.
+        op = "read" if load else "write"
+        ty = "uint8_t" if load else "const uint8_t"
+        lines.append(f"if (!s->{op}(s->memory, fp_address, ({ty} *)&s->extregs[{registers[0]}], {count * 4}u)) {{")
     if load:
         for i in range(len(registers)):
             lines.extend([
@@ -295,12 +466,14 @@ def transfer_words(registers, address, load, update=None):
     else:
         for i, w in enumerate(registers):
             lines.append(f"if (!aot_write(b, fp_address + {4 * i}u, 4u, s->extregs[{w}])) return DS_AOT_MEMORY_FAULT;")
+    if grouped:
+        lines.append("}")
     if update is not None:
         lines.append(update)
     return [*lines, "}"]
 
 
-def memory_transfer(insn, thumb, suffix):
+def memory_transfer(insn, thumb, suffix, *, grouped=False):
     ops = insn.operands
     kind = insn.id
     single = kind in (arm.ARM_INS_VLDR, arm.ARM_INS_VSTR)
@@ -340,7 +513,7 @@ def memory_transfer(insn, thumb, suffix):
             update = f"s->regs[{base}] += s->regs[{update_register}];"
         elif insn.writeback:
             update = f"s->regs[{base}] += {len(flattened) * 4}u;"
-        return transfer_words(flattened, address, load, update)
+        return transfer_words(flattened, address, load, update, grouped=grouped)
 
     push = kind == arm.ARM_INS_VPUSH
     pop = kind == arm.ARM_INS_VPOP
@@ -363,11 +536,11 @@ def memory_transfer(insn, thumb, suffix):
         address = f"s->regs[{base}]"
         update = f"s->regs[{base}] += {size}u;" if pop or insn.writeback else None
     load = pop or kind in (arm.ARM_INS_VLDMIA, arm.ARM_INS_VLDMDB)
-    return transfer_words(flattened, address, load, update)
+    return transfer_words(flattened, address, load, update, grouped=grouped)
 
 
 
-def lower(insn, thumb):
+def lower(insn, thumb, *, group_combat=False):
     """Return emitted C lines, or None when this encoding is unsupported."""
     kind = insn.id
     suffixes = insn.mnemonic.split(".")[1:]
@@ -381,7 +554,7 @@ def lower(insn, thumb):
     if kind in (arm.ARM_INS_VLDR, arm.ARM_INS_VSTR, arm.ARM_INS_VLD1, arm.ARM_INS_VST1,
                 arm.ARM_INS_VPUSH, arm.ARM_INS_VPOP, arm.ARM_INS_VLDMIA, arm.ARM_INS_VLDMDB,
                 arm.ARM_INS_VSTMIA, arm.ARM_INS_VSTMDB):
-        return memory_transfer(insn, thumb, suffix)
+        return memory_transfer(insn, thumb, suffix, grouped=group_combat and _combat_transfer(insn, thumb))
     if kind == arm.ARM_INS_VDUP and count == 2:
         return duplicate_lane(insn, suffix)
     if kind in (arm.ARM_INS_VMOV, arm.ARM_INS_VMVN, arm.ARM_INS_FCONSTS, arm.ARM_INS_FCONSTD,

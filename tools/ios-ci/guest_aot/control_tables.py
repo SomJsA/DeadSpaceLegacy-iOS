@@ -186,12 +186,63 @@ def _arm_table_mvn(insn):
     return insn.id == arm.ARM_INS_MVN and bytes(insn.bytes) == b"\x00\x00\xe0\xe3"
 
 
+def _arm_texture_schedule(prior):
+    """Recognize the interleaved A32 frame spills on the basic rendering path.
+
+    Keep the spills in the emitted code. The instructions between CMP and
+    BLS must preserve r1 and flags. After ADR/LSL the extra load can only
+    write r2, independent of r0 (offset) and r3 (base). The default branch
+    skips the table. Its destination is checked along with every case below.
+    """
+    cmp, spill, immediate, save, guard, reload, copy, skip, adr, shift, read, load, store = prior
+    # Exact AL word forms, with variable frame offsets and MOVW constant.
+    def word(op):
+        return int.from_bytes(op.bytes, "little")
+
+    return (
+        _compare_bound(cmp, arm.ARM_REG_R1) is not None
+        and word(spill) & 0xfffff000 == 0xe58d0000       # STR r0, [sp, #imm]
+        and word(immediate) & 0xfff0f000 == 0xe3000000  # MOVW r0, #imm16
+        and word(save) & 0xfffff000 == 0xe5070000       # STR r0, [r7, #-imm]
+        and guard.id == arm.ARM_INS_B and len(guard.operands) == 1
+        and guard.operands[0].type == arm.ARM_OP_IMM and guard.operands[0].imm == adr.address
+        and word(reload) & 0xfffff000 == 0xe5171000     # LDR r1, [r7, #-imm]
+        and word(copy) & 0xfffff000 == 0xe5071000       # STR r1, [r7, #-imm]
+        and skip.id == arm.ARM_INS_B and skip.cc in UNCONDITIONAL
+        and len(skip.operands) == 1 and skip.operands[0].type == arm.ARM_OP_IMM
+        and word(adr) == 0xe28f3010                     # ADD r3, pc, #16
+        and word(shift) == 0xe1a00101                   # LSL r0, r1, #2
+        and word(read) & 0xfffff000 == 0xe5172000       # LDR r2, [r7, #-imm]
+        and word(load) == 0xe7900003                    # LDR r0, [r0, r3]
+        and word(store) & 0xfffff000 == 0xe5072000      # STR r2, [r7, #-imm]
+    )
+
+
+def _arm_curve_schedule(prior):
+    # In the A32 curve dispatcher, VMOV/VDIV between CMP and BHI and
+    # VSUB before LDR preserve the ARM flags and the table registers.
+    # Only ignore these exact instructions while matching the table.
+    # They remain in the emitted code and execute in the original order.
+    return (len(prior) == 8 and prior[3].id == arm.ARM_INS_B
+            and prior[3].cc == arm.ARM_CC_HI
+            and bytes(prior[1].bytes) == bytes.fromhex("00 8a b7 ee")
+            and bytes(prior[2].bytes) == bytes.fromhex("00 0a 81 ee")
+            and bytes(prior[6].bytes) == bytes.fromhex("00 1d 28 f2"))
+
+
 def _arm_offset_targets(insn, predecessors, read_bytes, is_executable, *, taken_guard=False):
     # The address and scale can be scheduled in either order. An observed
     # ADD, LSL, MOV schedule also permits an immediate move to a scratch register.
     # Capstone can report the MOV id for the encoding spelled MOVW.
     physical_predecessors = predecessors
-    if taken_guard:
+    curve = not taken_guard and _arm_curve_schedule(predecessors)
+    scheduled = taken_guard and len(predecessors) == 13
+    if scheduled:
+        if not _arm_texture_schedule(predecessors):
+            return _gap("arm_offset_spilled_guard_shape")
+        compare, _, _, _, guard, _, _, default_branch, address, scale, _, load, _ = predecessors
+        predecessors = (compare, guard, address, scale, load)
+    elif taken_guard:
         if len(predecessors) != 7:
             return _gap("arm_offset_taken_guard_shape")
         compare, guard, literal, default_branch, address, scale, load = predecessors
@@ -205,6 +256,9 @@ def _arm_offset_targets(insn, predecessors, read_bytes, is_executable, *, taken_
                 or len(default_branch.operands) != 1 or default_branch.operands[0].type != arm.ARM_OP_IMM
                 or (address.id, scale.id, load.id) != (arm.ARM_INS_ADD, arm.ARM_INS_LSL, arm.ARM_INS_LDR)):
             return _gap("arm_offset_taken_guard_shape")
+        predecessors = (compare, guard, address, scale, load)
+    elif curve:
+        compare, _, _, guard, address, scale, _, load = predecessors
         predecessors = (compare, guard, address, scale, load)
     else:
         predecessors = tuple(op for op in predecessors if not _arm_table_vector_add(op))
@@ -243,7 +297,8 @@ def _arm_offset_targets(insn, predecessors, read_bytes, is_executable, *, taken_
         return _gap("arm_offset_missing_contiguous_guard")
     chain = [*predecessors[-needed:], insn]
     physical_chain = [op for op in physical_predecessors if op.address >= chain[0].address] + [insn]
-    if (len(physical_chain) - len(chain) > 2
+    allowed_gap = 3 if curve else (8 if scheduled else 2)
+    if (len(physical_chain) - len(chain) > allowed_gap
             or any(item.size != 4 or item.address % 4 for item in physical_chain)
             or not all(_adjacent(a, b) for a, b in zip(physical_chain, physical_chain[1:]))):
         return _gap("arm_offset_missing_contiguous_guard")
@@ -360,6 +415,9 @@ def _arm_offset_targets(insn, predecessors, read_bytes, is_executable, *, taken_
     if any(not valid_case(target) for target in targets):
         return _gap("arm_offset_target_inside_table_or_outside_code")
     protected_from = guard.address if conditional_return or scratch_mvn else None
+    if curve:
+        # An alternate entry at either FP instruction would skip the CMP.
+        protected_from = physical_chain[1].address
     if return_scratch:
         # Entering the MVN directly would bypass the CMP even though it
         # leaves its flags untouched.

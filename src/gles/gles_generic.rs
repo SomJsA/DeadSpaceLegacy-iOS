@@ -18,6 +18,27 @@ use super::gles11_raw::types::*;
 /// points.
 pub type GLchar = std::os::raw::c_char;
 
+/// A temporary driver view tied to the same context and window borrow as
+/// make_current. Native iOS dispatch does not need a heap allocation per call.
+#[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+pub enum GuestGles<'a> {
+    Es1(super::gles1_native::GLES1Native<'a>),
+    Es2(super::gles2_native::GLES2Native<'a>),
+    Other(Box<dyn GLES + 'a>),
+}
+
+#[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+impl<'a> GuestGles<'a> {
+    #[inline]
+    pub fn as_mut(&mut self) -> &mut (dyn GLES + 'a) {
+        match self {
+            Self::Es1(view) => view,
+            Self::Es2(view) => view,
+            Self::Other(view) => view.as_mut(),
+        }
+    }
+}
+
 /// Trait representing an OpenGL ES implementation and context.
 ///
 /// The GL context is not necessarily active, so GL functions can't be called
@@ -48,6 +69,12 @@ pub trait GLESContext {
         &'gl_ctx mut self,
         window: &'win mut Window,
     ) -> Box<dyn GLES + 'gl_ctx>;
+
+    /// Bind a single guest command. Other drivers retain their own bind path.
+    #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+    fn bind_for_guest<'a>(&'a mut self, window: &'a mut Window) -> GuestGles<'a> {
+        GuestGles::Other(self.make_current(window))
+    }
 
     /// Make this context (and any underlying context) the active OpenGL
     /// context, without checking if it is the only context. You shouldn't use

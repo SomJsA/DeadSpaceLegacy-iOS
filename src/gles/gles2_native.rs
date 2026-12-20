@@ -39,6 +39,41 @@ pub struct GLES2NativeContext {
     texture_lod_ext_supported: bool,
 }
 
+impl GLES2NativeContext {
+    #[inline]
+    fn bind_native<'gl_ctx, 'win: 'gl_ctx>(
+        &'gl_ctx mut self,
+        window: &'win mut Window,
+    ) -> GLES2Native<'gl_ctx> {
+        if self.gl_ctx.is_current() && self.is_loaded {
+            return GLES2Native {
+                _gl_lifetime: PhantomData,
+                pvrtc_native: self.pvrtc_native,
+                texture_lod_ext_supported: self.texture_lod_ext_supported,
+            };
+        }
+        unsafe {
+            window.make_gl_context_current(&self.gl_ctx);
+        }
+        super::load_native_gles2(|s| window.gl_get_proc_address(s));
+        // Some symbols (e.g. glGetString) are technically also part of ES 1.1
+        // and are referenced via gles11:: in the surrounding code; load those
+        // too so the existing helpers continue to work.
+        super::load_native_gles11(|s| window.gl_get_proc_address(s));
+        self.is_loaded = true;
+        if !self.pvrtc_native_checked {
+            self.pvrtc_native = unsafe { detect_pvrtc_support() };
+            self.texture_lod_ext_supported = unsafe { detect_texture_lod_ext_support() };
+            self.pvrtc_native_checked = true;
+        }
+        GLES2Native {
+            _gl_lifetime: PhantomData,
+            pvrtc_native: self.pvrtc_native,
+            texture_lod_ext_supported: self.texture_lod_ext_supported,
+        }
+    }
+}
+
 impl GLESContext for GLES2NativeContext {
     fn description() -> &'static str {
         "Native OpenGL ES 2.0"
@@ -58,32 +93,12 @@ impl GLESContext for GLES2NativeContext {
         &'gl_ctx mut self,
         window: &'win mut Window,
     ) -> Box<dyn GLES + 'gl_ctx> {
-        if self.gl_ctx.is_current() && self.is_loaded {
-            return Box::new(GLES2Native {
-                _gl_lifetime: PhantomData,
-                pvrtc_native: self.pvrtc_native,
-                texture_lod_ext_supported: self.texture_lod_ext_supported,
-            });
-        }
-        unsafe {
-            window.make_gl_context_current(&self.gl_ctx);
-        }
-        super::load_native_gles2(|s| window.gl_get_proc_address(s));
-        // Some symbols (e.g. glGetString) are technically also part of ES 1.1
-        // and are referenced via gles11:: in the surrounding code; load those
-        // too so the existing helpers continue to work.
-        super::load_native_gles11(|s| window.gl_get_proc_address(s));
-        self.is_loaded = true;
-        if !self.pvrtc_native_checked {
-            self.pvrtc_native = unsafe { detect_pvrtc_support() };
-            self.texture_lod_ext_supported = unsafe { detect_texture_lod_ext_support() };
-            self.pvrtc_native_checked = true;
-        }
-        Box::new(GLES2Native {
-            _gl_lifetime: PhantomData,
-            pvrtc_native: self.pvrtc_native,
-            texture_lod_ext_supported: self.texture_lod_ext_supported,
-        })
+        Box::new(self.bind_native(window))
+    }
+
+    #[cfg(all(target_os = "ios", feature = "cpu-aot-strict"))]
+    fn bind_for_guest<'a>(&'a mut self, window: &'a mut Window) -> super::GuestGles<'a> {
+        super::GuestGles::Es2(self.bind_native(window))
     }
 
     unsafe fn make_current_unchecked_for_window<'gl_ctx>(

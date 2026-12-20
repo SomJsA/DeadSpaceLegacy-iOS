@@ -29,9 +29,9 @@ pub(crate) fn prime(env: &mut Environment) {
     let Some(source) = crate::ios_display::render_source() else {
         return;
     };
-    let (_, width) = source.portrait_points();
-    // Dead Space uses its layout width in landscape logical points. Render
-    // multiplier and the active output panel after a fold never enter this.
+    let (width, _) = source.window_points;
+    // Use the logical Play width. Render scale and later output changes do
+    // not change the coordinate space of the guest's loading panel.
     let offset = (i64::from(width) - 480) / 2;
     let Ok(offset) = i32::try_from(offset) else {
         return;

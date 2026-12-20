@@ -7,24 +7,43 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from package_host import SETTINGS_PLIST, VERSION, bundle_metadata, output_directory, package
+from package_host import BUILD, SETTINGS_PLIST, VERSION, bundle_metadata, output_directory, package
 from simulator_smoke import IPHONE_SE3_SIMULATOR, select_simulator_device
 
 IOS_CI = Path(__file__).resolve().parent
 
 
 class PackageMetadataTest(unittest.TestCase):
+    def test_version_consistent_across_device_and_simulator(self):
+        for family in ('ipad', 'universal'):
+            for sim in (False, True):
+                with self.subTest(family=family, simulator=sim):
+                    info, _ = bundle_metadata(simulator=sim, device_family=family)
+                    self.assertEqual(info['CFBundleShortVersionString'], VERSION)
+                    self.assertEqual(info['CFBundleVersion'], BUILD)
+                    self.assertEqual(info['CFBundleDisplayName'], 'DeadSpaceMobile-Restored')
+
     def test_default_ipad_metadata(self):
         info, file_name = bundle_metadata()
         self.assertEqual(info['UIDeviceFamily'], [2])
         self.assertNotIn('UISupportedInterfaceOrientations', info)
         self.assertEqual(file_name, f'DS-NoJIT-iPad-Host-{VERSION}-unsigned.ipa')
 
-    def test_universal_device_metadata_locks_iphone_to_landscape(self):
+    def test_iphone_allows_promotion_without_changing_ipad_only_metadata(self):
+        key = 'CADisableMinimumFrameDurationOnPhone'
+        for simulator in (False, True):
+            with self.subTest(simulator=simulator):
+                info, _ = bundle_metadata(simulator=simulator, device_family='universal')
+                self.assertIs(plistlib.loads(plistlib.dumps(info))[key], True)
+                ipad, _ = bundle_metadata(simulator=simulator, device_family='ipad')
+                self.assertNotIn(key, ipad)
+
+    def test_universal_device_metadata_allows_native_orientation_policy(self):
         info, file_name = bundle_metadata(device_family='universal')
         info = plistlib.loads(plistlib.dumps(info))
         self.assertEqual(info['UIDeviceFamily'], [1, 2])
         self.assertEqual(info['UISupportedInterfaceOrientations'], [
+            'UIInterfaceOrientationPortrait',
             'UIInterfaceOrientationLandscapeLeft',
             'UIInterfaceOrientationLandscapeRight',
         ])
@@ -84,8 +103,8 @@ class HostSettingsTest(unittest.TestCase):
         specifier, = plistlib.loads((IOS_CI / SETTINGS_PLIST).read_bytes())['PreferenceSpecifiers']
         self.assertEqual(specifier['Type'], 'PSMultiValueSpecifier')
         self.assertEqual(specifier['Key'], 'DSHostFrameRateLimit')
-        self.assertEqual(specifier['DefaultValue'], -1)
-        self.assertEqual(specifier['Values'], [-1, 0, 30, 60, 70])
+        self.assertEqual(specifier['DefaultValue'], 60)
+        self.assertEqual(specifier['Values'], [-1, 0, 30, 60, 70, 90, 120])
         self.assertEqual(len(specifier['Titles']), len(specifier['Values']))
 
     def test_package_copies_settings_into_both_app_families(self):
@@ -121,6 +140,8 @@ class HostSettingsTest(unittest.TestCase):
                               performance_scale=3, strict_aot={})
             metadata = plistlib.loads((app / 'Info.plist').read_bytes())
             self.assertTrue(metadata['DSHostTrialHUD'])
+            self.assertEqual(metadata['CFBundleDisplayName'], 'DeadSpaceMobile-Restored')
+            self.assertIs(metadata['CADisableMinimumFrameDurationOnPhone'], True)
 
 
 class WorkflowDispatchTest(unittest.TestCase):

@@ -10,8 +10,8 @@ import stat
 import struct
 import zipfile
 
-VERSION='0.89'
-BUILD='91'
+VERSION='0.92.5'
+BUILD='112'
 BUNDLE_ID='dev.somjs.deadspacelegacy.nojithost'
 DEVICE_FAMILIES = {'ipad': (2,), 'universal': (1, 2)}
 SETTINGS_PLIST = 'Settings.bundle/Root.plist'
@@ -93,7 +93,7 @@ def bundle_metadata(simulator=False, device_family='ipad'):
         'CFBundleIdentifier': BUNDLE_ID,
         'CFBundleInfoDictionaryVersion': '6.0',
         'CFBundleName': 'DSNoJITHost',
-        'CFBundleDisplayName': 'DS NoJIT Host',
+        'CFBundleDisplayName': 'DeadSpaceMobile-Restored',
         'CFBundlePackageType': 'APPL',
         'CFBundleShortVersionString': VERSION,
         'CFBundleVersion': BUILD,
@@ -122,7 +122,9 @@ def bundle_metadata(simulator=False, device_family='ipad'):
         ],
     }
     if 1 in device_ids:
-        info['UISupportedInterfaceOrientations'] = [portrait, *landscapes] if simulator else landscapes
+        # Opt into the full ProMotion range on iPhone. The game cap is independent.
+        info['CADisableMinimumFrameDurationOnPhone'] = True
+        info['UISupportedInterfaceOrientations'] = [portrait, *landscapes]
     model = 'Universal' if 1 in device_ids else 'iPad'
     ipa_name = None if simulator else f'DS-NoJIT-{model}-Host-{VERSION}-unsigned.ipa'
     return info, ipa_name
@@ -132,7 +134,6 @@ def package(root, binary, simulator=False, *, device_family='ipad', performance=
             performance_scale=1, strict_aot=None):
     info, ipa_name = bundle_metadata(simulator, device_family)
     if performance:
-        info['CFBundleDisplayName'] = 'DSL Perf Lighting 3×' if performance_scale == 3 else 'DSL Perf Lighting'
         info['DSLPerformanceCapture'] = True
         info['DSLVisualParity'] = True
         info['DSLInternalScale'] = performance_scale
@@ -141,7 +142,6 @@ def package(root, binary, simulator=False, *, device_family='ipad', performance=
     if strict_aot is not None:
         if simulator or not performance or performance_scale != 3:
             raise ValueError('Strict AOT packaging requires the 3× device host')
-        info['CFBundleDisplayName'] = 'DSL Strict AOT 3×'
         info['DSLStrictAOT'] = True
         info['DSHostTrialHUD'] = True
         out = out / 'strict-aot'

@@ -107,6 +107,8 @@ pub struct AudioComponentInstanceHostObject {
     pub last_render_time: Option<Instant>,
     pub al_source: Option<ALuint>,
     pub is_running_handler: bool,
+    #[cfg(target_os = "ios")]
+    pub(crate) output_metrics: crate::ios_audio_metrics::AudioMetrics,
 
     // --- 3D Mixer State ---
     pub is_3d_mixer: bool,
@@ -138,6 +140,8 @@ impl Default for AudioComponentInstanceHostObject {
             last_render_time: None,
             al_source: None,
             is_running_handler: false,
+            #[cfg(target_os = "ios")]
+            output_metrics: Default::default(),
             is_3d_mixer: false,
             mixer_buses: HashMap::new(),
         }

@@ -8,7 +8,7 @@ import capstone
 from capstone import arm
 
 from control_tables import recover_jump_table
-from translate import Compiler
+from translate import Compiler, PINNED_IMAGE_SHA256, with_vertex_array_cases
 
 
 def words(*values):
@@ -67,6 +67,24 @@ def arm_taken_guard_fixture(condition=9):
         {"name": "__text", "vm_address": start, "file_offset": 0, "size": len(raw)},
     ], "isa_hints": [], "function_starts": []}
     return image, raw, start, table, targets, default
+
+
+def arm_spilled_guard_fixture():
+    start, table, default = 0x1000, 0x1038, 0x1070
+    targets = (0x1044, default, 0x1050)
+    code = words(
+        0xE3510002, 0xE58D0010, 0xE300003F, 0xE507000C,  # CMP, STR, MOVW, STR
+        0x9A000002, 0xE517100C, 0xE5071008, arm_branch(start + 28, default),
+        0xE28F3010, 0xE1A00101, 0xE517200C, 0xE7900003, 0xE5072008, 0xE080F003,
+        *(target - table for target in targets),
+    )
+    raw = bytearray(code.ljust(0x80, b"\0"))
+    for target in targets:
+        raw[target - start:target - start + 4] = words(0xE12FFF1E)
+    image = {"executable_sections": [
+        {"name": "__text", "vm_address": start, "file_offset": 0, "size": len(raw)},
+    ], "isa_hints": [], "function_starts": []}
+    return image, raw, start, table, targets
 
 
 def arm_conditional_return_fixture():
@@ -316,6 +334,75 @@ def recover(raw, start, instructions, predecessors=None, code_range=None):
         read_bytes=read,
         is_executable=inside,
     )
+
+
+class CurveTableTests(unittest.TestCase):
+    def fixture(self, edit=None, *, as_image=False):
+        start = 0x4000
+        ops = [0xE3500006, 0xEEB78A00, 0xEE810A00, 0x8A000028, 0xE28F100C,
+               0xE1A00100, 0xF2281D00, 0xE7900001, 0xE080F001]
+        offsets = [28, 52, 60, 72, 84, 100, 100]
+        values = ops + offsets
+        if edit:
+            values[edit[0]] = edit[1]
+        raw = words(*values) + words(*([0xE12FFF1E] * 40))
+        if as_image:
+            return start, raw
+        return recover(raw, start, decode(raw[:36], start))
+
+    def test_curve_dispatch_including_repeated_destination(self):
+        tab = self.fixture()
+        self.assertFalse(tab.unresolved)
+        self.assertEqual(tab.case_entries, (0x4040, 0x4058, 0x4060, 0x406c,
+                                           0x4078, 0x4088, 0x4088))
+        self.assertEqual(tab.guarded_fallthrough, 0x4004)
+        self.assertEqual(tab.data_ranges, ((0x4024, 0x4040),))
+        self.assertEqual(tab.default_target, 0x40b4)
+
+    def test_curve_cfg_rejects_entry_after_cmp(self):
+        start, raw = self.fixture(as_image=True)
+        section = {"name": "__text", "vm_address": start, "file_offset": 0, "size": len(raw)}
+        image = {"executable_sections": [section], "isa_hints": [], "function_starts": []}
+        targets = set(self.fixture().case_entries)
+        for extra in ((), (start + 4,), (start + 8,), (start + 12,), (start + 24,)):
+            with self.subTest(extra=extra):
+                compiler = Compiler(image, raw)
+                compiler.recover([start, *extra])
+                decoded = {i.key for page in compiler.instructions.values() for i in page}
+                if extra:
+                    self.assertTrue(decoded.isdisjoint(targets))
+                    self.assertEqual(compiler.table_bytes, [])
+                else:
+                    self.assertTrue(targets.issubset(decoded))
+                    self.assertEqual(compiler.table_bytes, [(start + 36, start + 64)])
+
+    def test_curve_requires_exact_flag_preserving_ops_and_bounded_targets(self):
+        for bad in ((1, 0xE3A00008), (2, 0xEEF1FA10), (3, 0xCA000028),
+                    (4, 0xE28F1008), (6, 0xE1A00001), (7, 0xE7900003),
+                    (11, 4), (11, 0x1000), (11, 61)):
+            with self.subTest(bad=bad):
+                self.assertTrue(self.fixture(bad).unresolved)
+
+
+class VertexArrayTests(unittest.TestCase):
+    def test_bounded_vertex_cases(self):
+        guest = bytearray(0x53C214)
+        struct.pack_into("<5I", guest, 0x53C200, 20, 40, 60, 356, 168)
+        seeds = (0x16D42C, 0x53D214)
+        cases = with_vertex_array_cases(seeds, guest, PINNED_IMAGE_SHA256, whole=True, fixture=False)
+        self.assertEqual(cases, (*seeds, 0x53D228, 0x53D23C, 0x53D364, 0x53D2A8))
+        self.assertEqual(with_vertex_array_cases(cases, guest, PINNED_IMAGE_SHA256,
+                                                 whole=True, fixture=False), cases)
+        guest[0x53C200] = 0  # Do not seed the offsets as instructions.
+        with self.assertRaises(ValueError):
+            with_vertex_array_cases(seeds, guest, PINNED_IMAGE_SHA256, whole=True, fixture=False)
+
+    def test_no_vertex_roots_in_other_images_or_partial_runs(self):
+        for digest, whole, fixture in (("different", True, False),
+                                       (PINNED_IMAGE_SHA256, False, False),
+                                       (PINNED_IMAGE_SHA256, True, True)):
+            self.assertEqual(with_vertex_array_cases([0x1000], b"", digest,
+                                                      whole=whole, fixture=fixture), (0x1000,))
 
 
 class JumpTableRecoveryTests(unittest.TestCase):
@@ -627,6 +714,48 @@ class JumpTableRecoveryTests(unittest.TestCase):
         truncated = raw[:table - start + 8]
         result = recover(truncated, start, decode(raw[:table - start], start))
         self.assertEqual(result.unresolved, "arm_offset_truncated_table")
+
+    def test_spilled_guard_recovers_cases_without_decoding_offsets(self):
+        image, raw, start, table, targets = arm_spilled_guard_fixture()
+        compiler = Compiler(image, raw)
+        compiler.recover([start])
+        self.assertEqual(compiler.table_bytes, [(table, table + 12)])
+        pcs = {i.pc for page in compiler.instructions.values() for i in page}
+        self.assertEqual(pcs, {*range(start, table, 4), *targets})
+
+    def test_spilled_guard_refuses_changed_flow(self):
+        for offset, opcode in (
+                (4, 0xE5AD0010),   # Writeback.
+                (8, 0xE300103F),   # MOVW changes the bounded index.
+                (8, 0xE3500000),   # Flags overwritten before guard.
+                (16, 0xDA000002),  # Signed BLE.
+                (28, 0xE1A00000),  # Default falls through.
+                (40, 0xE517300C),  # Reload overwrites the table base.
+                (48, 0xE507F008),  # Unexpected store.
+                (56, 0),           # First target inside the table.
+                (60, 0x100)):      # Second target outside code.
+            with self.subTest(offset=offset, opcode=hex(opcode)):
+                image, raw, start, _, _ = arm_spilled_guard_fixture()
+                raw[offset:offset + 4] = words(opcode)
+                compiler = Compiler(image, raw)
+                compiler.recover([start])
+                self.assertEqual(compiler.table_bytes, [])
+
+    def test_spilled_guard_refuses_mid_sequence_entry(self):
+        image, raw, start, _, targets = arm_spilled_guard_fixture()
+        for offset in (*range(4, 20, 4), *range(32, 56, 4)):
+            bypass = start + offset
+            with self.subTest(offset=offset):
+                for observed in (False, True):
+                    compiler = Compiler(image, raw)
+                    compiler.recover([start] if observed else [start, bypass],
+                                     observed=[bypass] if observed else [])
+                    self.assertEqual(compiler.table_bytes, [])
+                case = targets[0]
+                modified = bytearray(raw)
+                modified[case - start:case - start + 4] = words(arm_branch(case, bypass))
+                with self.assertRaisesRegex(ValueError, "late alternate entry"):
+                    Compiler(image, modified).recover([start])
 
     def test_arm_taken_guard_recovers_cases_and_keeps_independent_default(self):
         for condition in (9, 3):  # BLS/BLO
