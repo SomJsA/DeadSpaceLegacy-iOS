@@ -1041,6 +1041,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         if env.window.is_some() {
             // Consume input on the guest's rendering thread. SDL polling and
             // UIKit event dispatch above still use the guest's main thread.
+            crate::ds_ios_iap::present(env, n);
             crate::ds_ios_menu::present(env);
             super::ds_ios_gamepad::present(env);
         }

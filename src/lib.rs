@@ -125,6 +125,8 @@ mod ios_settings;
 #[cfg(target_os = "ios")]
 mod ios_text;
 #[cfg(target_os = "ios")]
+mod ds_ios_iap;
+#[cfg(target_os = "ios")]
 pub use ios_text::configure as configure_ios_text;
 #[cfg(target_os = "ios")]
 pub use ios_text::preferred_languages_argument as ios_preferred_text_languages_argument;

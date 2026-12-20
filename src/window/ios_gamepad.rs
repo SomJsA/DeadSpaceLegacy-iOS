@@ -84,6 +84,9 @@ impl Window {
                 {
                     if let Some((_, binding)) = BUTTONS.iter().find(|p| p.0 == button) {
                         let down = matches!(event, SdlEvent::ControllerButtonDown { .. });
+                        if crate::ds_ios_iap::pad(button, down) {
+                            return true;
+                        }
                         let mask = 1u16 << BUTTONS.iter().position(|p| p.0 == button).unwrap();
                         let was_down = self.ios_pad_buttons & mask != 0;
                         if was_down != down {
@@ -185,6 +188,11 @@ impl Window {
         let lt = controller.axis(Axis::TriggerLeft);
         let rt = controller.axis(Axis::TriggerRight);
         let button_down = BUTTONS.iter().any(|(source, _)| controller.button(*source));
+        if crate::ds_ios_iap::in_store() {
+            crate::ds_ios_iap::stick(left.0, left.1);
+            self.cancel_ios_controller();
+            return;
+        }
         let gameplay =
             self.ios_controller
                 .axes(left, right, lt, rt, button_down, crate::ds_mobile_pad::ms());

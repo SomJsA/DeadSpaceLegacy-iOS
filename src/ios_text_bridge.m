@@ -8,6 +8,133 @@
 #include <string.h>
 
 extern UIWindow *touchhle_ios_window(SDL_Window *window);
+extern void touchhle_ios_iap_action(uint32_t token, int32_t action);
+
+static char offlineModulesKey;
+@interface TouchHLEOfflineModules : UIView
+@property(nonatomic, retain) NSDictionary *text;
+@property(nonatomic, retain) UIButton *tab;
+@property(nonatomic, retain) UIView *panel;
+@property(nonatomic) uint64_t stationState;
+- (void)refresh;
+@end
+
+@implementation TouchHLEOfflineModules
+- (void)dealloc {
+    [_text release];
+    [_tab release];
+    [_panel release];
+    [super dealloc];
+}
+- (void)activate:(UIButton *)sender {
+    touchhle_ios_iap_action((uint32_t)(self.stationState >> 32), (int32_t)sender.tag);
+}
+- (UIButton *)button:(NSString *)label action:(NSInteger)action font:(CGFloat)font {
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    [button setTitle:label forState:UIControlStateNormal];
+    [button setTitleColor:[UIColor colorWithRed:.86 green:.98 blue:1 alpha:1] forState:UIControlStateNormal];
+    button.titleLabel.font = [UIFont systemFontOfSize:font weight:UIFontWeightMedium];
+    button.titleLabel.adjustsFontSizeToFitWidth = YES;
+    button.titleLabel.minimumScaleFactor = .65;
+    button.contentEdgeInsets = UIEdgeInsetsMake(0, 5, 0, 5);
+    button.backgroundColor = [UIColor colorWithRed:.07 green:.16 blue:.22 alpha:1];
+    button.layer.cornerRadius = 3;
+    button.layer.borderWidth = 1;
+    button.layer.borderColor = [UIColor colorWithRed:.4 green:.79 blue:.87 alpha:1].CGColor;
+    button.tag = action;
+    [button addTarget:self action:@selector(activate:) forControlEvents:UIControlEventTouchUpInside];
+    return button;
+}
+- (void)label:(NSString *)value inView:(UIView *)view frame:(CGRect)frame font:(CGFloat)size {
+    UILabel *label = [[[UILabel alloc] initWithFrame:frame] autorelease];
+    label.text = value;
+    label.font = [UIFont systemFontOfSize:size];
+    label.adjustsFontSizeToFitWidth = YES;
+    label.minimumScaleFactor = .6;
+    label.textColor = [UIColor colorWithRed:.83 green:.91 blue:.96 alpha:1];
+    [view addSubview:label];
+}
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if ((self.stationState & 2) == 0 && !CGRectContainsPoint(self.tab.frame, point)) return nil;
+    return [super hitTest:point withEvent:event];
+}
+- (void)refresh {
+    [self.tab removeFromSuperview];
+    [self.panel removeFromSuperview];
+    self.tab = nil;
+    self.panel = nil;
+    if (self.stationState == 0 || !self.text) return;
+    CGFloat w = self.bounds.size.width / 480, h = self.bounds.size.height / 320;
+    CGFloat unit = MIN(w, h);
+    self.tab = [self button:self.text[@"tab"] action:0 font:11 * unit];
+    self.tab.frame = CGRectMake(321*w, 112*h, 146*w, 28*h);
+    [self addSubview:self.tab];
+    if ((self.stationState & 2) == 0) {
+        if (self.stationState & 1024) self.tab.layer.borderWidth = 2;
+        return;
+    }
+    self.panel = [[[UIView alloc] initWithFrame:self.bounds] autorelease];
+    [self addSubview:self.panel];
+    UIView *body = [[[UIView alloc] initWithFrame:CGRectMake(14*w, 147*h, 454*w, 129*h)] autorelease];
+    body.backgroundColor = [UIColor colorWithRed:.06 green:.14 blue:.19 alpha:1];
+    body.layer.borderWidth = 1;
+    body.layer.borderColor = self.tab.layer.borderColor;
+    [self.panel addSubview:body];
+    NSUInteger focus = (self.stationState >> 8) & 3;
+    NSString *status = self.stationState & 4 ? @"reading" : self.stationState & 16 ? @"error"
+        : self.stationState & 8 ? @"applied" : @"ready";
+    [self label:self.text[@"title"] inView:body frame:CGRectMake(8*w, 2*h, 168*w, 22*h) font:13*unit];
+    [self label:self.text[status] inView:body frame:CGRectMake(185*w, 2*h, 257*w, 22*h) font:10*unit];
+    NSArray *effects = self.text[@"effects"], *modules = self.text[@"modules"], *options = self.text[@"switches"];
+    NSArray *modifiers = @[@"+25%", @"−25%", @"+25%"];
+    for (NSInteger item = 0; item < 3; item++) {
+        BOOL enabled = (self.stationState & (32 << item)) != 0;
+        NSString *title = [NSString stringWithFormat:@"%@   %@ %@   %@",
+            modules[item], effects[item], modifiers[item], options[enabled ? 1 : 0]];
+        UIButton *row = [self button:title action:2 + item font:11*unit];
+        row.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeading;
+        row.frame = CGRectMake(8*w, (26+33*item)*h, 438*w, 29*h);
+        row.layer.borderWidth = (NSUInteger)item == focus ? 2 : 1;
+        [body addSubview:row];
+    }
+    UIButton *back = [self button:self.text[@"back"] action:1 font:12*unit];
+    back.frame = CGRectMake(15*w, 278*h, 127*w, 34*h);
+    [self.panel addSubview:back];
+    UIButton *apply = [self button:self.text[@"apply"] action:5 font:12*unit];
+    apply.frame = CGRectMake(314*w, 278*h, 139*w, 34*h);
+    if (focus == 3) apply.layer.borderWidth = 2;
+    [self.panel addSubview:apply];
+}
+@end
+
+void touchhle_ios_iap_view(SDL_Window *window, uint64_t state, const char *text,
+                           float x, float y, float width, float height) {
+    if (![NSThread isMainThread]) return;
+    UIWindow *host = touchhle_ios_window(window);
+    UIView *root = host.rootViewController.view;
+    if (!root || root.window != host) return;
+    TouchHLEOfflineModules *view = objc_getAssociatedObject(host, &offlineModulesKey);
+    if (!state) { view.hidden = YES; return; }
+    CGRect bounds = root.bounds;
+    CGRect target = CGRectMake(bounds.size.width*x, bounds.size.height*y,
+                               bounds.size.width*width, bounds.size.height*height);
+    @autoreleasepool {
+        if (!view) {
+            view = [[[TouchHLEOfflineModules alloc] initWithFrame:target] autorelease];
+            NSData *data = [NSData dataWithBytes:text length:strlen(text)];
+            view.text = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+            objc_setAssociatedObject(host, &offlineModulesKey, view, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        BOOL attached = view.superview == root;
+        if (!attached) [root addSubview:view];
+        if (!attached || view.hidden || view.stationState != state || !CGRectEqualToRect(view.frame, target)) {
+            view.frame = target;
+            view.hidden = NO;
+            view.stationState = state;
+            [view refresh];
+        }
+    }
+}
 
 @interface TouchHLEWrappedText : UIView
 @property(nonatomic, retain) NSTextStorage *storage;

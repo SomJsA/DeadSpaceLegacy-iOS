@@ -10,8 +10,8 @@ import stat
 import struct
 import zipfile
 
-VERSION='0.92.5'
-BUILD='112'
+VERSION='0.92.6'
+BUILD='113'
 BUNDLE_ID='dev.somjs.deadspacelegacy.nojithost'
 DEVICE_FAMILIES = {'ipad': (2,), 'universal': (1, 2)}
 SETTINGS_PLIST = 'Settings.bundle/Root.plist'

@@ -4269,6 +4269,7 @@ impl Window {
                 }
             }
             crate::ios_text::present(self.window.raw(), || (self.viewport(), self.window.drawable_size()));
+            crate::ds_ios_iap::draw(self.window.raw(), self.viewport(), self.window.drawable_size());
             #[cfg(feature = "ios-perf-capture")]
             let _swap_timing = crate::ds_execution_profile::exact_host_scope("<SDL-swap>");
             crate::ios_sdl::swap_window(self.window.raw());
