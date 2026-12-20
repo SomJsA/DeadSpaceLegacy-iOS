@@ -66,13 +66,19 @@ static char offlineModulesKey;
     if (self.stationState == 0 || !self.text) return;
     CGFloat w = self.bounds.size.width / 480, h = self.bounds.size.height / 320;
     CGFloat unit = MIN(w, h);
-    self.tab = [self button:self.text[@"tab"] action:0 font:11 * unit];
+    self.tab = [self button:@"" action:0 font:11 * unit];
+    self.tab.accessibilityLabel = self.text[@"tab"];
     self.tab.frame = CGRectMake(321*w, 112*h, 146*w, 28*h);
+    self.tab.backgroundColor = UIColor.clearColor;
+    self.tab.layer.borderWidth = (self.stationState & 1024) ? 2 : 0;
+    // Replace the text inside the native tab and leave its download glyph visible.
+    UIView *caption = [[[UIView alloc] initWithFrame:CGRectMake(29*w, 3*h, 110*w, 22*h)] autorelease];
+    caption.userInteractionEnabled = NO;
+    caption.backgroundColor = [UIColor colorWithRed:.07 green:.16 blue:.22 alpha:1];
+    [self label:self.text[@"tab"] inView:caption frame:CGRectInset(caption.bounds, 4*w, 0) font:11*unit];
+    [self.tab addSubview:caption];
     [self addSubview:self.tab];
-    if ((self.stationState & 2) == 0) {
-        if (self.stationState & 1024) self.tab.layer.borderWidth = 2;
-        return;
-    }
+    if ((self.stationState & 2) == 0) return;
     self.panel = [[[UIView alloc] initWithFrame:self.bounds] autorelease];
     [self addSubview:self.panel];
     UIView *body = [[[UIView alloc] initWithFrame:CGRectMake(14*w, 147*h, 454*w, 129*h)] autorelease];
@@ -116,7 +122,8 @@ void touchhle_ios_iap_view(SDL_Window *window, uint64_t state, const char *text,
     TouchHLEOfflineModules *view = objc_getAssociatedObject(host, &offlineModulesKey);
     if (!state) { view.hidden = YES; return; }
     CGRect bounds = root.bounds;
-    CGRect target = CGRectMake(bounds.size.width*x, bounds.size.height*y,
+    CGRect target = CGRectMake(CGRectGetMinX(bounds) + bounds.size.width*x,
+                               CGRectGetMinY(bounds) + bounds.size.height*y,
                                bounds.size.width*width, bounds.size.height*height);
     @autoreleasepool {
         if (!view) {

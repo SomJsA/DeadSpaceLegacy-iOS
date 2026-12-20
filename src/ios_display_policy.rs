@@ -33,6 +33,37 @@
 use crate::ds_aspect_policy::{aspect_class, display_aspect};
 use std::time::{Duration, Instant};
 
+/// Place the original 480×320 shop layout at the center of the guest's
+/// logical screen, then project it through the live presentation viewport.
+/// The guest keeps the shop art in point units as the screen gets wider.
+pub(crate) fn store_canvas(
+    (x, y, w, h): (u32, u32, u32, u32),
+    (drawable_w, drawable_h): (u32, u32),
+    (guest_w, guest_h): (u32, u32),
+) -> Option<[f32; 4]> {
+    if w == 0 || h == 0 || guest_w == 0 || guest_h == 0
+        || x.checked_add(w)? > drawable_w || y.checked_add(h)? > drawable_h
+    {
+        return None;
+    }
+    let (guest_w, guest_h) = if (w >= h) == (guest_w >= guest_h) {
+        (guest_w as f32, guest_h as f32)
+    } else {
+        (guest_h as f32, guest_w as f32)
+    };
+    let scale = (guest_w / 480.0).min(guest_h / 320.0).min(1.0);
+    let width = w as f32 * (480.0 * scale / guest_w);
+    let height = h as f32 * (320.0 * scale / guest_h);
+    let left = x as f32 + (w as f32 - width) * 0.5;
+    let top = (drawable_h - y - h) as f32 + (h as f32 - height) * 0.5;
+    Some([
+        left / drawable_w as f32,
+        top / drawable_h as f32,
+        width / drawable_w as f32,
+        height / drawable_h as f32,
+    ])
+}
+
 /// Safe-area insets in logical points.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SafeInsets {
@@ -595,6 +626,33 @@ pub fn diff(previous: &DisplayGeometry, current: &DisplayGeometry) -> DisplayCha
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn store_canvas_keeps_native_points_on_se3() {
+        let [left, top, width, height] =
+            store_canvas((0, 0, 1334, 750), (1334, 750), (375, 667)).unwrap();
+        assert!((left * 1334.0 - 187.0).abs() < 0.01);
+        assert!((top * 750.0 - 55.0).abs() < 0.01);
+        assert!((width * 1334.0 - 960.0).abs() < 0.01);
+        assert!((height * 750.0 - 640.0).abs() < 0.01);
+        let tab_left = (left + width * 321.0 / 480.0) * 1334.0;
+        let tab_right = (left + width * 467.0 / 480.0) * 1334.0;
+        assert!((tab_left - 829.0).abs() < 0.01);
+        assert!((tab_right - 1121.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn store_canvas_respects_drawable_offsets_and_narrow_guest() {
+        assert_eq!(
+            store_canvas((60, 30, 960, 640), (1080, 720), (320, 480)),
+            Some([60.0 / 1080.0, 50.0 / 720.0, 960.0 / 1080.0, 640.0 / 720.0])
+        );
+        assert_eq!(
+            store_canvas((0, 0, 750, 1334), (750, 1334), (375, 667)),
+            Some([0.0, 417.0 / 1334.0, 1.0, 500.0 / 1334.0])
+        );
+        assert_eq!(store_canvas((2, 0, u32::MAX, 640), (1080, 720), (480, 320)), None);
+    }
 
     fn geometry(
         panel: (u32, u32),

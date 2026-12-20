@@ -99,10 +99,19 @@ extern "C" {
         x: f32, y: f32, width: f32, height: f32);
 }
 
-pub(crate) fn draw(window: *mut sdl2_sys::SDL_Window, (x, y, w, h): (u32, u32, u32, u32), (sw, sh): (u32, u32)) {
-    if w == 0 || h == 0 || sw == 0 || sh == 0 || x.saturating_add(w) > sw || y.saturating_add(h) > sh { return; }
+pub(crate) fn draw(
+    window: *mut sdl2_sys::SDL_Window,
+    viewport: (u32, u32, u32, u32),
+    drawable: (u32, u32),
+    guest_size: (u32, u32),
+) {
     let state = STATE.lock().unwrap().snapshot() as u64;
     if state == 0 && !VERIFIED.get().copied().unwrap_or(false) { return; }
+    let Some([x, y, width, height]) =
+        crate::ios_display_policy::store_canvas(viewport, drawable, guest_size)
+    else {
+        return;
+    };
     static TEXT: OnceLock<CString> = OnceLock::new();
     let text = TEXT.get_or_init(|| {
         let key = match crate::ios_text::play_bank().unwrap_or("ENG_US") {
@@ -115,8 +124,7 @@ pub(crate) fn draw(window: *mut sdl2_sys::SDL_Window, (x, y, w, h): (u32, u32, u
         CString::new(bank[key].to_string()).expect("JSON escapes null bytes")
     });
     unsafe {
-        touchhle_ios_iap_view(window, state, text.as_ptr(), x as f32 / sw as f32,
-            (sh - y - h) as f32 / sh as f32, w as f32 / sw as f32, h as f32 / sh as f32);
+        touchhle_ios_iap_view(window, state, text.as_ptr(), x, y, width, height);
     }
 }
 
