@@ -57,6 +57,7 @@ static NSString *const launcherLanguageKey = @"DSHostLauncherLanguage";
 static NSString *const frameDumpKey = @"DSHostFrameDump";
 static bool frameDumpAvailable;
 void touchhle_ios_allow_frame_dump_control(void) { frameDumpAvailable = true; }
+static NSString *const padRumbleKey = @"DSHostPadRumble";
 static NSString *const showFPSKey = @"DSHostShowFPS";
 static NSString *const orientationModeKey = @"DSHostOrientationMode";
 static NSString *const resolutionModeKey = @"DSHostResolutionMode";
@@ -124,6 +125,11 @@ uint32_t touchhle_ios_msaa_samples(void) {
 
 uint32_t touchhle_ios_anisotropy(void) {
     return numberPreference(anisoKey, @[@1, @2, @4, @8, @16], 1).unsignedIntValue;
+}
+
+// Controller vibration is opt-in, separate from iPhone haptics.
+bool touchhle_ios_pad_rumble(void) {
+    return [[NSUserDefaults standardUserDefaults] boolForKey:padRumbleKey];
 }
 
 bool touchhle_ios_show_fps(void) {
@@ -209,6 +215,7 @@ int32_t touchhle_ios_fps_limit_preference(void) {
 @property(nonatomic, retain) UIButton *hdLanguage;
 @property(nonatomic, retain) UISwitch *lighting;
 @property(nonatomic, retain) UISwitch *showFPS;
+@property(nonatomic, retain) UISwitch *padRumble;
 @property(nonatomic, retain) UILabel *displayStatus;
 @property(nonatomic, retain) UIButton *resolutionMode;
 @property(nonatomic, retain) UIButton *renderScale;
@@ -485,6 +492,7 @@ static void showGraphicsGuide(TouchHLEHostOverlay *overlay, BOOL automatic) {
     [_hdLanguage release];
     [_lighting release];
     [_showFPS release];
+    [_padRumble release];
     [_displayStatus release];
     [_resolutionMode release];
     [_renderScale release];
@@ -548,6 +556,10 @@ static void showGraphicsGuide(TouchHLEHostOverlay *overlay, BOOL automatic) {
 - (void)setLightingEnabled:(UISwitch *)control {
     [[NSUserDefaults standardUserDefaults] setBool:control.on forKey:nativeEffectsKey];
     launcherSettingsDirty = YES;
+}
+
+- (void)padRumbleChanged:(UISwitch *)control {
+    [[NSUserDefaults standardUserDefaults] setBool:control.on forKey:padRumbleKey];
 }
 
 - (void)showFPSChanged:(UISwitch *)control {
@@ -949,6 +961,7 @@ bool touchhle_ios_landing_set(SDL_Window *sdlWindow, const char *text, const cha
             overlay.hdText.on = touchhle_ios_text_preferences() != 0;
             overlay.lighting.on = touchhle_ios_advanced_lighting_preference();
             overlay.showFPS.on = touchhle_ios_show_fps();
+            overlay.padRumble.on = touchhle_ios_pad_rumble();
             overlay.displayStatus.text = [NSString stringWithUTF8String:subtitle];
             refreshHDLanguage(overlay.hdLanguage);
             refreshGraphicsMenus(overlay);
@@ -1040,9 +1053,17 @@ bool touchhle_ios_landing_set(SDL_Window *sdlWindow, const char *text, const cha
         NSString *credits = localized(
             @"SomJs — development, gamepad and Snapdragon Android testing\nlxyun_2 (腹黑小喵) and MisakaCharlotte (是的呀啊) — proofreading and testing\n特洛克·洛克莱斯 — verification and testing\n天雷本雷 — keyboard/mouse and Dimensity Android testing\n豆沙包里有磁 — keyboard/mouse testing with full dumps\n\nTieba Chinese Localization Team\nUpstream projects: touchHLE and HyperHLE\nThanks to the donors of the Mac and iPhone SE used for iOS development.",
             @"SomJs：项目开发、手柄及骁龙 Android 测试\nlxyun_2（腹黑小喵）、MisakaCharlotte（是的呀啊）：校对与测试\n特洛克·洛克莱斯：检查与测试\n天雷本雷：键鼠及天玑 Android 测试\n豆沙包里有磁：全转储模式键鼠测试\n\n死亡空间贴吧汉化组\n上游项目：touchHLE、HyperHLE\n感谢为 iOS 开发捐赠 Mac 和 iPhone SE 的玩家。");
+        overlay.padRumble = [[[UISwitch alloc] init] autorelease];
+        overlay.padRumble.accessibilityIdentifier = @"launcher-pad-rumble";
+        overlay.padRumble.on = touchhle_ios_pad_rumble();
+        [overlay.padRumble addTarget:overlay action:@selector(padRumbleChanged:) forControlEvents:UIControlEventValueChanged];
+        UIStackView *gamepad = launcherSection(localized(@"Controller", @"手柄"), @[
+            launcherSwitchRow(localized(@"Controller vibration", @"手柄振动"), overlay.padRumble),
+            launcherLabel(localized(@"Short pulses when firing or taking damage. Requires a compatible controller.",
+                                    @"开火或受伤时短暂振动。仅对支持振动的手柄生效。"), 13, launcherText, UIFontWeightRegular)]);
         UIStackView *about = launcherSection(localized(@"Authors and Credits", @"作者与鸣谢"), @[
             launcherLabel(credits, 13, launcherText, UIFontWeightRegular)]);
-        UIStackView *body = [[[UIStackView alloc] initWithArrangedSubviews:@[quality, display, data, about]] autorelease];
+        UIStackView *body = [[[UIStackView alloc] initWithArrangedSubviews:@[quality, display, gamepad, data, about]] autorelease];
         body.translatesAutoresizingMaskIntoConstraints = NO;
         body.axis = UILayoutConstraintAxisVertical;
         body.spacing = 14;
@@ -1052,6 +1073,7 @@ bool touchhle_ios_landing_set(SDL_Window *sdlWindow, const char *text, const cha
         overlay.navigation = [[[UIStackView alloc] initWithArrangedSubviews:@[
             launcherSectionButton(localized(@"HD Text", @"高清文字"), scroll, quality),
             launcherSectionButton(localized(@"Display", @"显示与光影"), scroll, display),
+            launcherSectionButton(localized(@"Pad", @"手柄"), scroll, gamepad),
             launcherSectionButton(localized(@"Saves", @"存档与文件"), scroll, data),
             launcherSectionButton(localized(@"About", @"关于"), scroll, about),
         ]] autorelease];

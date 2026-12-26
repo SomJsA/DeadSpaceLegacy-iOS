@@ -1037,6 +1037,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     let _guest_frame = {
         use std::sync::atomic::Ordering;
         let n = crate::window::DS_FRAME_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
+        crate::window::pad_feedback::present(env, n);
         #[cfg(target_os = "ios")]
         if env.window.is_some() {
             // Consume input on the guest's rendering thread. SDL polling and

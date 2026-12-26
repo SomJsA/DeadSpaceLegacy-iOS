@@ -26,6 +26,7 @@
 //! See also [crate::paths], which has paths for host files used by touchHLE.
 
 mod bundle;
+mod ds_italian_panel;
 mod ds_resource_overlay;
 #[cfg(target_os = "ios")]
 pub(crate) mod ds_portrait_menu;
@@ -819,6 +820,7 @@ impl Fs {
         let mut bundle_node = app_bundle.into_fs_node();
         if !read_only_mode {
             ds_resource_overlay::mount(&mut bundle_node, bundle_id);
+            ds_italian_panel::mount(&mut bundle_node, bundle_id);
         }
         app_dir_children.insert(bundle_dir_name, bundle_node);
         for (dir, host_path) in directories.iter().zip(host_path_directories.iter()) {
