@@ -25,6 +25,8 @@ extern "C" {
         width: u32,
         height: u32,
         revision: u64,
+        native_rows: u32,
+        opacity: f32,
     ) -> bool;
 }
 
@@ -184,6 +186,8 @@ pub(crate) fn present(
     };
     let ((x, y, w, h), (width, height)) = geometry();
     let viewport = [x, y, w, h];
+    let classic = crate::ds_native_dialogue::classic_requested();
+    let caption = crate::ds_native_dialogue::caption_for_present();
     VISIBLE.with_borrow_mut(|visible| {
         let snapshots = [
             ds_subtitle_overlay::ios_snapshot(),
@@ -191,6 +195,16 @@ pub(crate) fn present(
             ds_objective_overlay::ios_snapshot(),
         ];
         for (layer, snapshot) in snapshots.into_iter().enumerate() {
+            if layer == 0 && classic {
+                // The frame just drawn is authoritative. Do not replay the
+                // catalog if the guest hides/pauses a subtitle mid-segment.
+                let next = caption.as_ref().and_then(|s| CString::new(s.lines.join("\n")).ok());
+                if next != visible.labels[0] {
+                    visible.labels[0] = next;
+                    visible.revision = visible.revision.wrapping_add(1);
+                }
+                continue;
+            }
             if visible.snapshots[layer] != snapshot {
                 visible.labels[layer] = settings.catalog.get(layer, snapshot).and_then(|text| {
                     if layer == 2 {
@@ -220,6 +234,8 @@ pub(crate) fn present(
                 width,
                 height,
                 visible.revision,
+                caption.as_ref().map_or(0, |s| s.lines.len() as u32),
+                caption.as_ref().map_or(1.0, |s| s.opacity),
             )
         };
         if ready != visible.was_ready {

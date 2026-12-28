@@ -26,7 +26,14 @@ static char offlineModulesKey;
     [_panel release];
     [super dealloc];
 }
+- (void)highlight:(UIButton *)button selected:(BOOL)selected {
+    button.layer.borderWidth = selected ? 2 : 1;
+    if (selected) {
+        button.backgroundColor = [UIColor colorWithRed:.12 green:.32 blue:.40 alpha:1];
+    }
+}
 - (void)activate:(UIButton *)sender {
+    if (![sender isDescendantOfView:self]) return;
     touchhle_ios_iap_action((uint32_t)(self.stationState >> 32), (int32_t)sender.tag);
 }
 - (UIButton *)button:(NSString *)label action:(NSInteger)action font:(CGFloat)font {
@@ -87,28 +94,86 @@ static char offlineModulesKey;
     body.layer.borderColor = self.tab.layer.borderColor;
     [self.panel addSubview:body];
     NSUInteger focus = (self.stationState >> 8) & 3;
+    // The three page ids and action tags mirror ds_extras::View.
+    NSUInteger page = (self.stationState >> 17) & 3;
+    BOOL home = page == 0, wardrobe = page == 2;
+    BOOL available = (self.stationState & (4 | 16)) == 0;
+    BOOL inherit = (self.stationState & (1ULL << 19)) != 0;
+    unsigned int visual = (unsigned int)((self.stationState >> 13) & 3) + 1;
+    unsigned int owned = (unsigned int)((self.stationState >> 15) & 3) + 1;
+    NSString *titleKey = home ? @"tab" : wardrobe ? @"wardrobe" : @"title";
     NSString *status = self.stationState & 4 ? @"reading" : self.stationState & 16 ? @"error"
-        : self.stationState & 8 ? @"applied" : @"ready";
-    [self label:self.text[@"title"] inView:body frame:CGRectMake(8*w, 2*h, 168*w, 22*h) font:13*unit];
-    [self label:self.text[status] inView:body frame:CGRectMake(185*w, 2*h, 257*w, 22*h) font:10*unit];
-    NSArray *effects = self.text[@"effects"], *modules = self.text[@"modules"], *options = self.text[@"switches"];
-    NSArray *modifiers = @[@"+25%", @"−25%", @"+25%"];
-    for (NSInteger item = 0; item < 3; item++) {
-        BOOL enabled = (self.stationState & (32 << item)) != 0;
-        NSString *title = [NSString stringWithFormat:@"%@   %@ %@   %@",
-            modules[item], effects[item], modifiers[item], options[enabled ? 1 : 0]];
-        UIButton *row = [self button:title action:2 + item font:11*unit];
-        row.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeading;
-        row.frame = CGRectMake(8*w, (26+33*item)*h, 438*w, 29*h);
-        row.layer.borderWidth = (NSUInteger)item == focus ? 2 : 1;
-        [body addSubview:row];
+        : self.stationState & 8 ? @"applied" : home ? @"homeHint" : !wardrobe ? @"ready"
+        : owned == 1 ? @"onlySuit" : @"rigHint";
+    if (wardrobe && available && (self.stationState & (1ULL << 22))) status = @"unsaved";
+    [self label:self.text[titleKey] inView:body frame:CGRectMake(8*w, 2*h, 154*w, 22*h) font:13*unit];
+    [self label:self.text[status] inView:body frame:CGRectMake(166*w, 2*h, 278*w, 22*h) font:11*unit];
+    NSArray *options = self.text[@"switches"];
+    if (home) {
+        for (NSUInteger index = 0; index < 2; index++) {
+            NSString *name = self.text[index ? @"wardrobe" : @"title"];
+            NSString *hint = self.text[index ? @"suitsHint" : @"modulesHint"];
+            UIButton *row = [self button:@"" action:13 + index font:13*unit];
+            row.frame = CGRectMake(8*w, (26+49*index)*h, 438*w, 44*h);
+            row.accessibilityLabel = name;
+            row.accessibilityHint = hint;
+            [self label:name inView:row frame:CGRectMake(10*w, 0, 135*w, 44*h) font:14*unit];
+            [self label:hint inView:row frame:CGRectMake(150*w, 0, 252*w, 44*h) font:11*unit];
+            [self label:@"›" inView:row frame:CGRectMake(414*w, 0, 20*w, 44*h) font:20*unit];
+            [self highlight:row selected:available && focus == index];
+            [body addSubview:row];
+        }
+    } else if (available && wardrobe && (self.stationState & 2048)) {
+        NSString *appearance = [NSString stringWithFormat:@"%@  %u / %u",
+                                     self.text[@"appearance"], visual, owned];
+        NSString *defense = [NSString stringWithFormat:@"%@  %u",
+                                 self.text[@"defense"], inherit ? owned : visual];
+        UIButton *prev = [self button:@"‹" action:11 font:20*unit];
+        UIButton *selector = [self button:appearance action:12 font:13*unit];
+        UIButton *next = [self button:@"›" action:12 font:20*unit];
+        prev.frame = CGRectMake(8*w, 26*h, 44*w, 44*h);
+        selector.frame = CGRectMake(55*w, 26*h, 179*w, 44*h);
+        next.frame = CGRectMake(237*w, 26*h, 44*w, 44*h);
+        for (UIButton *control in @[prev,selector,next]) {
+            [self highlight:control selected:focus == 0];
+            [body addSubview:control];
+        }
+        [self label:defense inView:body frame:CGRectMake(294*w, 26*h, 149*w, 44*h) font:12*unit];
+        UIButton *toggle = [self button:@"" action:15 font:12*unit];
+        toggle.frame = CGRectMake(8*w, 75*h, 438*w, 44*h);
+        toggle.accessibilityLabel = self.text[@"inherit"];
+        toggle.accessibilityValue = options[inherit ? 1 : 0];
+        [self label:self.text[@"inherit"] inView:toggle frame:CGRectMake(10*w, 0, 150*w, 44*h) font:13*unit];
+        [self label:self.text[inherit ? @"usingBest" : @"usingWorn"] inView:toggle
+              frame:CGRectMake(166*w, 0, 200*w, 44*h) font:11*unit];
+        [self label:options[inherit ? 1 : 0] inView:toggle frame:CGRectMake(376*w, 0, 57*w, 44*h) font:13*unit];
+        [self highlight:toggle selected:focus == 1];
+        [body addSubview:toggle];
+    } else if (available && page == 1) {
+        NSArray *effects = self.text[@"effects"], *modules = self.text[@"modules"];
+        NSArray *modifiers = @[@"+25%", @"−25%", @"+25%"];
+        for (NSInteger item = 0; item < 3; item++) {
+            BOOL enabled = (self.stationState & (32 << item)) != 0;
+            NSString *title = [NSString stringWithFormat:@"%@   %@ %@   %@",
+                modules[item], effects[item], modifiers[item], options[enabled ? 1 : 0]];
+            UIButton *row = [self button:title action:2 + item font:11*unit];
+            row.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeading;
+            row.frame = CGRectMake(8*w, (26+33*item)*h, 438*w, 29*h);
+            [self highlight:row selected:(NSUInteger)item == focus];
+            [body addSubview:row];
+        }
     }
     UIButton *back = [self button:self.text[@"back"] action:1 font:12*unit];
     back.frame = CGRectMake(15*w, 278*h, 127*w, 34*h);
     [self.panel addSubview:back];
-    UIButton *apply = [self button:self.text[@"apply"] action:5 font:12*unit];
+    unsigned int profile = (unsigned int)((self.stationState >> 20) & 3);
+    if (wardrobe && profile != 0) {
+        NSString *archive = [NSString stringWithFormat:@"%@  %u", self.text[@"profile"], profile];
+        [self label:archive inView:self.panel frame:CGRectMake(170*w, 278*h, 130*w, 34*h) font:12*unit];
+    }
+    UIButton *apply = [self button:self.text[home ? @"open" : @"apply"] action:home ? 8 : 5 font:12*unit];
     apply.frame = CGRectMake(314*w, 278*h, 139*w, 34*h);
-    if (focus == 3) apply.layer.borderWidth = 2;
+    [self highlight:apply selected:available && !home && focus == (wardrobe ? 2 : 3)];
     [self.panel addSubview:apply];
 }
 @end
@@ -254,6 +319,7 @@ void touchhle_ios_iap_view(SDL_Window *window, uint64_t state, const char *text,
 @property(nonatomic, copy) NSString *bodyText;
 @property(nonatomic, copy) NSString *secondaryText;
 @property(nonatomic) BOOL chapter;
+@property(nonatomic) NSUInteger nativeRows;
 - (void)placeInViewport:(CGRect)viewport scale:(CGFloat)scale;
 @end
 
@@ -357,7 +423,7 @@ static UIColor *cardColor(NSString *hex, CGFloat alpha) {
         : [(objective ? style[@"maxFontSize"] : style[@"fontSize"]) doubleValue] * scale;
     CGFloat bodyHeight = [self.body fitText:self.bodyText color:cardColor(style[@"color"], 1)
         width:textWidth height:(bilingual ? available * 0.57 : available)
-        lines:(self.chapter ? 1 : objective ? 2 : 3) from:0.5 to:maxBodyFont lineHeight:lineSpacing];
+        lines:(self.nativeRows ?: (self.chapter ? 1 : objective ? 2 : 3)) from:0.5 to:maxBodyFont lineHeight:lineSpacing];
     CGFloat secondaryHeight = [self.secondary fitText:self.secondaryText
         color:cardColor(style[@"secondaryColor"] ?: style[@"color"], 1) width:textWidth
         height:MAX(1, available - bodyHeight) lines:1 from:0.5
@@ -446,7 +512,7 @@ static void setCardText(TouchHLETextCard *card, const char *value, BOOL hasHeadi
 bool touchhle_ios_text_present(SDL_Window *window, const char *subtitle,
                               const char *chapter, const char *objective, const char *styleJSON,
                               const uint32_t rect[4], uint32_t width, uint32_t height,
-                              uint64_t revision) {
+                              uint64_t revision, uint32_t nativeRows, float opacity) {
     if (![NSThread isMainThread]) return false;
     UIWindow *host = touchhle_ios_window(window);
     UIView *drawable = host.rootViewController.view;
@@ -462,6 +528,8 @@ bool touchhle_ios_text_present(SDL_Window *window, const char *subtitle,
     CGRect viewport = CGRectMake((CGFloat)rect[0]/width, (CGFloat)(height-rect[1]-rect[3])/height,
                                  (CGFloat)rect[2]/width, (CGFloat)rect[3]/height);
     BOOL needsAttach = !view || view.superview != drawable;
+    // An alpha-only update must not recreate or lay out any text.
+    if (!needsAttach && view.subtitle.alpha != opacity) view.subtitle.alpha = opacity;
     if (!needsAttach && !view.hidden && view.revision == revision
         && CGRectEqualToRect(view.normalizedViewport, viewport)) return true;
     @autoreleasepool {
@@ -481,6 +549,8 @@ bool touchhle_ios_text_present(SDL_Window *window, const char *subtitle,
             ]];
         }
         view.hidden = NO;
+        view.subtitle.nativeRows = nativeRows;
+        view.subtitle.alpha = opacity;
         view.normalizedViewport = viewport;
         if (view.revision != revision) {
             setCardText(view.subtitle, subtitle, NO);

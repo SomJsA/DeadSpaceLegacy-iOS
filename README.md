@@ -15,6 +15,23 @@ I use AI to help develop this project and upscale some textures in the optional 
 
 **[English installation guide](INSTALL.md) · [中文安装教程](INSTALL.zh-CN.md)**
 
+iOS 15 直装时跳过开发者模式步骤。 / On iOS 15, skip the Developer Mode step.
+
+## 额外内容 / Extras
+
+[R8.9.0Q · iOS / iPadOS 0.92.8 (116)](https://github.com/SomJsA/DeadSpaceLegacy-iOS/releases/tag/0.92.8R8.9.0Q-b116)
+
+在局内交易站打开 **额外内容**。进入 **内购模块** 可分别开关伤害、护甲和信用点模块。进入 **护甲换装** 可穿回已经购买的防护服。默认继承最高已购防护，关闭继承则按穿着的等级减伤。选择「应用」生效，应用前返回可取消。两个页面均可离线使用，无需付费。
+
+Open **Extras** at an in-game store. Under **IAP modules**, toggle Damage, Armor and Credits independently. **Suit wardrobe** lets you wear any suit you already own. Keep your best protection by default, or turn off **Keep best armor stats** to use the protection of the suit you wear. Select **Apply** to save or go back to cancel. Both options work offline and are free.
+
+换装后请等动画结束再离店。外观和护甲继承设置按档案保存在本机。换设备或导入存档后，可在「额外内容 → 护甲换装」重新选择。  
+Wait for the fitting animation to finish before leaving. Suit and armor preferences are saved locally for each profile. After moving or importing a save, you can reselect them in **Extras → Suit wardrobe**.
+
+本版已内置部分 MOD 扩展能力，敬请期待。  
+This release lays the groundwork for future mod support. Stay tuned!
+
+
 1. 升级前请备份存档。从[发布页](https://github.com/SomJsA/DeadSpaceLegacy-iOS/releases/latest)下载文件名带有 `DATA` 的未签名 `.ipa`。
 2. 签名后侧载到 iPhone 或 iPad。游戏使用静态 ARM64 转译（AOT），无需开启 JIT。
 3. 如果使用 LiveContainer，请先按容器提示配置免 JIT 签名。R8 已在 iPhone SE（第 3 代）和 LiveContainer 3.8.15 上验证能进入游戏并听到声音。

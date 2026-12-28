@@ -7,6 +7,7 @@
 use crate::abi::{CallFromHost, GuestFunction};
 use crate::mem::{ConstVoidPtr, MutPtr};
 use crate::Environment;
+use crate::ds_extras::{bits, flags, Request, Status, View};
 use sdl2::controller::Button;
 use std::ffi::{c_char, CString};
 use std::sync::{LazyLock, Mutex, OnceLock};
@@ -23,13 +24,8 @@ const MODULES: [(u32, &str); 3] = [(0x8ebd80, "attack"), (0x8ebd9c, "defense"), 
 struct Station {
     owner: u32,
     token: u32,
-    open: bool,
-    loading: bool,
-    applied: bool,
-    failed: bool,
-    focus: u8,
-    modules: u8,
-    queued: Option<u8>,
+    view: View,
+    queued: Option<Request>,
     tab_focused: bool,
     stick_active: bool,
 }
@@ -46,46 +42,27 @@ impl Station {
 
     fn snapshot(&self) -> i64 {
         if self.owner == 0 { return 0; }
-        let flags = 1 | (u32::from(self.open) << 1) | (u32::from(self.loading) << 2)
-            | (u32::from(self.applied) << 3) | (u32::from(self.failed) << 4)
-            | (u32::from(self.modules) << 5) | (u32::from(self.focus) << 8)
-            | (u32::from(self.tab_focused) << 10);
-        ((u64::from(self.token) << 32) | u64::from(flags)) as i64
+        ((u64::from(self.token) << 32) | u64::from(self.view.pack(self.tab_focused))) as i64
     }
 
     fn action(&mut self, token: u32, action: i32) {
         if self.owner == 0 || token != self.token { return; }
-        if action == 0 && !self.open {
-            self.open = true;
-            self.loading = true;
-            self.applied = false;
-            self.failed = false;
-            self.focus = 0;
+        if action == 0 && !self.view.open {
+            self.view = View::opening();
+            self.queued = Some(Request::Read);
+            self.token = self.token.wrapping_add(1);
             echo!("[DSIosIap] opened store={:#x}", self.owner);
-        } else if action == 1 {
-            self.open = false;
+        } else if action == 1 && self.view.open {
+            self.view.back();
             self.queued = None;
             self.token = self.token.wrapping_add(1);
-        } else if self.open && !self.loading && !self.failed && self.queued.is_none() {
-            match action {
-                2..=4 => { self.focus = (action - 2) as u8; self.activate(); }
-                5 => { self.focus = 3; self.activate(); }
-                6 => self.focus = self.focus.saturating_sub(1),
-                7 => self.focus = (self.focus + 1).min(3),
-                8 => self.activate(),
-                9 | 10 if self.focus < 3 => {
-                    self.modules &= !(1 << self.focus);
-                    self.modules |= u8::from(action == 10) << self.focus;
-                    self.applied = false;
-                }
-                _ => {}
-            }
+        } else if self.view.open && self.queued.is_none() {
+            let page = self.view.page;
+            self.queued = self.view.input(action);
+            // Retire outstanding touches on a page transition, including finger-up
+            // events delivered to the previous UIKit or Android layout.
+            if self.view.page != page { self.token = self.token.wrapping_add(1); }
         }
-    }
-
-    fn activate(&mut self) {
-        if self.focus == 3 { self.queued = Some(self.modules); }
-        else { self.modules ^= 1 << self.focus; self.applied = false; }
     }
 }
 
@@ -116,7 +93,7 @@ pub(crate) fn draw(
     let text = TEXT.get_or_init(|| {
         let key = match crate::ios_text::play_bank().unwrap_or("ENG_US") {
             "CHS_CN" => "zh", "FRE_FR" => "fr", "GER_DE" => "de",
-            "ITA_IT" => "it", "KOR_KR" => "ko", "SPA_ES" => "es",
+            "ITA_IT" => "it", "KOR_KR" => "ko", "SPA_ES" => "es", "JPN_JP" => "ja",
             _ => "en",
         };
         let bank: serde_json::Value = serde_json::from_str(include_str!("ds_offline_iap_text.json"))
@@ -133,7 +110,7 @@ pub(crate) fn in_store() -> bool { STATE.lock().unwrap().owner != 0 }
 pub(crate) fn pad(button: Button, down: bool) -> bool {
     let mut state = STATE.lock().unwrap();
     if state.owner == 0 { return false; }
-    let command = if state.open {
+    let command = if state.view.open {
         match button {
             Button::A => 8, Button::B | Button::Back => 1,
             Button::DPadUp => 6, Button::DPadDown => 7,
@@ -166,7 +143,7 @@ pub(crate) fn stick(x: f32, y: f32) {
     if extent < 0.30 { state.stick_active = false; }
     if extent < 0.56 || state.stick_active { return; }
     state.stick_active = true;
-    if !state.open {
+    if !state.view.open {
         if x.abs() > y.abs() { state.tab_focused = x > 0.; }
         return;
     }
@@ -249,25 +226,68 @@ fn settings(env: &mut Environment, player: u32, requested: Option<u8>) -> Option
 }
 
 pub(crate) fn present(env: &mut Environment, frame: u64) {
+    crate::ds_wardrobe::flush();
     if !*VERIFIED.get_or_init(|| verified(env)) { return; }
     if frame % 4 != 0 && !in_store() { return; }
     let Some((owner, player)) = active_station(env) else {
         STATE.lock().unwrap().observe(0);
         return;
     };
-    let (token, command) = {
+    crate::ds_wardrobe::ready(env, owner, player);
+    let (token, request, mut view) = {
         let mut state = STATE.lock().unwrap();
         state.observe(owner);
-        if !state.open || (!state.loading && state.queued.is_none()) { return; }
-        let command = state.queued.take();
-        state.loading = true;
-        (state.token, command)
+        let Some(request) = state.queued.take() else { return; };
+        let view = state.view;
+        state.view.status = Status::Loading;
+        (state.token, request, view)
     };
-    let actual = settings(env, player, command);
+    // Settings and fitting can re-enter the host. Never hold the UI lock here.
+    view.run(env, owner, player, request, |env, player, values| {
+        settings(env, player, values.map(bits)).map(flags)
+    });
     let mut state = STATE.lock().unwrap();
     if state.owner != owner || state.token != token { return; }
-    state.loading = false;
-    if let Some(actual) = actual { state.modules = actual; }
-    state.applied = command.is_some() && command == actual;
-    state.failed = actual.is_none() || (command.is_some() && command != actual);
+    if view.open {
+        state.view = view;
+    } else {
+        state.observe(0);
+    }
+}
+
+#[cfg(test)]
+mod appearance_tests {
+    use super::*;
+    use crate::ds_extras::Page;
+    use crate::ds_wardrobe::Choice;
+
+    #[test]
+    fn old_touches_cannot_cross_pages_or_queue_module_writes() {
+        let mut station = Station { owner: 1, view: View::opening(), ..Station::default() };
+        station.view.status = Status::Ready;
+        station.view.rig = Some(Choice::example(3));
+        station.action(0, 14);
+        assert_eq!(station.view.page, Page::Wardrobe);
+        assert_eq!(station.token, 1);
+        station.action(0, 11);
+        assert!(!station.view.rig.unwrap().changed());
+        for tag in [11, 11, 15] { station.action(1, tag); }
+        let packed = station.snapshot() as u32;
+        assert_eq!((packed >> 5) & 7, 0);
+        assert_eq!((packed >> 10) & 3, 2);
+        assert_eq!((packed >> 13) & 3, 1);
+        assert_eq!((packed >> 15) & 3, 3);
+        assert_eq!((packed >> 17) & 3, 2);
+        assert_eq!((packed >> 19) & 1, 0);
+        station.action(1, 5);
+        assert_eq!(station.queued, Some(Request::Wardrobe(station.view.rig.unwrap())));
+        station.action(1, 1);
+        assert_eq!(station.queued, None);
+        assert_eq!(station.view.page, Page::Home);
+        assert_eq!(station.view.rig, Some(Choice::example(3)));
+        station.action(1, 1); // stale
+        assert!(station.view.open);
+        station.action(2, 1);
+        assert!(!station.view.open);
+    }
 }

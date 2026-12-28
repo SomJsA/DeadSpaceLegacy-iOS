@@ -10,11 +10,79 @@ import stat
 import struct
 import zipfile
 
-VERSION='0.92.7'
-BUILD='115'
+VERSION='0.92.8'
+BUILD='116'
 BUNDLE_ID='dev.somjs.deadspacelegacy.nojithost'
 DEVICE_FAMILIES = {'ipad': (2,), 'universal': (1, 2)}
 SETTINGS_PLIST = 'Settings.bundle/Root.plist'
+
+
+# The outer host, not the nested game IPA, is the app installed by iOS.
+# Ship both a compiled catalog and explicit PNGs for sideload managers.
+ICON_SPECS = (
+    ('iphone', '60', 2, 120, 'AppIcon60x60@2x.png'),
+    ('iphone', '60', 3, 180, 'AppIcon60x60@3x.png'),
+    ('ipad', '76', 1, 76, 'AppIcon76x76~ipad.png'),
+    ('ipad', '76', 2, 152, 'AppIcon76x76@2x~ipad.png'),
+    ('ipad', '83.5', 2, 167, 'AppIcon83.5x83.5@2x~ipad.png'),
+)
+ICON_FILES = tuple(item[-1] for item in ICON_SPECS) + ('Assets.car',)
+
+
+def icon_metadata():
+    def primary(names):
+        return {'CFBundlePrimaryIcon': {'CFBundleIconName': 'AppIcon', 'CFBundleIconFiles': names}}
+    return {'CFBundleIcons': primary(['AppIcon60x60']),
+            'CFBundleIcons~ipad': primary(['AppIcon60x60', 'AppIcon76x76']),
+            'CFBundleIconFiles': ['AppIcon60x60', 'AppIcon76x76', 'AppIcon83.5x83.5']}
+
+
+def validate_icons(info, read):
+    if any(info.get(key) != value for key, value in icon_metadata().items()):
+        raise ValueError('Missing or inconsistent application icon metadata')
+    for _, _, _, pixels, name in ICON_SPECS:
+        header = read(name)
+        if (header[:8] != b'\x89PNG\r\n\x1a\n' or header[12:16] != b'IHDR'
+                or header[16:24] != struct.pack('>II', pixels, pixels)
+                or header[24:26] != bytes([8, 2])):
+            raise ValueError('Invalid RGB app icon: ' + name)
+    if len(read('Assets.car')) < 1024:
+        raise ValueError('Empty app icon catalog')
+
+
+def compile_icons(root, app, simulator):
+    import subprocess
+    import tempfile
+    with tempfile.TemporaryDirectory(dir=app.parent) as tmp:
+        contents = Path(tmp) / 'Icons.xcassets' / 'AppIcon.appiconset'
+        contents.mkdir(parents=True)
+        images = []
+        for idiom, size, scale, px, name in ICON_SPECS + (
+                ('ios-marketing', '1024', 1, 1024, 'Marketing.png'),):
+            # Resample the project's own RGB launcher asset at build time.
+            png = contents / name
+            subprocess.run(['/usr/bin/sips', '-z', str(px), str(px), str(root/'res/icon.png'),
+                            '--out', str(png)], stdout=subprocess.DEVNULL, check=True)
+            if idiom != 'ios-marketing':
+                shutil.copyfile(png, app / name)
+            images.append({'filename': name, 'idiom': idiom, 'scale': f'{scale}x',
+                           'size': f'{size}x{size}'})
+        (contents/'Contents.json').write_text(json.dumps({
+            'images': images, 'info': {'author': 'xcode', 'version': 1}}), encoding='utf-8')
+        output = Path(tmp)/'output'
+        output.mkdir()
+        sdk = 'iphonesimulator' if simulator else 'iphoneos'
+        subprocess.run(['xcrun', '--sdk', sdk, 'actool', str(contents.parent), '--compile',
+                        str(output), '--platform', sdk, '--minimum-deployment-target', '15.0',
+                        '--app-icon', 'AppIcon', '--target-device', 'iphone',
+                        '--target-device', 'ipad', '--output-partial-info-plist',
+                        str(Path(tmp)/'icons.plist')], check=True)
+        generated = plistlib.loads((Path(tmp)/'icons.plist').read_bytes())
+        for key in ('CFBundleIcons', 'CFBundleIcons~ipad'):
+            if generated.get(key) != icon_metadata()[key]:
+                raise ValueError(f'Compiled icon declarations differ for {key}')
+        shutil.copyfile(output/'Assets.car', app/'Assets.car')
+        validate_icons(icon_metadata(), lambda name: (app/name).read_bytes())
 
 
 def output_directory(root, device_family):
@@ -88,6 +156,7 @@ def bundle_metadata(simulator=False, device_family='ipad'):
         'UIInterfaceOrientationLandscapeRight',
     ]
     info = {
+        **icon_metadata(),
         'CFBundleDevelopmentRegion': 'en',
         'CFBundleExecutable': 'DSNoJITHost',
         'CFBundleIdentifier': BUNDLE_ID,
@@ -153,6 +222,7 @@ def package(root, binary, simulator=False, *, device_family='ipad', performance=
     shutil.copy2(binary, executable)
     executable.chmod(0o755)
     macho = inspect_macho(executable, simulator)
+    compile_icons(root, app, simulator)
     (app/'Info.plist').write_bytes(plistlib.dumps(info,sort_keys=True))
     settings = app / SETTINGS_PLIST
     settings.parent.mkdir()
@@ -169,7 +239,7 @@ def package(root, binary, simulator=False, *, device_family='ipad', performance=
     if ipa_name:
         ipa = out / ipa_name
         payload_prefix = 'Payload/DSNoJITHost.app/'
-        files = (executable.name, 'Info.plist', 'host-resources.zip', SETTINGS_PLIST)
+        files = (executable.name, 'Info.plist', 'host-resources.zip', SETTINGS_PLIST, *ICON_FILES)
         with zipfile.ZipFile(ipa,'x') as archive:
             for name in sorted(files):
                 add_file(archive, app / name, payload_prefix + name, name == executable.name)
@@ -182,6 +252,7 @@ def package(root, binary, simulator=False, *, device_family='ipad', performance=
               'package_target':device_family,'performance_capture':performance,
               'performance_internal_scale':performance_scale if performance else None,
               'host_settings':SETTINGS_PLIST,
+              'icons':{name: hashlib.sha256((app/name).read_bytes()).hexdigest() for name in ICON_FILES},
               'minimum_os_version':'15.0','developer_signed':False,'requires_local_signing':not simulator,
               'provisioning_profile':False,'entitlements':{},'jit':False,'wx_segments':False,
               'embedded_native_frameworks':[],'embedded_native_dylibs':[],

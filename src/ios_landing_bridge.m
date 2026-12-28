@@ -57,6 +57,10 @@ static NSString *const launcherLanguageKey = @"DSHostLauncherLanguage";
 static NSString *const frameDumpKey = @"DSHostFrameDump";
 static bool frameDumpAvailable;
 void touchhle_ios_allow_frame_dump_control(void) { frameDumpAvailable = true; }
+static NSString *const subtitleStyleKey = @"DSHostSubtitleStyle";
+static NSString *const renderEdgeKey = @"DSHostRenderEdge";
+static NSString *const padGyroKey = @"DSHostPadGyro";
+static NSString *const audioBlocksKey = @"DSHostAudioBlocks";
 static NSString *const padRumbleKey = @"DSHostPadRumble";
 static NSString *const showFPSKey = @"DSHostShowFPS";
 static NSString *const orientationModeKey = @"DSHostOrientationMode";
@@ -111,6 +115,22 @@ uint32_t touchhle_ios_resolution_mode(void) {
 
 uint32_t touchhle_ios_render_scale(void) {
     return numberPreference(renderScaleKey, @[@1, @2, @3, @4], 2).unsignedIntValue;
+}
+
+uint32_t touchhle_ios_render_edge(void) {
+    return numberPreference(renderEdgeKey, @[@0,@480,@540,@720,@900,@1080,@1440], 0).unsignedIntValue;
+}
+
+uint32_t touchhle_ios_audio_blocks(void) {
+    return numberPreference(audioBlocksKey, @[@6,@4,@3], 6).unsignedIntValue;
+}
+
+bool touchhle_ios_pad_gyro(void) {
+    return numberPreference(padGyroKey, @[@0,@1], 0).boolValue;
+}
+
+bool touchhle_ios_classic_hd(void) {
+    return numberPreference(subtitleStyleKey, @[@0,@1], 0).boolValue;
 }
 
 uint32_t touchhle_ios_supersample(void) {
@@ -221,6 +241,10 @@ int32_t touchhle_ios_fps_limit_preference(void) {
 @property(nonatomic, retain) UIButton *renderScale;
 @property(nonatomic, retain) UIButton *marker;
 @property(nonatomic, retain) UIButton *supersampling;
+@property(nonatomic, retain) UIButton *subtitleStyle;
+@property(nonatomic, retain) UIButton *renderEdge;
+@property(nonatomic, retain) UIButton *padGyro;
+@property(nonatomic, retain) UIButton *audioBlocks;
 @property(nonatomic, retain) UIButton *msaa;
 @property(nonatomic, retain) UIButton *anisotropy;
 @property(nonatomic, retain) UIStackView *page;
@@ -367,6 +391,18 @@ static void refreshGraphicsMenus(TouchHLEHostOverlay *overlay) {
     setGraphicsMenu(overlay.supersampling, localized(@"Supersampling", @"超采样"), supersampleKey,
         @[localized(@"1× (default)", @"1×（默认）"), localized(@"1.25× (recommended)", @"1.25×（推荐）"),
           @"1.5×", @"1.75×", @"2×"], @[@100, @125, @150, @175, @200], 100);
+    setGraphicsMenu(overlay.renderEdge, localized(@"Render short edge", @"渲染短边"), renderEdgeKey,
+        @[localized(@"Use supersampling", @"沿用超采样"), @"480 px", @"540 px", @"720 px", @"900 px", @"1080 px", @"1440 px"],
+        @[@0,@480,@540,@720,@900,@1080,@1440], 0);
+    overlay.supersampling.enabled = touchhle_ios_render_edge() == 0;
+    setGraphicsMenu(overlay.subtitleStyle, localized(@"HD subtitle style", @"高清字幕样式"), subtitleStyleKey,
+        @[localized(@"Current HD", @"当前高清"), localized(@"Classic HD", @"仿原版")], @[@0,@1], 0);
+    overlay.subtitleStyle.enabled = overlay.hdText.on;
+    setGraphicsMenu(overlay.padGyro, localized(@"Controller gyro aiming", @"手柄陀螺仪瞄准"), padGyroKey,
+        @[localized(@"Off", @"关"), localized(@"On", @"开")], @[@0,@1], 0);
+    setGraphicsMenu(overlay.audioBlocks, localized(@"Audio buffer", @"音频缓冲"), audioBlocksKey,
+        @[localized(@"Standard (6)", @"标准（6 块）"), localized(@"Short (4)", @"较短（4 块）"),
+          localized(@"Shortest (3)", @"最短（3 块）")], @[@6,@4,@3], 6);
     (void)touchhle_ios_msaa_samples();
     setGraphicsMenu(overlay.msaa, localized(@"Antialiasing (MSAA)", @"抗锯齿（MSAA）"), msaaKey,
         @[localized(@"Off", @"关闭"), @"2×", @"4×"], @[@1, @2, @4], 1);
@@ -498,6 +534,10 @@ static void showGraphicsGuide(TouchHLEHostOverlay *overlay, BOOL automatic) {
     [_renderScale release];
     [_marker release];
     [_supersampling release];
+    [_subtitleStyle release];
+    [_renderEdge release];
+    [_padGyro release];
+    [_audioBlocks release];
     [_msaa release];
     [_anisotropy release];
     [_page release];
@@ -549,6 +589,7 @@ static void showGraphicsGuide(TouchHLEHostOverlay *overlay, BOOL automatic) {
 }
 
 - (void)setHDTextEnabled:(UISwitch *)control {
+    self.subtitleStyle.enabled = control.on;
     [[NSUserDefaults standardUserDefaults] setInteger:control.on ? 7 : 0 forKey:textLayersKey];
     launcherSettingsDirty = YES;
 }
@@ -1025,7 +1066,14 @@ bool touchhle_ios_landing_set(SDL_Window *sdlWindow, const char *text, const cha
                 }
                 complete(choices);
             }]]];
+        overlay.subtitleStyle = launcherButton(@"", @"launcher-subtitle-style", NO);
+        overlay.renderEdge = launcherButton(@"", @"launcher-short-edge", NO);
+        overlay.audioBlocks = launcherButton(@"", @"launcher-audio-queue", NO);
+        overlay.padGyro = launcherButton(@"", @"launcher-pad-gyro", NO);
         UIStackView *quality = launcherSection(localized(@"HD Text", @"高清文字"), @[textToggle,
+            overlay.subtitleStyle,
+            launcherLabel(localized(@"Classic follows the original subtitle lines, timing and in-game switch.",
+                                    @"仿原版沿用游戏的字幕断行、时间和字幕开关。"), 13, launcherText, UIFontWeightRegular),
             launcherLabel(localized(@"Game and HD Language", @"游戏与高清语言"), 13, launcherText, UIFontWeightMedium), overlay.hdLanguage]);
         overlay.lighting = [[[UISwitch alloc] init] autorelease];
         overlay.lighting.accessibilityIdentifier = @"launcher-advanced-lighting";
@@ -1046,9 +1094,12 @@ bool touchhle_ios_landing_set(SDL_Window *sdlWindow, const char *text, const cha
         overlay.anisotropy = launcherButton(@"", @"launcher-anisotropy", NO);
         refreshGraphicsMenus(overlay);
         UIStackView *display = launcherSection(localized(@"Display and Lighting", @"显示与光影"), @[
-            guide, overlay.resolutionMode, overlay.renderScale, overlay.marker, overlay.supersampling, overlay.msaa, overlay.anisotropy,
+            guide, overlay.resolutionMode, overlay.renderScale, overlay.marker, overlay.renderEdge, overlay.supersampling, overlay.msaa, overlay.anisotropy,
             launcherSwitchRow(localized(@"Advanced Lighting", @"高级光影"), overlay.lighting),
-            launcherSwitchRow(localized(@"Show Actual FPS", @"显示实际 FPS"), overlay.showFPS), overlay.displayStatus]);
+            launcherSwitchRow(localized(@"Show Actual FPS", @"显示实际 FPS"), overlay.showFPS), overlay.displayStatus,
+            overlay.audioBlocks,
+            launcherLabel(localized(@"A shorter audio buffer can reduce delay but may cause crackling or gaps.",
+                                    @"短缓冲可减少延迟，但可能产生杂音或断音。"), 13, launcherText, UIFontWeightRegular)]);
         UIStackView *data = launcherSection(localized(@"Saves and Files", @"存档与文件"), @[label]);
         NSString *credits = localized(
             @"SomJs — development, gamepad and Snapdragon Android testing\nlxyun_2 (腹黑小喵) and MisakaCharlotte (是的呀啊) — proofreading and testing\n特洛克·洛克莱斯 — verification and testing\n天雷本雷 — keyboard/mouse and Dimensity Android testing\n豆沙包里有磁 — keyboard/mouse testing with full dumps\n\nTieba Chinese Localization Team\nUpstream projects: touchHLE and HyperHLE\nThanks to the donors of the Mac and iPhone SE used for iOS development.",
@@ -1058,6 +1109,9 @@ bool touchhle_ios_landing_set(SDL_Window *sdlWindow, const char *text, const cha
         overlay.padRumble.on = touchhle_ios_pad_rumble();
         [overlay.padRumble addTarget:overlay action:@selector(padRumbleChanged:) forControlEvents:UIControlEventValueChanged];
         UIStackView *gamepad = launcherSection(localized(@"Controller", @"手柄"), @[
+            overlay.padGyro,
+            launcherLabel(localized(@"Fine aiming with a supported controller. Only active while aiming.",
+                                    @"仅在瞄准时用支持陀螺仪的手柄微调。"), 13, launcherText, UIFontWeightRegular),
             launcherSwitchRow(localized(@"Controller vibration", @"手柄振动"), overlay.padRumble),
             launcherLabel(localized(@"Short pulses when firing or taking damage. Requires a compatible controller.",
                                     @"开火或受伤时短暂振动。仅对支持振动的手柄生效。"), 13, launcherText, UIFontWeightRegular)]);

@@ -44,6 +44,10 @@ mod ds_ios_menu;
 mod ds_loading_mask;
 #[cfg(target_os = "ios")]
 mod ds_native_dialogue;
+#[cfg(target_os = "ios")]
+mod ds_wardrobe;
+#[cfg(target_os = "ios")]
+mod ds_extras;
 #[cfg(any(test, target_os = "ios"))]
 mod ds_portrait_orientation;
 #[cfg(any(test, target_os = "ios"))]
@@ -53,6 +57,7 @@ mod ios_display_policy;
 mod ds_savestate;
 mod ds_texid;
 mod ds_texture_mips;
+mod ds_rig_textures;
 mod ds_control_inbox;
 mod ds_texture_upload_sync;
 #[cfg(any(target_os = "android", target_os = "ios"))]

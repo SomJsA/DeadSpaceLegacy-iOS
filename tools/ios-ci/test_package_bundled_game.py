@@ -9,7 +9,8 @@ from unittest.mock import patch
 from zipfile import ZipFile, ZipInfo
 
 import package_bundled_game as bundles
-from package_host import SETTINGS_PLIST, bundle_metadata
+from package_host import SETTINGS_PLIST, bundle_metadata, ICON_SPECS, ICON_FILES, validate_icons
+import struct
 
 
 def record(content):
@@ -50,6 +51,10 @@ class BundledGameTest(unittest.TestCase):
             archive.writestr(bundles.APP + "Info.plist", plistlib.dumps(info))
             archive.writestr(bundles.APP + SETTINGS_PLIST, b"fake settings")
             archive.writestr(bundles.APP + "host-resources.zip", b"fake resources")
+            archive.writestr(bundles.APP + "Assets.car", bytes(4096))
+            for *_, px, icon in ICON_SPECS:
+                archive.writestr(bundles.APP + icon, b'\x89PNG\r\n\x1a\n\0\0\0\rIHDR'
+                                 + struct.pack('>II',px,px) + b'\x08\x02')
         metadata = root / "device-manifest.json"
         metadata.write_text(json.dumps({
             "bundled_game_schema": 1, "device_family": [1, 2], "game_ipa_bundled": False,
@@ -73,6 +78,11 @@ class BundledGameTest(unittest.TestCase):
                 with ZipFile(output / report["artifacts"][edition]["name"]) as app:
                     info = plistlib.loads(app.read(bundles.APP + "Info.plist"))
                     self.assertIs(info["CADisableMinimumFrameDurationOnPhone"], True)
+                    validate_icons(info, lambda name: app.read(bundles.APP + name))
+                    with self.assertRaises(ValueError):
+                        validate_icons(info, lambda name: b'wrong-size')
+                    with self.assertRaises(ValueError):
+                        validate_icons({}, lambda name: b'')
                     self.assertEqual(app.read(bundles.BUNDLED + "DeadSpace.ipa"), game)
                     self.assertEqual(app.getinfo(executable).external_attr >> 16, 0o100755)
                     self.assertEqual({

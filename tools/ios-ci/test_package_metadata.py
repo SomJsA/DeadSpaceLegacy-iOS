@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from package_host import BUILD, SETTINGS_PLIST, VERSION, bundle_metadata, output_directory, package
+from package_host import ICON_FILES, BUILD, SETTINGS_PLIST, VERSION, bundle_metadata, output_directory, package
 from simulator_smoke import IPHONE_SE3_SIMULATOR, select_simulator_device
 
 IOS_CI = Path(__file__).resolve().parent
@@ -117,7 +117,7 @@ class HostSettingsTest(unittest.TestCase):
                 binary = root / 'test-host'
                 binary.write_bytes(b'test fixture')
                 (root / 'touchHLE_default_options.txt').write_bytes(b'')
-                with patch('package_host.inspect_macho', return_value={'architectures': ['arm64']}):
+                with patch('package_host.inspect_macho', return_value={'architectures': ['arm64']}), patch('package_host.compile_icons', fixture_icons):
                     app = package(root, binary, simulator=True, device_family=family)
                 self.assertEqual((app / SETTINGS_PLIST).read_bytes(), settings.read_bytes())
                 out = output_directory(root, family)
@@ -135,13 +135,18 @@ class HostSettingsTest(unittest.TestCase):
             binary = root / 'test-host'
             binary.write_bytes(b'test fixture')
             (root / 'touchHLE_default_options.txt').write_bytes(b'')
-            with patch('package_host.inspect_macho', return_value={'architectures': ['arm64']}):
+            with patch('package_host.inspect_macho', return_value={'architectures': ['arm64']}), patch('package_host.compile_icons', fixture_icons):
                 app = package(root, binary, device_family='universal', performance=True,
                               performance_scale=3, strict_aot={})
             metadata = plistlib.loads((app / 'Info.plist').read_bytes())
             self.assertTrue(metadata['DSHostTrialHUD'])
             self.assertEqual(metadata['CFBundleDisplayName'], 'DeadSpaceMobile-Restored')
             self.assertIs(metadata['CADisableMinimumFrameDurationOnPhone'], True)
+
+
+def fixture_icons(root, app, simulator):
+    for name in ICON_FILES:
+        (app / name).write_bytes(b'fixture')
 
 
 class WorkflowDispatchTest(unittest.TestCase):

@@ -187,6 +187,8 @@ impl Window {
         let right = (axis(Axis::RightX), axis(Axis::RightY));
         let lt = controller.axis(Axis::TriggerLeft);
         let rt = controller.axis(Axis::TriggerRight);
+        // Menu input remains raw, fine adjustment is gameplay-only.
+        let look_input = super::ds_gyro::sample(controller, right).unwrap_or(right);
         let button_down = BUTTONS.iter().any(|(source, _)| controller.button(*source));
         if crate::ds_ios_iap::in_store() {
             crate::ds_ios_iap::stick(left.0, left.1);
@@ -233,7 +235,7 @@ impl Window {
             self.ios_pad_confirm_point = Some(point);
         }
         let motions = if gameplay && self.ios_physical_touches.is_empty() {
-            self.ios_controller.look.advance(right, elapsed)
+            self.ios_controller.look.advance(look_input, elapsed)
         } else {
             self.ios_controller.look.cancel().into_iter().collect()
         };

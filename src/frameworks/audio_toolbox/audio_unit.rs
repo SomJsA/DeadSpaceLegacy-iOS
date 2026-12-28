@@ -973,7 +973,7 @@ fn render_audio_unit_buses(env: &mut Environment, audio_unit: AudioUnit) {
                 context.GetSourcei(al_source, AL_BUFFERS_PROCESSED, &mut processed);
             }
         }
-        if queued.saturating_sub(processed) > AUDIO_RENDER_TARGET_DEPTH {
+        if queued.saturating_sub(processed) > target_depth() {
             // Источник ещё не успел проиграть то, что уже в очереди.
             // Сливаем отыгранные буферы и пропускаем рендер на этот тик.
             let mut drained: Vec<ALuint> = Vec::new();
@@ -1037,11 +1037,11 @@ fn render_audio_unit_buses(env: &mut Environment, audio_unit: AudioUnit) {
         }
 
         // PERF OPTIMIZATION (audio): burst top-up — рендерим столько буферов,
-        // сколько нужно, чтобы довести очередь до AUDIO_RENDER_TARGET_DEPTH за
+        // сколько нужно, чтобы довести очередь до target_depth() за
         // один тик. После underrun дозаполнение по одному буферу за тик
         // восстанавливало запас слишком медленно, и звук продолжал хрипеть на
         // протяжённых хитчах главного потока.
-        let render_passes = (AUDIO_RENDER_TARGET_DEPTH - (queued - processed))
+        let render_passes = (target_depth() - (queued - processed))
             .max(1) as usize;
 
         let input_proc = callback.input_proc;
@@ -1148,12 +1148,34 @@ fn render_audio_unit_buses(env: &mut Environment, audio_unit: AudioUnit) {
     }
 }
 
-// Depth of the OpenAL queue we try to maintain for RemoteIO-style units.
-// Each buffer is one hardware I/O duration (~23ms), so 6 buffers give
-// ~140ms of ride-through for main-thread hitches (Unity scene loads, GC)
-// before an audible underrun. The throttle below still drains and re-syncs
-// if we ever run ahead of playback.
-const AUDIO_RENDER_TARGET_DEPTH: i32 = 6;
+// RemoteIO and mixer buses must agree. Use the existing six blocks unless
+// the launcher explicitly requests a shorter queue. The I/O period and game
+// sample rate stay unchanged. A shorter queue tolerates less frame jitter.
+fn queue_blocks(value: Option<&str>) -> i32 {
+    match value {
+        Some("3") => 3,
+        Some("4") => 4,
+        _ => 6,
+    }
+}
+
+fn target_depth() -> i32 {
+    static DEPTH: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *DEPTH.get_or_init(|| {
+        let depth = queue_blocks(std::env::var("TOUCHHLE_DS_AUDIO_BUFFER_BLOCKS").ok().as_deref());
+        echo!("[DSaudio] queue_target={} blocks", depth);
+        depth
+    })
+}
+
+#[test]
+fn queue_blocks_support_only_explicit_presets() {
+    for v in [None, Some("0"), Some("-1"), Some("1"), Some("2"), Some("6"), Some("8")] {
+        assert_eq!(queue_blocks(v), 6);
+    }
+    assert_eq!(queue_blocks(Some("3")), 3);
+    assert_eq!(queue_blocks(Some("4")), 4);
+}
 
 pub fn render_audio_unit(env: &mut Environment, audio_unit: AudioUnit) {
     if env.bundle.bundle_identifier().starts_with("com.ea.simcity") {
@@ -1280,7 +1302,7 @@ pub fn render_audio_unit(env: &mut Environment, audio_unit: AudioUnit) {
     // instead of throttling at ~1. The old cap meant any main-thread hitch
     // longer than a single buffer (~12-23ms) drained the OpenAL queue dry and
     // produced an audible dropout/crackle. Allowing ~6 buffers of slack
-    // (~140ms) rides out hitches at the cost of imperceptible extra latency;
+    // (~140ms) rides out hitches at the cost of extra latency;
     // the throttle below still reclaims buffers and re-syncs if we run ahead.
     #[cfg(target_os = "ios")]
     if let Some(obj) = env.framework_state.audio_toolbox.audio_components
@@ -1289,7 +1311,7 @@ pub fn render_audio_unit(env: &mut Environment, audio_unit: AudioUnit) {
         obj.output_metrics.poll(al_source, queued_buffers, processed_buffers);
     }
     let remaining_buffers = queued_buffers.saturating_sub(processed_buffers);
-    if remaining_buffers > AUDIO_RENDER_TARGET_DEPTH {
+    if remaining_buffers > target_depth() {
         let mut drained_buffers = Vec::new();
         {
             let context = env
@@ -1351,13 +1373,13 @@ pub fn render_audio_unit(env: &mut Environment, audio_unit: AudioUnit) {
     let buffer_size =
         frames * stream_format.channels_per_frame * (stream_format.bits_per_channel / 8);
 
-    // PERF OPTIMIZATION (audio): top the queue up to AUDIO_RENDER_TARGET_DEPTH
+    // PERF OPTIMIZATION (audio): top the queue up to target_depth()
     // in a single run-loop tick instead of exactly one buffer per tick. After
     // an underrun, a one-buffer-per-tick refill took many frames to rebuild
     // any slack, so sustained main-thread hitches kept the queue dry and the
     // audio kept crackling. Burst-filling makes the pipeline self-heal on the
     // very next tick.
-    let render_passes = (AUDIO_RENDER_TARGET_DEPTH - remaining_buffers).max(1) as usize;
+    let render_passes = (target_depth() - remaining_buffers).max(1) as usize;
 
     let action_flags = env.mem.alloc_and_write(0u32);
 

@@ -975,8 +975,12 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())setTranslatesAutoresizingMaskIntoConstraints:(bool)_translates { }
 - (bool)translatesAutoresizingMaskIntoConstraints { true }
+// There is no deferred layout queue. An explicit layout request still
+// dispatches layoutSubviews to the receiver, including subclass overrides.
 - (())setNeedsLayout { }
-- (())layoutIfNeeded { }
+- (())layoutIfNeeded {
+    () = msg![env; this layoutSubviews];
+}
 - (())addConstraint:(id)_constraint { }
 - (())addConstraints:(id)_constraints { }
 - (())removeConstraint:(id)_constraint { }
@@ -1133,20 +1137,6 @@ pub const CLASSES: ClassExports = objc_classes! {
             () = msg![env; subview setFrame:new_frame];
         }
     }
-}
-
-// Per Apple docs: "Use this method to force the view to update its layout
-// immediately. [...] This method acts on the root view of the receiver's
-// subtree, laying out the entire subtree starting from that root."
-// In our simplified implementation, we just call layoutSubviews.
-- (())layoutIfNeeded {
-    () = msg![env; this layoutSubviews];
-}
-
-- (())setNeedsLayout {
-    // In a real implementation this would mark the view as needing layout
-    // on the next run loop iteration. Since we don't track dirty flags,
-    // this is a no-op — layoutSubviews will be called when appropriate.
 }
 
 // MARK: - Gesture recognizers

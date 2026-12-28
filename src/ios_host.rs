@@ -19,6 +19,10 @@ extern "C" {
     fn touchhle_ios_audio_end();
     fn touchhle_ios_advanced_lighting_preference() -> bool;
     fn touchhle_ios_supersample() -> u32;
+    fn touchhle_ios_render_edge() -> u32;
+    fn touchhle_ios_audio_blocks() -> u32;
+    fn touchhle_ios_pad_gyro() -> bool;
+    fn touchhle_ios_classic_hd() -> bool;
     fn touchhle_ios_msaa_samples() -> u32;
     fn touchhle_ios_anisotropy() -> u32;
     fn SDL_UIKitRunApp(
@@ -165,6 +169,15 @@ unsafe extern "C" fn run_core(_: i32, _: *mut *mut c_char) -> i32 {
             // Supplying the full chain keeps the replacement texture complete.
             std::env::set_var("TOUCHHLE_DS_TEX_MIP", "1");
         }
+        let (edge, blocks, gyro, classic) = unsafe {
+            (touchhle_ios_render_edge(), touchhle_ios_audio_blocks(),
+             touchhle_ios_pad_gyro(), touchhle_ios_classic_hd())
+        };
+        std::env::set_var("TOUCHHLE_DS_RENDER_SHORT_EDGE", edge.to_string());
+        std::env::set_var("TOUCHHLE_DS_AUDIO_BUFFER_BLOCKS", blocks.to_string());
+        std::env::set_var("TOUCHHLE_DS_PAD_GYRO", if gyro { "1" } else { "0" });
+        std::env::set_var("TOUCHHLE_DS_NATIVE_SUBTITLE_LAYOUT", if classic { "1" } else { "0" });
+        eprintln!("[IOSHost] short_edge={edge} audio_blocks={blocks} pad_gyro={gyro} classic_hd={classic}");
         touchHLE::configure_ios_text();
         args.push(touchHLE::ios_preferred_text_languages_argument());
         if std::env::var_os("TOUCHHLE_DS_NATIVE_EFFECTS").is_none() {

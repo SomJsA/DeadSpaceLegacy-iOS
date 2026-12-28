@@ -214,12 +214,9 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (id)operatingSystemVersionString {
     assert_process_info_singleton(env, this);
-    let s = format!(
-        "Version {}.{}.{} (Build 16A366)",
-        OS_VERSION_MAJOR, OS_VERSION_MINOR, OS_VERSION_PATCH
-    );
-    let cstr = env.mem.alloc_and_write_cstr(s.as_bytes());
-    msg_class![env; NSString stringWithUTF8String:cstr]
+    // Preserve the previously effective legacy string. Numeric availability
+    // checks use operatingSystemVersion, not this display value.
+    ns_string::get_static_str(env, "Version 3.1.3 (Build 7E18)")
 }
 
 // `- (BOOL)isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion)version`
@@ -314,13 +311,6 @@ pub const CLASSES: ClassExports = objc_classes! {
     assert_process_info_singleton(env, this); // TODO
     // This is the value documented by Foundation for the Darwin/Mach family.
     ns_string::get_static_str(env, "NSMACHOperatingSystem")
-}
-
-- (id)operatingSystemVersionString {
-    assert_process_info_singleton(env, this); // TODO
-    // Human-readable only. Puzzle Agent uses this together with
-    // operatingSystemName while collecting platform diagnostics.
-    ns_string::get_static_str(env, "Version 3.1.3 (Build 7E18)")
 }
 
 @end

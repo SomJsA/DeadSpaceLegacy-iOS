@@ -10,7 +10,7 @@ The **DATA** package includes the game. You can install it directly without a ja
 
 1. **Download the game.** Open the [latest iOS release](https://github.com/SomJsA/DeadSpaceLegacy-iOS/releases/latest), scroll down to **Assets** and click the file with `DATA` in its name and `.ipa` at the end. Leave the file intact. Skip the source code archives and checksum files.
 
-   For example, [R8.5.1 build 110](https://github.com/SomJsA/DeadSpaceLegacy-iOS/releases/tag/0.92.5R8.5.1) has a file named [`DeadSpaceMobile-Restored-iOS-AOT-DATA-R8.5.1-b110-unsigned.ipa`](https://github.com/SomJsA/DeadSpaceLegacy-iOS/releases/download/0.92.5R8.5.1/DeadSpaceMobile-Restored-iOS-AOT-DATA-R8.5.1-b110-unsigned.ipa) (about 689 MB). “Unsigned” is normal. Sideloadly signs the app for your device.
+   For [R8.9.0Q build 116](https://github.com/SomJsA/DeadSpaceLegacy-iOS/releases/tag/0.92.8R8.9.0Q-b116), download [`DeadSpaceMobile-Restored-iOS-AOT-DATA-b116-R8.9.0Q-Extras-unsigned.ipa`](https://github.com/SomJsA/DeadSpaceLegacy-iOS/releases/download/0.92.8R8.9.0Q-b116/DeadSpaceMobile-Restored-iOS-AOT-DATA-b116-R8.9.0Q-Extras-unsigned.ipa) (about 691 MB). “Unsigned” is normal. Sideloadly signs the app for your device.
 
 2. **Install [Sideloadly](https://sideloadly.io/).** On Windows, use the **Web iTunes** and **Web iCloud** Apple downloads linked on that page. The Microsoft Store versions won’t work with this setup. On a Mac, you only need Sideloadly.
 
@@ -22,9 +22,11 @@ The **DATA** package includes the game. You can install it directly without a ja
 
 5. **Trust your own developer profile.** Go to **Settings → General → VPN & Device Management**. Under **Developer App**, tap your own Apple Account and follow the trust prompts. If you see **Allow & Restart**, follow the instructions after the restart.
 
-6. **Enable [Developer Mode](https://developer.apple.com/documentation/xcode/enabling-developer-mode-on-a-device).** Go to **Settings → Privacy & Security → Developer Mode**. Turn it on, restart, unlock your phone and confirm **Turn On**. Skip this step if it’s already enabled.
+6. **On iOS 15, go straight to step 7.** On iOS 16 or later, a development-signed app may require [Developer Mode](https://developer.apple.com/videos/play/wwdc2022/110344/). In **Settings → Privacy & Security → Developer Mode**, turn it on, restart, unlock your phone and confirm **Turn On**. Skip this step if it’s already enabled.
 
 7. **Start the game.** Open **DeadSpaceMobile-Restored**, close the graphics guide if it appears and tap **Play**. You can leave the graphics settings at their defaults. The DATA build is ready to play without using **Import**.
+
+Open **Extras** at an in-game store. Under **IAP modules**, toggle Damage, Armor and Credits independently. **Suit wardrobe** lets you wear any suit you already own. Keep your best protection by default, or turn off **Keep best armor stats** to use the protection of the suit you wear. Select **Apply** to save or go back to cancel. Both options work offline and are free.
 
 ## Keep your progress
 
@@ -35,6 +37,6 @@ To renew, repeat steps 3–4 with the same account and settings. To update, down
 ## If you get stuck
 
 - **Only see “Source code” or an old version?** The experimental 0.4.2 package only included the host. Go to the [latest release](https://github.com/SomJsA/DeadSpaceLegacy-iOS/releases/latest) and expand **Assets**.
-- **Developer Mode is missing?** Finish step 4 first, then try opening the installed app. Restart your phone and check step 6 again.
+- **Can’t find Developer Mode?** iOS 15 does not have this setting. On iOS 16 or later, finish step 4 and try opening the app once, then check step 6 again.
 - **The game stopped opening after a week?** Renew it using steps 3–4. Keep the original app installed.
 - **Still stuck?** Check the [Sideloadly FAQ](https://sideloadly.io/faq) or [report a game issue](https://github.com/SomJsA/DeadSpaceMobile-Restored/issues/new/choose). Include your device, iOS version, game version, step number and the exact error. Hide your email and any codes in screenshots.

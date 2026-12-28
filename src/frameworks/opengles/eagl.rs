@@ -137,7 +137,7 @@ pub(super) struct EAGLContextHostObject {
     /// other. The colour attachment remains shared because the guest's drawable
     /// colour renderbuffer is shared.
     pub(super) msaa_depth_by_fbo: HashMap<GLuint, GLuint>,
-    pub(super) render_quarters: i32,
+    pub(super) drawable_scale: super::sampling::Scale,
     pub(super) msaa_samples: GLsizei,
     /// Reused source FBO for the slow glReadPixels present path. This field is
     /// owned by the EAGL context, so GL object lifetime and context switches
@@ -191,7 +191,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         msaa_color_renderbuffer: None,
         msaa_depth_renderbuffer: None,
         msaa_depth_by_fbo: HashMap::new(),
-        render_quarters: super::sampling::BASE,
+        drawable_scale: super::sampling::Scale::ONE,
         msaa_samples: 0,
         readback_fbo: None,
         #[cfg(all(target_os = "ios", feature = "ios-perf-3x"))]
@@ -647,7 +647,10 @@ pub const CLASSES: ClassExports = objc_classes! {
     // to call `retain`/`release` with a full `&mut env` borrow below.
     let base = (width, height);
     let requested = super::sampling::preference(std::env::var("TOUCHHLE_DS_SUPERSAMPLE").ok().as_deref());
-    let mut quarters = requested;
+    let fixed = super::sampling::fixed_edge(std::env::var("TOUCHHLE_DS_RENDER_SHORT_EDGE").ok().as_deref());
+    let mut edge = fixed;
+    let mut quarters = if fixed != 0 { super::sampling::BASE } else { requested };
+    let mut drawable_scale = super::sampling::Scale::ONE;
     let renderbuffer_result: Option<u32> = {
         let window = env.window.as_mut().expect("OpenGL ES is not supported in headless mode");
         match super::sync_context(
@@ -672,7 +675,7 @@ pub const CLASSES: ClassExports = objc_classes! {
                 // storage allocation reliably.
                 unsafe { while gles.GetError() != gles11::NO_ERROR {} }
                 let mut limit = i32::MAX;
-                if quarters > super::sampling::BASE {
+                if edge != 0 || quarters > super::sampling::BASE {
                     // Both the renderbuffer and the presentation texture must fit.
                     let (mut rb, mut tex) = (0, 0);
                     unsafe {
@@ -682,16 +685,22 @@ pub const CLASSES: ClassExports = objc_classes! {
                     }
                 }
                 let needs_fallback = loop {
-                    (width, height) = super::sampling::extent(base, quarters);
-                    if width.max(height) <= limit.max(0) as u32 || quarters == super::sampling::BASE {
+                    drawable_scale = super::sampling::Scale::fixed(base, edge)
+                        .unwrap_or_else(|| super::sampling::Scale::from_quarters(quarters));
+                    (width, height) = drawable_scale.size(base);
+                    if width.max(height) <= limit.max(0) as u32 || drawable_scale.is_one() {
                         unsafe { gles.RenderbufferStorageOES(target, internalformat, width as GLsizei, height as GLsizei); }
                         if unsafe { gles.GetError() == gles11::NO_ERROR } { break false; }
+                    }
+                    if edge != 0 {
+                        edge = super::sampling::next_edge(edge);
+                        continue;
                     }
                     if quarters == super::sampling::BASE { break true; }
                     quarters -= 1;
                 };
-                log!("[DSrender] base={}x{} requested={} actual={} render={}x{} limit={}",
-                    base.0, base.1, requested * 25, quarters * 25, width, height, limit);
+                log!("[DSrender] base={}x{} requested={} actual={} render={}x{} limit={} fixed_requested={} fixed_actual={}",
+                    base.0, base.1, requested * 25, drawable_scale.percent(), width, height, limit, fixed, edge);
                 let alloc_ok = if needs_fallback {
                     // RGBA8 is optional in OpenGL ES 1.1 Common Profile (requires
                     // OES_rgb8_rgba8). Fall back to RGBA4 (0x8056) which is
@@ -790,7 +799,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         }
     }
 
-    env.objc.borrow_mut::<EAGLContextHostObject>(this).render_quarters = quarters;
+    env.objc.borrow_mut::<EAGLContextHostObject>(this).drawable_scale = drawable_scale;
     // Optional MSAA target for the EAGL drawable. SDL's multisample attributes
     // only cover the default window framebuffer, while Dead Space renders into
     // this EAGL FBO. Build a real multisample FBO here and resolve it into the

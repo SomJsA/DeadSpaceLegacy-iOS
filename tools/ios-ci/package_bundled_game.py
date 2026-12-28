@@ -11,7 +11,7 @@ import stat
 import tempfile
 from zipfile import ZIP_STORED, ZipFile
 
-from package_host import SETTINGS_PLIST
+from package_host import SETTINGS_PLIST, ICON_FILES, validate_icons
 
 APP = "Payload/DSNoJITHost.app/"
 BUNDLED = APP + "BundledGame/"
@@ -166,11 +166,17 @@ def verify_host(host, metadata, archive):
     if (executable != PurePosixPath(executable).name or executable in ("", ".", "..")
         or not re.fullmatch(r"[A-Za-z0-9_.-]+", executable)):
         raise ValueError("Invalid host executable name")
-    expected = {APP + path for path in (executable, "Info.plist", SETTINGS_PLIST, "host-resources.zip")}
+    expected = {APP + path for path in (executable, "Info.plist", SETTINGS_PLIST, "host-resources.zip", *ICON_FILES)}
     if set(archive.namelist()) != expected:
         raise ValueError("Host IPA has unexpected members")
     for member in expected:
         exact_file(archive, member)
+    def read_icon(name):
+        entry = exact_file(archive, APP + name)
+        if entry.file_size > 8 * 1024 * 1024:
+            raise ValueError("Icon asset is too large")
+        return archive.read(entry)
+    validate_icons(plist, read_icon)
     if (
         plist.get("UIDeviceFamily") != [1, 2]
         or plist.get("CFBundleSupportedPlatforms") != ["iPhoneOS"]

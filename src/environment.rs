@@ -1555,6 +1555,8 @@ impl Environment {
         #[cfg(target_os = "ios")]
         crate::ds_native_dialogue::prime(&mut self);
         #[cfg(target_os = "ios")]
+        crate::ds_wardrobe::prime(&mut self);
+        #[cfg(target_os = "ios")]
         crate::ds_portrait_orientation::prime(&mut self);
         #[cfg(target_os = "ios")]
         crate::fs::ds_portrait_menu::prime(&mut self);
@@ -1872,6 +1874,7 @@ impl Environment {
                 || crate::ds_loading_mask::handle_breakpoint(self)
                 || crate::ds_portrait_orientation::handle_breakpoint(self)
                 || crate::ds_native_dialogue::handle_breakpoint(self)
+                || crate::ds_wardrobe::handle_breakpoint(self)
                 || crate::ds_chapter_paging::handle_breakpoint(self)
                 || crate::ds_camera_projection::handle_breakpoint(self)
                 || crate::ds_shader_projection::handle_breakpoint(self)

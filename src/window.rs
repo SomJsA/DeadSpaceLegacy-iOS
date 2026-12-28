@@ -61,6 +61,7 @@ use crate::matrix::Matrix;
 use crate::options::Options;
 use crate::Environment;
 pub(crate) mod pad_feedback;
+mod ds_gyro;
 use sdl2::mouse::MouseButton;
 use sdl2::pixels::PixelFormatEnum;
 use sdl2::surface::Surface;
@@ -3756,7 +3757,8 @@ impl Window {
         #[cfg(target_os = "ios")]
         {
             log!("[DSiosPad] controller connected: {}", controller_name);
-            self.controllers.push(controller);
+            ds_gyro::connect(&controller);
+        self.controllers.push(controller);
             return;
         }
         #[cfg(not(target_os = "ios"))]
@@ -3769,6 +3771,7 @@ impl Window {
             "New controller connected: {}. Left stick = device tilt. Right stick = touch input (press the stick or shoulder button to tap/hold).",
             controller_name
         );
+        ds_gyro::connect(&controller);
         self.controllers.push(controller);
         }
     }

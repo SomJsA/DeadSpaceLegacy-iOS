@@ -133,7 +133,7 @@ pub(crate) fn observe(env: &mut Environment) {
     let state = &env.framework_state.opengles.ds_subtitle;
     let finished=env.mem.get_bytes_fallible(crate::mem::ConstVoidPtr::from_bits(track),1).and_then(|v|v.first()).copied();
     let value=policy::visible_value(state.serial,state.index,finished);
-    let desired = value != 0 && READY.load(Ordering::Acquire);
+    let desired = value != 0 && !crate::ds_native_dialogue::classic_requested() && READY.load(Ordering::Acquire);
     let patched = suppress(env, desired);
     let timing=if desired&&patched&&value!=0 {
         let caption_bytes=word(env,track.saturating_add(0x10)).zip(word(env,track.saturating_add(0x14)))
@@ -207,6 +207,7 @@ pub(crate) fn ios_snapshot() -> u64 {
 #[cfg(target_os = "ios")]
 pub(crate) fn ios_set_ready(ready: bool) {
     READY.store(ready, Ordering::Release);
+    crate::ds_native_dialogue::set_host_ready(ready);
     if !ready {
         SNAPSHOT.store(0, Ordering::Release);
     }
